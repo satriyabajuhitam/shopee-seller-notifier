@@ -1084,6 +1084,29 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
     xhrBinary.open("GET", "/api/v3/order/binary");
     expect(() => xhrBinary.send()).not.toThrow();
 
+    // Failed page fetch must return the original rejected promise directly without wrapper unhandled rejections
+    const failingPromise = Promise.reject(new TypeError("Failed to fetch"));
+    failingPromise.catch(() => {});
+    const savedFetch = fetchTarget.fetchImpl;
+    interceptor.uninstall();
+    const rejectingOriginalFetch = (): Promise<Response> => failingPromise;
+    fetchTarget.fetchImpl = rejectingOriginalFetch;
+    const rejectInterceptor = installMainInterceptor({
+      windowTarget: throwingWindow,
+      getFetch: () => fetchTarget.fetchImpl,
+      setFetch: (next) => {
+        fetchTarget.fetchImpl = next;
+      },
+      nowMs: () => BASE_NOW_MS,
+    });
+    const returnedPromise = fetchTarget.fetchImpl(
+      "https://seller.shopee.co.id/api/v3/aborted",
+    );
+    expect(returnedPromise).toBe(failingPromise);
+    await expect(returnedPromise).rejects.toThrow("Failed to fetch");
+    rejectInterceptor.uninstall();
+    fetchTarget.fetchImpl = savedFetch;
+
     // XHR responseType="text" with invalid JSON must not throw
     const xhrBadJson = new RichFakeXhr();
     xhrBadJson.responseType = "text";

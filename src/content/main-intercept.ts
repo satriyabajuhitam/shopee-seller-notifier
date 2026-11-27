@@ -228,51 +228,60 @@ export function installMainInterceptor(
     | undefined;
 
   if (originalFetch) {
-    installedFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    installedFetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
       const requestUrl = safeExtractRequestUrl(input, windowTarget.location.href);
-      const response = await originalFetch(input, init);
+      const fetchPromise = originalFetch(input, init);
 
-      try {
-        const candidateUrl =
-          requestUrl ||
-          (response.url ? resolveUrl(response.url, windowTarget.location.href) : "");
-        if (
-          candidateUrl &&
-          isTrackedStatus(response.status) &&
-          isSellerCenterApiCandidate(candidateUrl, windowTarget.location.origin) &&
-          typeof response.clone === "function"
-        ) {
-          const cloned = response.clone();
-          const finalUrl = response.url
-            ? resolveUrl(response.url, windowTarget.location.href)
-            : candidateUrl;
-          const status = response.status;
-          const pageUrl = windowTarget.location.href;
-          const detectedAtMs = Math.max(0, Math.trunc(nowMs()));
+      // Tap a separate non-throwing branch and return originalFetch's promise directly
+      // so page fetch rejections (e.g. aborted analytics calls) are never attributed to main-intercept.
+      void fetchPromise.then(
+        (response) => {
+          try {
+            const candidateUrl =
+              requestUrl ||
+              (response.url ? resolveUrl(response.url, windowTarget.location.href) : "");
+            if (
+              candidateUrl &&
+              isTrackedStatus(response.status) &&
+              isSellerCenterApiCandidate(candidateUrl, windowTarget.location.origin) &&
+              typeof response.clone === "function"
+            ) {
+              const cloned = response.clone();
+              const finalUrl = response.url
+                ? resolveUrl(response.url, windowTarget.location.href)
+                : candidateUrl;
+              const status = response.status;
+              const pageUrl = windowTarget.location.href;
+              const detectedAtMs = Math.max(0, Math.trunc(nowMs()));
 
-          void (async () => {
-            try {
-              const rawText = await cloned.text();
-              const body = parseJsonOrText(rawText);
-              postEnvelopeSafely(
-                windowTarget,
-                buildEnvelope(finalUrl, pageUrl, status, detectedAtMs, body),
-              );
-            } catch {
-              if (status === 401 || status === 403) {
-                postEnvelopeSafely(
-                  windowTarget,
-                  buildEnvelope(finalUrl, pageUrl, status, detectedAtMs, undefined),
-                );
-              }
+              void (async () => {
+                try {
+                  const rawText = await cloned.text();
+                  const body = parseJsonOrText(rawText);
+                  postEnvelopeSafely(
+                    windowTarget,
+                    buildEnvelope(finalUrl, pageUrl, status, detectedAtMs, body),
+                  );
+                } catch {
+                  if (status === 401 || status === 403) {
+                    postEnvelopeSafely(
+                      windowTarget,
+                      buildEnvelope(finalUrl, pageUrl, status, detectedAtMs, undefined),
+                    );
+                  }
+                }
+              })();
             }
-          })();
-        }
-      } catch {
-        // Cloning must never interfere with the page's original fetch response.
-      }
+          } catch {
+            // Cloning must never interfere with the page's original fetch response.
+          }
+        },
+        () => {
+          // Caller observes the rejection directly via the returned fetchPromise.
+        },
+      );
 
-      return response;
+      return fetchPromise;
     };
 
     setFetch(installedFetch);
