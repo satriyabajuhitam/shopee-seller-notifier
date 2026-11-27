@@ -591,8 +591,10 @@ describe("Frameworkless Options Configuration Page & Redacted Diagnostic Log", (
     expect(fullLogText).toContain("[REDACTED]");
 
     const storedAfterRender = store.get(STORAGE_KEYS.diagnosticLog);
-    expect(Array.isArray(storedAfterRender)).toBe(true);
-    expect(storedAfterRender as DiagnosticLogEntry[]).toHaveLength(DIAGNOSTIC_LOG_MAX_ENTRIES);
+    if (!Array.isArray(storedAfterRender)) {
+      throw new Error("Expected diagnosticLog in storage to be an array");
+    }
+    expect(storedAfterRender).toHaveLength(DIAGNOSTIC_LOG_MAX_ENTRIES);
 
     requireElement(root, "clear-diagnostic-log-btn").click();
     await flushMicrotasks();

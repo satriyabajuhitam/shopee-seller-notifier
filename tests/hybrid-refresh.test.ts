@@ -16,7 +16,10 @@ import {
   type TrackedWindowInfo,
 } from "../src/adapters/chrome-tabs.js";
 import { createTabRefreshCoordinator } from "../src/background/tab-refresh-coordinator.js";
-import { installIsolatedBridge } from "../src/content/isolated-bridge.js";
+import {
+  collectDomFallbackSnapshot,
+  installIsolatedBridge,
+} from "../src/content/isolated-bridge.js";
 import {
   BRIDGE_PROTOCOL_SOURCE,
   BRIDGE_PROTOCOL_VERSION,
@@ -1145,5 +1148,49 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
     expect(fakeChrome.reloadCalls).toEqual([501, 501]);
     expect(navigatedResult.outcome === "tab-not-orders" && navigatedResult.evaluation.missingOrdersTabWarning).toBe(true);
     expect(fakeChrome.createCalls).toHaveLength(0);
+  });
+
+  it("[ORD-03] captures Seller Center lightning bannerText alongside activeTab and order rows in collectDomFallbackSnapshot", () => {
+    const pageUrl =
+      "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process";
+    const doc = {
+      addEventListener() {},
+      removeEventListener() {},
+      querySelector(selector: string) {
+        if (selector.includes("instant-banner") || selector.includes("lightning-banner")) {
+          return { textContent: "  Pesanan Instant perlu dikirim secepatnya  " };
+        }
+        if (selector.includes("aria-selected='true'")) {
+          return { textContent: "Perlu diproses" };
+        }
+        return null;
+      },
+      querySelectorAll(selector: string) {
+        if (selector.includes("order-item")) {
+          return [
+            {
+              textContent:
+                "No. Pesanan 261127D3T4TA0C | Instant 2 Jam | Atur pickup dalam 45m",
+            },
+          ];
+        }
+        return [];
+      },
+    };
+
+    const snapshot = collectDomFallbackSnapshot(doc, pageUrl, BASE_NOW_MS);
+
+    expect(snapshot).toEqual({
+      url: pageUrl,
+      pageUrl,
+      detectedAtMs: BASE_NOW_MS,
+      bannerText: "Pesanan Instant perlu dikirim secepatnya",
+      activeTab: "Perlu diproses",
+      rows: [
+        {
+          text: "No. Pesanan 261127D3T4TA0C | Instant 2 Jam | Atur pickup dalam 45m",
+        },
+      ],
+    });
   });
 });

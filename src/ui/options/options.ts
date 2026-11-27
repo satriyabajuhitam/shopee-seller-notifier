@@ -3,6 +3,7 @@ import {
   createSellerRegionPermissionsAdapter,
   type ChromePermissionsApi,
   type ChromeScriptingApi,
+  type SellerRegionPermissionsAdapter,
 } from "../../adapters/chrome-permissions.js";
 import {
   createChromeLocalStorageAdapter,
@@ -22,15 +23,19 @@ import {
   DiagnosticLogEntrySchema,
   ExtensionConfigShape,
   OPTIONAL_SELLER_REGION_IDS,
+  scrubPiiText,
   SELLER_REGIONS,
   STORAGE_KEYS,
   TELEGRAM_BOT_TOKEN_REGEX,
   TELEGRAM_CHAT_ID_REGEX,
+  TestTelegramResponseSchema,
   type DiagnosticLogEntry,
   type ExtensionConfig,
   type SellerRegionId,
+  type TestTelegramResponse,
 } from "../../core/contracts.js";
 import { redactTelegramSecrets } from "../../core/telegram-client.js";
+import { createDefaultDomDocument } from "../shared/dom-helpers.js";
 
 const RUNTIME_COMMANDS = {
   previewAudio: "ssn:preview-audio",
@@ -50,35 +55,6 @@ const PreviewAudioResponseSchema = z.object({
     })
     .optional(),
 });
-
-const TestTelegramResponseSchema = z.object({
-  ok: z.boolean(),
-  error: z.string().optional(),
-  result: z
-    .object({
-      outcome: z.string(),
-      reason: z.string().optional(),
-      diagnosticMessage: z.string().optional(),
-      classification: z
-        .object({
-          diagnosticMessage: z.string().optional(),
-        })
-        .optional(),
-    })
-    .optional(),
-});
-
-const LABELED_PII_PATTERN =
-  /\b(?:telp|telepon|no\.?\s*hp|hp|phone|whatsapp|alamat|address)\s*[:=]\s*[^|\n;]+/gi;
-const LABELED_BUYER_PATTERN =
-  /\b(?:buyer(?:[\s_-]*name)?|pembeli|nama(?:[\s_-]*pembeli)?|customer|recipient|penerima)\s*[:=]\s*[^|\n;]+/gi;
-const EMAIL_PII_PATTERN = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
-const LOCAL_ID_PHONE_PATTERN = /(?:\+?62|0)[\s-]?8\d{2}[\s-]?\d{3,4}[\s-]?\d{3,6}/g;
-const INTL_PHONE_PATTERN = /\+\d{1,3}[\s.-]?(?:\(\d{1,4}\)[\s.-]?)?\d[\d\s().-]{5,14}\d/g;
-const ADDRESS_PII_PATTERN =
-  /\b(?:Jl\.?|Jalan|Gg\.?|Gang|Komp\.?|Komplek|Perum\.?|Perumahan|Kav\.?|Blok|Apartemen|RT\s*\d+\s*\/?\s*RW\s*\d+|Kec\.?|Kecamatan|Kel\.?|Kelurahan|Kode\s*Pos)\b[^\n;|]*/gi;
-const ENGLISH_STREET_PATTERN =
-  /\b\d{1,5}\s+[A-Za-z0-9.\s]+?\b(?:street|st\.?|avenue|ave\.?|road|rd\.?|boulevard|blvd\.?|drive|dr\.?|lane|ln\.?)\b[^\n;|]*/gi;
 
 export interface OptionsDomEvent {
   preventDefault(): void;
@@ -170,76 +146,6 @@ export interface OptionsControllerHandle {
   dispose(): void;
 }
 
-function createDefaultOptionsDocument(nativeDoc: Document): OptionsDocument {
-  const nativeNodes = new WeakMap<OptionsDomElement, HTMLElement>();
-
-  function register<T extends HTMLElement>(el: T): T {
-    nativeNodes.set(el, el);
-    return el;
-  }
-
-  function createEl(tagName: "input"): OptionsInputElement;
-  function createEl(tagName: "button"): OptionsButtonElement;
-  function createEl(tagName: "form"): OptionsFormElement;
-  function createEl(tagName: "label"): OptionsLabelElement;
-  function createEl(tagName: string): OptionsDomElement;
-  function createEl(tagName: string): OptionsDomElement {
-    if (tagName === "input") {
-      return register(nativeDoc.createElement("input"));
-    }
-    if (tagName === "button") {
-      return register(nativeDoc.createElement("button"));
-    }
-    if (tagName === "form") {
-      return register(nativeDoc.createElement("form"));
-    }
-    if (tagName === "label") {
-      return register(nativeDoc.createElement("label"));
-    }
-    return register(nativeDoc.createElement(tagName));
-  }
-
-  function resolveNativeChildren(
-    nodes: Array<OptionsDomElement | string>,
-  ): Array<Node | string> {
-    const resolved: Array<Node | string> = [];
-    for (const node of nodes) {
-      if (typeof node === "string") {
-        resolved.push(node);
-      } else {
-        const nativeChild = nativeNodes.get(node);
-        if (nativeChild) {
-          resolved.push(nativeChild);
-        }
-      }
-    }
-    return resolved;
-  }
-
-  return {
-    getElementById(elementId: string): OptionsDomElement | null {
-      const el = nativeDoc.getElementById(elementId);
-      return el ? register(el) : null;
-    },
-    createElement: createEl,
-    append(parent: OptionsDomElement, ...nodes: Array<OptionsDomElement | string>): void {
-      const nativeParent = nativeNodes.get(parent);
-      if (nativeParent) {
-        nativeParent.append(...resolveNativeChildren(nodes));
-      }
-    },
-    replaceChildren(
-      parent: OptionsDomElement,
-      ...nodes: Array<OptionsDomElement | string>
-    ): void {
-      const nativeParent = nativeNodes.get(parent);
-      if (nativeParent) {
-        nativeParent.replaceChildren(...resolveNativeChildren(nodes));
-      }
-    },
-  };
-}
-
 function createDefaultRuntimeApi(): OptionsRuntimeApi {
   return {
     sendMessage: (message) => chrome.runtime.sendMessage(message),
@@ -285,18 +191,10 @@ function createSafeDefaultScriptingApi(): ChromeScriptingApi {
 }
 
 export function sanitizeDiagnosticText(input: string, botToken?: string): string {
-  const tokenSanitized = redactTelegramSecrets(input, botToken);
-  return tokenSanitized
-    .replace(/[\r\n\t]+/g, " ")
-    .replace(LABELED_BUYER_PATTERN, "[REDACTED]")
-    .replace(LABELED_PII_PATTERN, "[REDACTED]")
-    .replace(EMAIL_PII_PATTERN, "[REDACTED]")
-    .replace(LOCAL_ID_PHONE_PATTERN, "[REDACTED]")
-    .replace(INTL_PHONE_PATTERN, "[REDACTED]")
-    .replace(ADDRESS_PII_PATTERN, "[REDACTED]")
-    .replace(ENGLISH_STREET_PATTERN, "[REDACTED]")
-    .replace(/\s{2,}/g, " ")
-    .trim();
+  return scrubPiiText(redactTelegramSecrets(input, botToken), {
+    replacement: "[REDACTED]",
+    includeBuyerAndEmail: true,
+  });
 }
 
 function parseIntegerInputValue(rawValue: string): number {
@@ -348,7 +246,7 @@ function setFieldError(
 }
 
 function extractTelegramFailureMessage(
-  parsed: z.infer<typeof TestTelegramResponseSchema>,
+  parsed: TestTelegramResponse,
   botToken: string,
 ): string {
   if (parsed.result?.reason === "missing-credentials") {
@@ -399,6 +297,12 @@ function buildSwitchRow(
   return { row, input };
 }
 
+interface NumberFieldElements {
+  group: OptionsDomElement;
+  input: OptionsInputElement;
+  errorEl: OptionsDomElement;
+}
+
 function buildNumberField(
   doc: OptionsDocument,
   options: {
@@ -408,11 +312,7 @@ function buildNumberField(
     min: number;
     max: number;
   },
-): {
-  group: OptionsDomElement;
-  input: OptionsInputElement;
-  errorEl: OptionsDomElement;
-} {
+): NumberFieldElements {
   const group = doc.createElement("div");
   group.className = "field-group";
 
@@ -501,28 +401,7 @@ async function loadBoundedRedactedDiagnosticLog(
   return [...retainedChronological].reverse();
 }
 
-export async function initOptionsController(
-  deps: OptionsControllerDeps = {},
-): Promise<OptionsControllerHandle> {
-  const doc = deps.document ?? createDefaultOptionsDocument(document);
-  const root = deps.root ?? doc.getElementById("app");
-  if (!root) {
-    throw new Error("Options root element #app not found");
-  }
-
-  const storage = createChromeLocalStorageAdapter(deps.storageLocal);
-  const permissionsApi = deps.permissions ?? createSafeDefaultPermissionsApi();
-  const scriptingApi = deps.scripting ?? createSafeDefaultScriptingApi();
-  const runtime = deps.runtime ?? createDefaultRuntimeApi();
-  const nowMs = deps.nowMs ?? (() => Date.now());
-
-  const permissionsAdapter = createSellerRegionPermissionsAdapter({
-    storage,
-    permissions: permissionsApi,
-    scripting: scriptingApi,
-    nowMs,
-  });
-
+function buildHeaderSection(doc: OptionsDocument): OptionsDomElement {
   const header = doc.createElement("header");
   header.className = "options-header";
 
@@ -536,18 +415,15 @@ export async function initOptionsController(
     "Configure Telegram delivery, refresh cadence, audio previews, regional permissions, and redacted diagnostics.";
   doc.append(titleWrap, title, subtitle);
   doc.append(header, titleWrap);
+  return header;
+}
 
-  const form = doc.createElement("form");
-  form.id = "options-form";
-  form.className = "options-form";
-  form.noValidate = true;
-
-  // Telegram credentials card
-  const telegramCard = doc.createElement("section");
-  telegramCard.className = "card";
-  const telegramHeading = doc.createElement("h2");
-  telegramHeading.className = "section-heading";
-  telegramHeading.textContent = "Telegram Alerts";
+function buildTelegramCard(doc: OptionsDocument) {
+  const card = doc.createElement("section");
+  card.className = "card";
+  const heading = doc.createElement("h2");
+  heading.className = "section-heading";
+  heading.textContent = "Telegram Alerts";
 
   const telegramEnabledRow = buildSwitchRow(doc, {
     id: "telegram-enabled",
@@ -613,8 +489,8 @@ export async function initOptionsController(
   chatIdError.setAttribute("role", "alert");
   doc.append(chatIdGroup, chatIdLabel, chatIdInput, chatIdError);
 
-  const telegramActions = doc.createElement("div");
-  telegramActions.className = "actions-row";
+  const actions = doc.createElement("div");
+  actions.className = "actions-row";
   const testTelegramBtn = doc.createElement("button");
   testTelegramBtn.id = "test-telegram-btn";
   testTelegramBtn.type = "button";
@@ -627,22 +503,35 @@ export async function initOptionsController(
   testTelegramFeedback.hidden = true;
   testTelegramFeedback.setAttribute("role", "status");
 
-  doc.append(telegramActions, testTelegramBtn, testTelegramFeedback);
+  doc.append(actions, testTelegramBtn, testTelegramFeedback);
   doc.append(
-    telegramCard,
-    telegramHeading,
+    card,
+    heading,
     telegramEnabledRow.row,
     tokenGroup,
     chatIdGroup,
-    telegramActions,
+    actions,
   );
 
-  // Monitoring & timing card
-  const timingCard = doc.createElement("section");
-  timingCard.className = "card";
-  const timingHeading = doc.createElement("h2");
-  timingHeading.className = "section-heading";
-  timingHeading.textContent = "Monitoring & Timing Guards";
+  return {
+    card,
+    telegramEnabledInput: telegramEnabledRow.input,
+    tokenInput,
+    toggleTokenVisibilityBtn,
+    tokenError,
+    chatIdInput,
+    chatIdError,
+    testTelegramBtn,
+    testTelegramFeedback,
+  };
+}
+
+function buildTimingCard(doc: OptionsDocument) {
+  const card = doc.createElement("section");
+  card.className = "card";
+  const heading = doc.createElement("h2");
+  heading.className = "section-heading";
+  heading.textContent = "Monitoring & Timing Guards";
 
   const monitoringToggleList = doc.createElement("div");
   monitoringToggleList.className = "toggle-list";
@@ -699,14 +588,87 @@ export async function initOptionsController(
     max: CONFIG_BOUNDS.chatCooldownSeconds.max,
   });
   doc.append(timingGrid, refreshField.group, idleGuardField.group, chatCooldownField.group);
-  doc.append(timingCard, timingHeading, monitoringToggleList, timingGrid);
+  doc.append(card, heading, monitoringToggleList, timingGrid);
 
-  // Notifications & Audio card
-  const audioCard = doc.createElement("section");
-  audioCard.className = "card";
-  const audioHeading = doc.createElement("h2");
-  audioHeading.className = "section-heading";
-  audioHeading.textContent = "Desktop & Audio Alerts";
+  return {
+    card,
+    monitoringEnabledInput: monitoringEnabledRow.input,
+    instantOrderEnabledInput: instantOrderEnabledRow.input,
+    incomingChatEnabledInput: incomingChatEnabledRow.input,
+    notifyChatActiveInput: notifyChatActiveRow.input,
+    refreshField,
+    idleGuardField,
+    chatCooldownField,
+  };
+}
+
+function buildAudioSubcard(
+  doc: OptionsDocument,
+  options: {
+    title: string;
+    volumeId: string;
+    repeatsId: string;
+    previewButtonId: string;
+    previewButtonLabel: string;
+    feedbackId: string;
+  },
+) {
+  const box = doc.createElement("div");
+  box.className = "audio-channel-card";
+  const titleEl = doc.createElement("h3");
+  titleEl.className = "audio-channel-title";
+  titleEl.textContent = options.title;
+
+  const grid = doc.createElement("div");
+  grid.className = "field-grid";
+  const volumeField = buildNumberField(doc, {
+    id: options.volumeId,
+    label: "Volume (%)",
+    hint: `${CONFIG_BOUNDS.volume.min}–${CONFIG_BOUNDS.volume.max}%`,
+    min: CONFIG_BOUNDS.volume.min,
+    max: CONFIG_BOUNDS.volume.max,
+  });
+  const repeatsField = buildNumberField(doc, {
+    id: options.repeatsId,
+    label: "Repeat count",
+    hint: `${CONFIG_BOUNDS.repeats.min}–${CONFIG_BOUNDS.repeats.max} repeats`,
+    min: CONFIG_BOUNDS.repeats.min,
+    max: CONFIG_BOUNDS.repeats.max,
+  });
+  doc.append(grid, volumeField.group, repeatsField.group);
+
+  const previewRow = doc.createElement("div");
+  previewRow.className = "actions-row";
+  const previewBtn = doc.createElement("button");
+  previewBtn.id = options.previewButtonId;
+  previewBtn.type = "button";
+  previewBtn.className = "btn btn-sm";
+  previewBtn.textContent = options.previewButtonLabel;
+
+  const feedbackEl = doc.createElement("p");
+  feedbackEl.id = options.feedbackId;
+  feedbackEl.className = "inline-feedback";
+  feedbackEl.hidden = true;
+  feedbackEl.setAttribute("role", "status");
+
+  doc.append(previewRow, previewBtn, feedbackEl);
+  doc.append(box, titleEl, grid, previewRow);
+
+  return {
+    box,
+    volumeField,
+    repeatsField,
+    previewBtn,
+    feedbackEl,
+  };
+}
+
+function buildAudioCard(doc: OptionsDocument) {
+  const card = doc.createElement("section");
+  card.className = "card";
+  const heading = doc.createElement("h2");
+  heading.className = "section-heading";
+  heading.textContent = "Desktop & Audio Alerts";
 
   const alertChannelsList = doc.createElement("div");
   alertChannelsList.className = "toggle-list";
@@ -722,89 +684,38 @@ export async function initOptionsController(
   });
   doc.append(alertChannelsList, desktopNotificationsRow.row, audioAlertsRow.row);
 
-  // Instant Order audio subcard
-  const orderAudioBox = doc.createElement("div");
-  orderAudioBox.className = "audio-channel-card";
-  const orderAudioTitle = doc.createElement("h3");
-  orderAudioTitle.className = "audio-channel-title";
-  orderAudioTitle.textContent = "Instant Order Audio";
-  const orderAudioGrid = doc.createElement("div");
-  orderAudioGrid.className = "field-grid";
-  const orderVolumeField = buildNumberField(doc, {
-    id: "instant-order-volume",
-    label: "Volume (%)",
-    hint: `${CONFIG_BOUNDS.volume.min}–${CONFIG_BOUNDS.volume.max}%`,
-    min: CONFIG_BOUNDS.volume.min,
-    max: CONFIG_BOUNDS.volume.max,
+  const orderAudio = buildAudioSubcard(doc, {
+    title: "Instant Order Audio",
+    volumeId: "instant-order-volume",
+    repeatsId: "instant-order-repeats",
+    previewButtonId: "preview-instant-order-audio-btn",
+    previewButtonLabel: "Preview Instant Order Audio",
+    feedbackId: "preview-instant-order-audio-feedback",
   });
-  const orderRepeatsField = buildNumberField(doc, {
-    id: "instant-order-repeats",
-    label: "Repeat count",
-    hint: `${CONFIG_BOUNDS.repeats.min}–${CONFIG_BOUNDS.repeats.max} repeats`,
-    min: CONFIG_BOUNDS.repeats.min,
-    max: CONFIG_BOUNDS.repeats.max,
+
+  const chatAudio = buildAudioSubcard(doc, {
+    title: "Incoming Chat Audio",
+    volumeId: "incoming-chat-volume",
+    repeatsId: "incoming-chat-repeats",
+    previewButtonId: "preview-incoming-chat-audio-btn",
+    previewButtonLabel: "Preview Incoming Chat Audio",
+    feedbackId: "preview-incoming-chat-audio-feedback",
   });
-  doc.append(orderAudioGrid, orderVolumeField.group, orderRepeatsField.group);
 
-  const orderPreviewRow = doc.createElement("div");
-  orderPreviewRow.className = "actions-row";
-  const previewOrderAudioBtn = doc.createElement("button");
-  previewOrderAudioBtn.id = "preview-instant-order-audio-btn";
-  previewOrderAudioBtn.type = "button";
-  previewOrderAudioBtn.className = "btn btn-sm";
-  previewOrderAudioBtn.textContent = "Preview Instant Order Audio";
-  const previewOrderAudioFeedback = doc.createElement("p");
-  previewOrderAudioFeedback.id = "preview-instant-order-audio-feedback";
-  previewOrderAudioFeedback.className = "inline-feedback";
-  previewOrderAudioFeedback.hidden = true;
-  previewOrderAudioFeedback.setAttribute("role", "status");
-  doc.append(orderPreviewRow, previewOrderAudioBtn, previewOrderAudioFeedback);
-  doc.append(orderAudioBox, orderAudioTitle, orderAudioGrid, orderPreviewRow);
+  doc.append(card, heading, alertChannelsList, orderAudio.box, chatAudio.box);
 
-  // Incoming Chat audio subcard
-  const chatAudioBox = doc.createElement("div");
-  chatAudioBox.className = "audio-channel-card";
-  const chatAudioTitle = doc.createElement("h3");
-  chatAudioTitle.className = "audio-channel-title";
-  chatAudioTitle.textContent = "Incoming Chat Audio";
-  const chatAudioGrid = doc.createElement("div");
-  chatAudioGrid.className = "field-grid";
-  const chatVolumeField = buildNumberField(doc, {
-    id: "incoming-chat-volume",
-    label: "Volume (%)",
-    hint: `${CONFIG_BOUNDS.volume.min}–${CONFIG_BOUNDS.volume.max}%`,
-    min: CONFIG_BOUNDS.volume.min,
-    max: CONFIG_BOUNDS.volume.max,
-  });
-  const chatRepeatsField = buildNumberField(doc, {
-    id: "incoming-chat-repeats",
-    label: "Repeat count",
-    hint: `${CONFIG_BOUNDS.repeats.min}–${CONFIG_BOUNDS.repeats.max} repeats`,
-    min: CONFIG_BOUNDS.repeats.min,
-    max: CONFIG_BOUNDS.repeats.max,
-  });
-  doc.append(chatAudioGrid, chatVolumeField.group, chatRepeatsField.group);
+  return {
+    card,
+    desktopNotificationsInput: desktopNotificationsRow.input,
+    audioAlertsInput: audioAlertsRow.input,
+    orderAudio,
+    chatAudio,
+  };
+}
 
-  const chatPreviewRow = doc.createElement("div");
-  chatPreviewRow.className = "actions-row";
-  const previewChatAudioBtn = doc.createElement("button");
-  previewChatAudioBtn.id = "preview-incoming-chat-audio-btn";
-  previewChatAudioBtn.type = "button";
-  previewChatAudioBtn.className = "btn btn-sm";
-  previewChatAudioBtn.textContent = "Preview Incoming Chat Audio";
-  const previewChatAudioFeedback = doc.createElement("p");
-  previewChatAudioFeedback.id = "preview-incoming-chat-audio-feedback";
-  previewChatAudioFeedback.className = "inline-feedback";
-  previewChatAudioFeedback.hidden = true;
-  previewChatAudioFeedback.setAttribute("role", "status");
-  doc.append(chatPreviewRow, previewChatAudioBtn, previewChatAudioFeedback);
-  doc.append(chatAudioBox, chatAudioTitle, chatAudioGrid, chatPreviewRow);
-
-  doc.append(audioCard, audioHeading, alertChannelsList, orderAudioBox, chatAudioBox);
-
-  // Save bar
-  const saveCard = doc.createElement("section");
-  saveCard.className = "card";
+function buildSaveCard(doc: OptionsDocument) {
+  const card = doc.createElement("section");
+  card.className = "card";
   const saveRow = doc.createElement("div");
   saveRow.className = "actions-row";
   const saveSettingsBtn = doc.createElement("button");
@@ -819,19 +730,20 @@ export async function initOptionsController(
   saveFeedback.hidden = true;
   saveFeedback.setAttribute("role", "status");
   doc.append(saveRow, saveSettingsBtn, saveFeedback);
-  doc.append(saveCard, saveRow);
+  doc.append(card, saveRow);
 
-  doc.append(form, telegramCard, timingCard, audioCard, saveCard);
+  return { card, saveSettingsBtn, saveFeedback };
+}
 
-  // Seller Regions card (live host-permission toggles)
-  const regionsCard = doc.createElement("section");
-  regionsCard.className = "card";
-  const regionsHeading = doc.createElement("h2");
-  regionsHeading.className = "section-heading";
-  regionsHeading.textContent = "Seller Regions (Opt-In Host Permissions)";
-  const regionsDesc = doc.createElement("p");
-  regionsDesc.className = "section-description";
-  regionsDesc.textContent =
+function buildRegionsCard(doc: OptionsDocument) {
+  const card = doc.createElement("section");
+  card.className = "card";
+  const heading = doc.createElement("h2");
+  heading.className = "section-heading";
+  heading.textContent = "Seller Regions (Opt-In Host Permissions)";
+  const desc = doc.createElement("p");
+  desc.className = "section-description";
+  desc.textContent =
     "Indonesia (seller.shopee.co.id) is always enabled. Additional regions request browser permission immediately when checked.";
 
   const regionGrid = doc.createElement("div");
@@ -881,25 +793,28 @@ export async function initOptionsController(
   regionFeedback.hidden = true;
   regionFeedback.setAttribute("role", "status");
 
-  doc.append(regionsCard, regionsHeading, regionsDesc, regionGrid, regionFeedback);
+  doc.append(card, heading, desc, regionGrid, regionFeedback);
 
-  // Diagnostic Log card
-  const diagnosticCard = doc.createElement("section");
-  diagnosticCard.className = "card";
-  const diagnosticHeader = doc.createElement("div");
-  diagnosticHeader.className = "card-header";
+  return { card, regionCheckboxes, regionFeedback };
+}
 
-  const diagnosticTitleWrap = doc.createElement("div");
-  const diagnosticHeading = doc.createElement("h2");
-  diagnosticHeading.className = "section-heading";
-  diagnosticHeading.textContent = "Diagnostic Event & Error Log";
-  const diagnosticDesc = doc.createElement("p");
-  diagnosticDesc.className = "section-description";
-  diagnosticDesc.textContent = `Retains up to ${DIAGNOSTIC_LOG_MAX_ENTRIES} recent entries with Bot Tokens and buyer PII redacted.`;
-  doc.append(diagnosticTitleWrap, diagnosticHeading, diagnosticDesc);
+function buildDiagnosticCard(doc: OptionsDocument) {
+  const card = doc.createElement("section");
+  card.className = "card";
+  const header = doc.createElement("div");
+  header.className = "card-header";
 
-  const diagnosticActions = doc.createElement("div");
-  diagnosticActions.className = "diagnostic-meta-bar";
+  const titleWrap = doc.createElement("div");
+  const heading = doc.createElement("h2");
+  heading.className = "section-heading";
+  heading.textContent = "Diagnostic Event & Error Log";
+  const desc = doc.createElement("p");
+  desc.className = "section-description";
+  desc.textContent = `Retains up to ${DIAGNOSTIC_LOG_MAX_ENTRIES} recent entries with Bot Tokens and buyer PII redacted.`;
+  doc.append(titleWrap, heading, desc);
+
+  const actions = doc.createElement("div");
+  actions.className = "diagnostic-meta-bar";
   const diagnosticCountEl = doc.createElement("span");
   diagnosticCountEl.id = "diagnostic-log-count";
   diagnosticCountEl.className = "count-pill";
@@ -917,17 +832,498 @@ export async function initOptionsController(
   clearLogBtn.className = "btn btn-sm";
   clearLogBtn.textContent = "Clear Log";
 
-  doc.append(diagnosticActions, diagnosticCountEl, refreshLogBtn, clearLogBtn);
-  doc.append(diagnosticHeader, diagnosticTitleWrap, diagnosticActions);
+  doc.append(actions, diagnosticCountEl, refreshLogBtn, clearLogBtn);
+  doc.append(header, titleWrap, actions);
 
   const diagnosticLogList = doc.createElement("div");
   diagnosticLogList.id = "diagnostic-log-list";
   diagnosticLogList.className = "diagnostic-log-list";
-  doc.append(diagnosticCard, diagnosticHeader, diagnosticLogList);
+  doc.append(card, header, diagnosticLogList);
 
-  doc.replaceChildren(root, header, form, regionsCard, diagnosticCard);
+  return { card, diagnosticCountEl, refreshLogBtn, clearLogBtn, diagnosticLogList };
+}
 
-  // State & synchronization helpers
+function renderDiagnosticEntryList(
+  doc: OptionsDocument,
+  diagnosticLogList: OptionsDomElement,
+  diagnosticCountEl: OptionsDomElement,
+  entries: DiagnosticLogEntry[],
+  botToken: string,
+): void {
+  diagnosticCountEl.textContent = `${entries.length} / ${DIAGNOSTIC_LOG_MAX_ENTRIES} entries`;
+
+  if (entries.length === 0) {
+    const empty = doc.createElement("div");
+    empty.className = "diagnostic-empty";
+    empty.textContent = "No diagnostic events recorded yet.";
+    doc.replaceChildren(diagnosticLogList, empty);
+    return;
+  }
+
+  const nodes: OptionsDomElement[] = [];
+  for (const entry of entries) {
+    const row = doc.createElement("article");
+    row.className = "diagnostic-entry";
+    row.setAttribute("data-entry-id", entry.id);
+    row.setAttribute("data-level", entry.level);
+
+    const meta = doc.createElement("div");
+    meta.className = "diagnostic-entry-header";
+
+    const levelBadge = doc.createElement("span");
+    levelBadge.className = `diagnostic-level diagnostic-level--${entry.level}`;
+    levelBadge.textContent = entry.level.toUpperCase();
+
+    const categoryEl = doc.createElement("span");
+    categoryEl.className = "diagnostic-category";
+    categoryEl.textContent = entry.category;
+
+    const timestampEl = doc.createElement("span");
+    timestampEl.className = "diagnostic-timestamp";
+    timestampEl.textContent = formatDiagnosticTimestamp(entry.timestampMs);
+
+    doc.append(meta, levelBadge, categoryEl, timestampEl);
+
+    const msgEl = doc.createElement("div");
+    msgEl.className = "diagnostic-message";
+    msgEl.textContent = sanitizeDiagnosticText(entry.message, botToken);
+
+    doc.append(row, meta, msgEl);
+    nodes.push(row);
+  }
+
+  doc.replaceChildren(diagnosticLogList, ...nodes);
+}
+
+function bindTokenVisibilityToggle(
+  toggleBtn: OptionsButtonElement,
+  tokenInput: OptionsInputElement,
+): void {
+  toggleBtn.addEventListener("click", () => {
+    const currentlyMasked = tokenInput.type !== "text";
+    tokenInput.type = currentlyMasked ? "text" : "password";
+    tokenInput.setAttribute("type", tokenInput.type);
+    toggleBtn.textContent = currentlyMasked ? "Hide" : "Show";
+    toggleBtn.setAttribute("aria-pressed", currentlyMasked ? "true" : "false");
+    toggleBtn.setAttribute(
+      "aria-label",
+      currentlyMasked ? "Hide Telegram Bot Token" : "Show Telegram Bot Token",
+    );
+  });
+}
+
+function bindAudioPreviewHandler(options: {
+  cue: "instant-order" | "incoming-chat";
+  button: OptionsButtonElement;
+  feedbackEl: OptionsDomElement;
+  volumeInput: OptionsInputElement;
+  volumeErrorEl: OptionsDomElement;
+  repeatsInput: OptionsInputElement;
+  repeatsErrorEl: OptionsDomElement;
+  inFlightAudioPreviews: Set<"instant-order" | "incoming-chat">;
+  runtime: OptionsRuntimeApi;
+  getBotToken: () => string;
+}): void {
+  options.button.addEventListener("click", () => {
+    if (options.inFlightAudioPreviews.has(options.cue)) {
+      return;
+    }
+    const volumeParsed = ExtensionConfigShape.instantOrderVolume.safeParse(
+      parseIntegerInputValue(options.volumeInput.value),
+    );
+    const repeatsParsed = ExtensionConfigShape.instantOrderRepeats.safeParse(
+      parseIntegerInputValue(options.repeatsInput.value),
+    );
+
+    setFieldError(
+      options.volumeInput,
+      options.volumeErrorEl,
+      volumeParsed.success ? undefined : volumeParsed.error.issues[0]?.message,
+    );
+    setFieldError(
+      options.repeatsInput,
+      options.repeatsErrorEl,
+      repeatsParsed.success ? undefined : repeatsParsed.error.issues[0]?.message,
+    );
+
+    if (!volumeParsed.success || !repeatsParsed.success) {
+      setInlineFeedback(
+        options.feedbackEl,
+        "fail",
+        "Fix audio volume (0–100%) and repeat count (1–5) before previewing.",
+      );
+      return;
+    }
+
+    options.inFlightAudioPreviews.add(options.cue);
+    options.button.disabled = true;
+    setInlineFeedback(options.feedbackEl, null, "");
+
+    void (async () => {
+      try {
+        const response = await options.runtime.sendMessage({
+          type: RUNTIME_COMMANDS.previewAudio,
+          cue: options.cue,
+          volumePercent: volumeParsed.data,
+          repeatCount: repeatsParsed.data,
+        });
+        const parsed = PreviewAudioResponseSchema.safeParse(response);
+        if (parsed.success && parsed.data.ok) {
+          const msg =
+            parsed.data.result?.skippedReason === "muted"
+              ? "Audio preview skipped because volume is 0% (muted)."
+              : "Audio preview played.";
+          setInlineFeedback(options.feedbackEl, "pass", msg);
+        } else {
+          const detail = parsed.success
+            ? (parsed.data.result?.error ??
+              parsed.data.error ??
+              "Audio preview failed.")
+            : "Unexpected response while previewing audio.";
+          setInlineFeedback(
+            options.feedbackEl,
+            "fail",
+            sanitizeDiagnosticText(detail, options.getBotToken()),
+          );
+        }
+      } catch (error: unknown) {
+        const detail = error instanceof Error ? error.message : String(error);
+        setInlineFeedback(
+          options.feedbackEl,
+          "fail",
+          sanitizeDiagnosticText(detail, options.getBotToken()),
+        );
+      } finally {
+        options.inFlightAudioPreviews.delete(options.cue);
+        options.button.disabled = false;
+      }
+    })();
+  });
+}
+
+function bindTestTelegramHandler(options: {
+  testTelegramBtn: OptionsButtonElement;
+  testTelegramFeedback: OptionsDomElement;
+  tokenInput: OptionsInputElement;
+  tokenError: OptionsDomElement;
+  chatIdInput: OptionsInputElement;
+  chatIdError: OptionsDomElement;
+  storage: LocalStorageAdapter;
+  runtime: OptionsRuntimeApi;
+  nowMs: () => number;
+  dirtyFields: Set<keyof ExtensionConfig>;
+  getCurrentConfig: () => ExtensionConfig;
+  setCurrentConfig: (next: ExtensionConfig) => void;
+  applyValidationErrors: (errors: ConfigValidationErrors) => void;
+  refreshDiagnosticLog: () => Promise<void>;
+}): void {
+  let isTestingTelegram = false;
+  options.testTelegramBtn.addEventListener("click", () => {
+    if (isTestingTelegram) {
+      return;
+    }
+
+    const tokenValue = options.tokenInput.value.trim();
+    const chatIdValue = options.chatIdInput.value.trim();
+
+    let tokenErrorMsg: string | undefined;
+    if (tokenValue.length === 0) {
+      tokenErrorMsg = "Telegram Bot Token is required before testing.";
+    } else if (!TELEGRAM_BOT_TOKEN_REGEX.test(tokenValue)) {
+      tokenErrorMsg = "Telegram Bot Token must match '<digits>:<secret>' with no spaces.";
+    }
+
+    let chatIdErrorMsg: string | undefined;
+    if (chatIdValue.length === 0) {
+      chatIdErrorMsg = "Telegram Chat ID is required before testing.";
+    } else if (!TELEGRAM_CHAT_ID_REGEX.test(chatIdValue)) {
+      chatIdErrorMsg =
+        "Telegram Chat ID must be a numeric ID (e.g. '123456789' or '-1001234567890').";
+    }
+
+    setFieldError(options.tokenInput, options.tokenError, tokenErrorMsg);
+    setFieldError(options.chatIdInput, options.chatIdError, chatIdErrorMsg);
+
+    if (tokenErrorMsg || chatIdErrorMsg) {
+      setInlineFeedback(
+        options.testTelegramFeedback,
+        "fail",
+        "Enter a valid Telegram Bot Token and Chat ID before sending a test message.",
+      );
+      return;
+    }
+
+    isTestingTelegram = true;
+    options.testTelegramBtn.disabled = true;
+    setInlineFeedback(options.testTelegramFeedback, null, "");
+
+    void (async () => {
+      try {
+        const currentConfig = options.getCurrentConfig();
+        if (
+          tokenValue !== currentConfig.telegramBotToken ||
+          chatIdValue !== currentConfig.telegramChatId
+        ) {
+          const savedCredentials = await updateValidatedConfig(
+            options.storage,
+            {
+              telegramBotToken: tokenValue,
+              telegramChatId: chatIdValue,
+            },
+            { nowMs: options.nowMs },
+          );
+          if (!savedCredentials.ok) {
+            options.applyValidationErrors(savedCredentials.errors);
+            setInlineFeedback(
+              options.testTelegramFeedback,
+              "fail",
+              "Enter valid Telegram credentials before sending a test message.",
+            );
+            return;
+          }
+          options.setCurrentConfig(savedCredentials.config);
+          options.dirtyFields.delete("telegramBotToken");
+          options.dirtyFields.delete("telegramChatId");
+        }
+
+        const response = await options.runtime.sendMessage({
+          type: RUNTIME_COMMANDS.testTelegram,
+        });
+        const parsed = TestTelegramResponseSchema.safeParse(response);
+        if (parsed.success && parsed.data.ok) {
+          setInlineFeedback(
+            options.testTelegramFeedback,
+            "pass",
+            "Test Telegram message sent.",
+          );
+        } else if (parsed.success) {
+          setInlineFeedback(
+            options.testTelegramFeedback,
+            "fail",
+            extractTelegramFailureMessage(parsed.data, tokenValue),
+          );
+        } else {
+          setInlineFeedback(
+            options.testTelegramFeedback,
+            "fail",
+            "Unexpected response while testing Telegram delivery.",
+          );
+        }
+        await options.refreshDiagnosticLog();
+      } catch (error: unknown) {
+        const detail = error instanceof Error ? error.message : String(error);
+        setInlineFeedback(
+          options.testTelegramFeedback,
+          "fail",
+          sanitizeDiagnosticText(detail, tokenValue),
+        );
+      } finally {
+        isTestingTelegram = false;
+        options.testTelegramBtn.disabled = false;
+      }
+    })();
+  });
+}
+
+function bindRegionCheckboxHandlers(options: {
+  regionCheckboxes: Map<SellerRegionId, OptionsInputElement>;
+  regionFeedback: OptionsDomElement;
+  inFlightRegionRequests: Set<SellerRegionId>;
+  permissionsAdapter: SellerRegionPermissionsAdapter;
+  runtime: OptionsRuntimeApi;
+  getCurrentConfig: () => ExtensionConfig;
+  setCurrentConfig: (next: ExtensionConfig) => void;
+}): void {
+  for (const regionId of OPTIONAL_SELLER_REGION_IDS) {
+    const checkbox = options.regionCheckboxes.get(regionId);
+    if (!checkbox) {
+      continue;
+    }
+    const region = SELLER_REGIONS[regionId];
+
+    checkbox.addEventListener("change", () => {
+      if (options.inFlightRegionRequests.has(regionId)) {
+        checkbox.checked = options.getCurrentConfig().enabledRegions.includes(regionId);
+        return;
+      }
+
+      const wantsEnable = checkbox.checked;
+      options.inFlightRegionRequests.add(regionId);
+      checkbox.disabled = true;
+      setInlineFeedback(options.regionFeedback, null, "");
+
+      void (async () => {
+        try {
+          if (wantsEnable) {
+            const result = await options.permissionsAdapter.enableSellerRegion(regionId);
+            if (!result.granted) {
+              checkbox.checked = false;
+              options.setCurrentConfig(result.config);
+              setInlineFeedback(
+                options.regionFeedback,
+                "fail",
+                `Permission denied for ${region.label} (${region.id}). Region was not enabled.`,
+              );
+              return;
+            }
+            checkbox.checked = true;
+            options.setCurrentConfig(result.config);
+            setInlineFeedback(
+              options.regionFeedback,
+              "pass",
+              `Enabled ${region.label} (${region.id}).`,
+            );
+          } else {
+            const updatedConfig =
+              await options.permissionsAdapter.disableSellerRegion(regionId);
+            options.setCurrentConfig(updatedConfig);
+            checkbox.checked = false;
+            setInlineFeedback(
+              options.regionFeedback,
+              "pass",
+              `Disabled ${region.label} (${region.id}).`,
+            );
+          }
+
+          try {
+            await options.runtime.sendMessage({
+              type: RUNTIME_COMMANDS.reconcilePermissions,
+            });
+          } catch {
+            // Service Worker wake-up is best-effort; storage listener also reconciles.
+          }
+        } catch (error: unknown) {
+          const currentConfig = options.getCurrentConfig();
+          checkbox.checked = currentConfig.enabledRegions.includes(regionId);
+          const detail = error instanceof Error ? error.message : String(error);
+          setInlineFeedback(
+            options.regionFeedback,
+            "fail",
+            wantsEnable
+              ? `Permission denied or unavailable for ${region.label} (${region.id}): ${sanitizeDiagnosticText(detail, currentConfig.telegramBotToken)}`
+              : `Failed to update ${region.label} (${region.id}): ${sanitizeDiagnosticText(detail, currentConfig.telegramBotToken)}`,
+          );
+        } finally {
+          options.inFlightRegionRequests.delete(regionId);
+          checkbox.disabled = false;
+        }
+      })();
+    });
+  }
+}
+
+function bindFormSubmitHandler(options: {
+  form: OptionsFormElement;
+  saveSettingsBtn: OptionsButtonElement;
+  saveFeedback: OptionsDomElement;
+  storage: LocalStorageAdapter;
+  nowMs: () => number;
+  dirtyFields: Set<keyof ExtensionConfig>;
+  buildFormPatch: () => Record<string, unknown>;
+  getCurrentConfig: () => ExtensionConfig;
+  setCurrentConfig: (next: ExtensionConfig) => void;
+  clearAllFieldErrors: () => void;
+  applyValidationErrors: (errors: ConfigValidationErrors) => void;
+  syncFormFromConfig: (config: ExtensionConfig) => void;
+  refreshDiagnosticLog: () => Promise<void>;
+}): void {
+  let isSaving = false;
+  options.form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (isSaving) {
+      return;
+    }
+
+    const patch = options.buildFormPatch();
+    const validation = validateConfigUpdate(patch, options.getCurrentConfig());
+    if (!validation.ok) {
+      options.applyValidationErrors(validation.errors);
+      setInlineFeedback(
+        options.saveFeedback,
+        "fail",
+        validation.errors._form ?? "Please fix the highlighted fields before saving.",
+      );
+      return;
+    }
+
+    isSaving = true;
+    options.saveSettingsBtn.disabled = true;
+    options.clearAllFieldErrors();
+    setInlineFeedback(options.saveFeedback, null, "");
+
+    void (async () => {
+      try {
+        const result = await updateValidatedConfig(options.storage, patch, {
+          nowMs: options.nowMs,
+        });
+        if (!result.ok) {
+          options.applyValidationErrors(result.errors);
+          setInlineFeedback(
+            options.saveFeedback,
+            "fail",
+            result.errors._form ?? "Please fix the highlighted fields before saving.",
+          );
+          await options.refreshDiagnosticLog();
+          return;
+        }
+        options.setCurrentConfig(result.config);
+        options.dirtyFields.clear();
+        options.syncFormFromConfig(result.config);
+        setInlineFeedback(options.saveFeedback, "pass", "Settings saved.");
+        await options.refreshDiagnosticLog();
+      } catch (error: unknown) {
+        const detail = error instanceof Error ? error.message : String(error);
+        setInlineFeedback(
+          options.saveFeedback,
+          "fail",
+          sanitizeDiagnosticText(detail, options.getCurrentConfig().telegramBotToken),
+        );
+      } finally {
+        isSaving = false;
+        options.saveSettingsBtn.disabled = false;
+      }
+    })();
+  });
+}
+
+export async function initOptionsController(
+  deps: OptionsControllerDeps = {},
+): Promise<OptionsControllerHandle> {
+  const doc = deps.document ?? createDefaultDomDocument(document);
+  const root = deps.root ?? doc.getElementById("app");
+  if (!root) {
+    throw new Error("Options root element #app not found");
+  }
+
+  const storage = createChromeLocalStorageAdapter(deps.storageLocal);
+  const permissionsApi = deps.permissions ?? createSafeDefaultPermissionsApi();
+  const scriptingApi = deps.scripting ?? createSafeDefaultScriptingApi();
+  const runtime = deps.runtime ?? createDefaultRuntimeApi();
+  const nowMs = deps.nowMs ?? (() => Date.now());
+
+  const permissionsAdapter = createSellerRegionPermissionsAdapter({
+    storage,
+    permissions: permissionsApi,
+    scripting: scriptingApi,
+    nowMs,
+  });
+
+  const header = buildHeaderSection(doc);
+  const form = doc.createElement("form");
+  form.id = "options-form";
+  form.className = "options-form";
+  form.noValidate = true;
+
+  const telegram = buildTelegramCard(doc);
+  const timing = buildTimingCard(doc);
+  const audio = buildAudioCard(doc);
+  const save = buildSaveCard(doc);
+  doc.append(form, telegram.card, timing.card, audio.card, save.card);
+
+  const regions = buildRegionsCard(doc);
+  const diagnostic = buildDiagnosticCard(doc);
+  doc.replaceChildren(root, header, form, regions.card, diagnostic.card);
+
   const hasPermissionsBackend =
     Boolean(deps.permissions) ||
     (typeof chrome !== "undefined" && Boolean(chrome.permissions));
@@ -938,10 +1334,13 @@ export async function initOptionsController(
       // Keep Options usable if Chrome permissions reconciliation fails transiently.
     }
   }
+
   let currentConfig: ExtensionConfig = await loadValidatedConfig(storage, { nowMs });
   let renderedDiagnostics: DiagnosticLogEntry[] = [];
   let diagnosticRefreshSeq = 0;
   const dirtyFields = new Set<keyof ExtensionConfig>();
+  const inFlightRegionRequests = new Set<SellerRegionId>();
+  const inFlightAudioPreviews = new Set<"instant-order" | "incoming-chat">();
 
   const fieldErrorEntries: Array<
     readonly [
@@ -949,15 +1348,48 @@ export async function initOptionsController(
       { input: OptionsInputElement; errorEl: OptionsDomElement },
     ]
   > = [
-    ["telegramBotToken", { input: tokenInput, errorEl: tokenError }],
-    ["telegramChatId", { input: chatIdInput, errorEl: chatIdError }],
-    ["refreshIntervalSeconds", { input: refreshField.input, errorEl: refreshField.errorEl }],
-    ["idleGuardSeconds", { input: idleGuardField.input, errorEl: idleGuardField.errorEl }],
-    ["chatCooldownSeconds", { input: chatCooldownField.input, errorEl: chatCooldownField.errorEl }],
-    ["instantOrderVolume", { input: orderVolumeField.input, errorEl: orderVolumeField.errorEl }],
-    ["instantOrderRepeats", { input: orderRepeatsField.input, errorEl: orderRepeatsField.errorEl }],
-    ["incomingChatVolume", { input: chatVolumeField.input, errorEl: chatVolumeField.errorEl }],
-    ["incomingChatRepeats", { input: chatRepeatsField.input, errorEl: chatRepeatsField.errorEl }],
+    ["telegramBotToken", { input: telegram.tokenInput, errorEl: telegram.tokenError }],
+    ["telegramChatId", { input: telegram.chatIdInput, errorEl: telegram.chatIdError }],
+    [
+      "refreshIntervalSeconds",
+      { input: timing.refreshField.input, errorEl: timing.refreshField.errorEl },
+    ],
+    [
+      "idleGuardSeconds",
+      { input: timing.idleGuardField.input, errorEl: timing.idleGuardField.errorEl },
+    ],
+    [
+      "chatCooldownSeconds",
+      { input: timing.chatCooldownField.input, errorEl: timing.chatCooldownField.errorEl },
+    ],
+    [
+      "instantOrderVolume",
+      {
+        input: audio.orderAudio.volumeField.input,
+        errorEl: audio.orderAudio.volumeField.errorEl,
+      },
+    ],
+    [
+      "instantOrderRepeats",
+      {
+        input: audio.orderAudio.repeatsField.input,
+        errorEl: audio.orderAudio.repeatsField.errorEl,
+      },
+    ],
+    [
+      "incomingChatVolume",
+      {
+        input: audio.chatAudio.volumeField.input,
+        errorEl: audio.chatAudio.volumeField.errorEl,
+      },
+    ],
+    [
+      "incomingChatRepeats",
+      {
+        input: audio.chatAudio.repeatsField.input,
+        errorEl: audio.chatAudio.repeatsField.errorEl,
+      },
+    ],
   ];
 
   function clearAllFieldErrors(): void {
@@ -984,130 +1416,130 @@ export async function initOptionsController(
   }> = [
     {
       key: "telegramEnabled",
-      input: telegramEnabledRow.input,
+      input: telegram.telegramEnabledInput,
       eventType: "change",
       applyToInput: (config) => {
-        telegramEnabledRow.input.checked = config.telegramEnabled;
+        telegram.telegramEnabledInput.checked = config.telegramEnabled;
       },
     },
     {
       key: "telegramBotToken",
-      input: tokenInput,
+      input: telegram.tokenInput,
       eventType: "input",
       applyToInput: (config) => {
-        tokenInput.value = config.telegramBotToken;
+        telegram.tokenInput.value = config.telegramBotToken;
       },
     },
     {
       key: "telegramChatId",
-      input: chatIdInput,
+      input: telegram.chatIdInput,
       eventType: "input",
       applyToInput: (config) => {
-        chatIdInput.value = config.telegramChatId;
+        telegram.chatIdInput.value = config.telegramChatId;
       },
     },
     {
       key: "monitoringEnabled",
-      input: monitoringEnabledRow.input,
+      input: timing.monitoringEnabledInput,
       eventType: "change",
       applyToInput: (config) => {
-        monitoringEnabledRow.input.checked = config.monitoringEnabled;
+        timing.monitoringEnabledInput.checked = config.monitoringEnabled;
       },
     },
     {
       key: "instantOrderEnabled",
-      input: instantOrderEnabledRow.input,
+      input: timing.instantOrderEnabledInput,
       eventType: "change",
       applyToInput: (config) => {
-        instantOrderEnabledRow.input.checked = config.instantOrderEnabled;
+        timing.instantOrderEnabledInput.checked = config.instantOrderEnabled;
       },
     },
     {
       key: "incomingChatEnabled",
-      input: incomingChatEnabledRow.input,
+      input: timing.incomingChatEnabledInput,
       eventType: "change",
       applyToInput: (config) => {
-        incomingChatEnabledRow.input.checked = config.incomingChatEnabled;
+        timing.incomingChatEnabledInput.checked = config.incomingChatEnabled;
       },
     },
     {
       key: "notifyChatWhenTabActive",
-      input: notifyChatActiveRow.input,
+      input: timing.notifyChatActiveInput,
       eventType: "change",
       applyToInput: (config) => {
-        notifyChatActiveRow.input.checked = config.notifyChatWhenTabActive;
+        timing.notifyChatActiveInput.checked = config.notifyChatWhenTabActive;
       },
     },
     {
       key: "refreshIntervalSeconds",
-      input: refreshField.input,
+      input: timing.refreshField.input,
       eventType: "input",
       applyToInput: (config) => {
-        refreshField.input.value = String(config.refreshIntervalSeconds);
+        timing.refreshField.input.value = String(config.refreshIntervalSeconds);
       },
     },
     {
       key: "idleGuardSeconds",
-      input: idleGuardField.input,
+      input: timing.idleGuardField.input,
       eventType: "input",
       applyToInput: (config) => {
-        idleGuardField.input.value = String(config.idleGuardSeconds);
+        timing.idleGuardField.input.value = String(config.idleGuardSeconds);
       },
     },
     {
       key: "chatCooldownSeconds",
-      input: chatCooldownField.input,
+      input: timing.chatCooldownField.input,
       eventType: "input",
       applyToInput: (config) => {
-        chatCooldownField.input.value = String(config.chatCooldownSeconds);
+        timing.chatCooldownField.input.value = String(config.chatCooldownSeconds);
       },
     },
     {
       key: "desktopNotificationsEnabled",
-      input: desktopNotificationsRow.input,
+      input: audio.desktopNotificationsInput,
       eventType: "change",
       applyToInput: (config) => {
-        desktopNotificationsRow.input.checked = config.desktopNotificationsEnabled;
+        audio.desktopNotificationsInput.checked = config.desktopNotificationsEnabled;
       },
     },
     {
       key: "audioAlertsEnabled",
-      input: audioAlertsRow.input,
+      input: audio.audioAlertsInput,
       eventType: "change",
       applyToInput: (config) => {
-        audioAlertsRow.input.checked = config.audioAlertsEnabled;
+        audio.audioAlertsInput.checked = config.audioAlertsEnabled;
       },
     },
     {
       key: "instantOrderVolume",
-      input: orderVolumeField.input,
+      input: audio.orderAudio.volumeField.input,
       eventType: "input",
       applyToInput: (config) => {
-        orderVolumeField.input.value = String(config.instantOrderVolume);
+        audio.orderAudio.volumeField.input.value = String(config.instantOrderVolume);
       },
     },
     {
       key: "instantOrderRepeats",
-      input: orderRepeatsField.input,
+      input: audio.orderAudio.repeatsField.input,
       eventType: "input",
       applyToInput: (config) => {
-        orderRepeatsField.input.value = String(config.instantOrderRepeats);
+        audio.orderAudio.repeatsField.input.value = String(config.instantOrderRepeats);
       },
     },
     {
       key: "incomingChatVolume",
-      input: chatVolumeField.input,
+      input: audio.chatAudio.volumeField.input,
       eventType: "input",
       applyToInput: (config) => {
-        chatVolumeField.input.value = String(config.incomingChatVolume);
+        audio.chatAudio.volumeField.input.value = String(config.incomingChatVolume);
       },
     },
     {
       key: "incomingChatRepeats",
-      input: chatRepeatsField.input,
+      input: audio.chatAudio.repeatsField.input,
       eventType: "input",
       applyToInput: (config) => {
-        chatRepeatsField.input.value = String(config.incomingChatRepeats);
+        audio.chatAudio.repeatsField.input.value = String(config.incomingChatRepeats);
       },
     },
   ];
@@ -1125,7 +1557,7 @@ export async function initOptionsController(
     }
 
     for (const regionId of OPTIONAL_SELLER_REGION_IDS) {
-      const checkbox = regionCheckboxes.get(regionId);
+      const checkbox = regions.regionCheckboxes.get(regionId);
       if (checkbox && (!respectDirty || !inFlightRegionRequests.has(regionId))) {
         checkbox.checked = config.enabledRegions.includes(regionId);
       }
@@ -1134,73 +1566,34 @@ export async function initOptionsController(
 
   function buildFormPatch(): Record<string, unknown> {
     return {
-      monitoringEnabled: monitoringEnabledRow.input.checked,
-      instantOrderEnabled: instantOrderEnabledRow.input.checked,
-      incomingChatEnabled: incomingChatEnabledRow.input.checked,
-      refreshIntervalSeconds: parseIntegerInputValue(refreshField.input.value),
-      idleGuardSeconds: parseIntegerInputValue(idleGuardField.input.value),
-      chatCooldownSeconds: parseIntegerInputValue(chatCooldownField.input.value),
-      notifyChatWhenTabActive: notifyChatActiveRow.input.checked,
-      desktopNotificationsEnabled: desktopNotificationsRow.input.checked,
-      audioAlertsEnabled: audioAlertsRow.input.checked,
-      instantOrderVolume: parseIntegerInputValue(orderVolumeField.input.value),
-      incomingChatVolume: parseIntegerInputValue(chatVolumeField.input.value),
-      instantOrderRepeats: parseIntegerInputValue(orderRepeatsField.input.value),
-      incomingChatRepeats: parseIntegerInputValue(chatRepeatsField.input.value),
-      telegramEnabled: telegramEnabledRow.input.checked,
-      telegramBotToken: tokenInput.value.trim(),
-      telegramChatId: chatIdInput.value.trim(),
+      monitoringEnabled: timing.monitoringEnabledInput.checked,
+      instantOrderEnabled: timing.instantOrderEnabledInput.checked,
+      incomingChatEnabled: timing.incomingChatEnabledInput.checked,
+      refreshIntervalSeconds: parseIntegerInputValue(timing.refreshField.input.value),
+      idleGuardSeconds: parseIntegerInputValue(timing.idleGuardField.input.value),
+      chatCooldownSeconds: parseIntegerInputValue(timing.chatCooldownField.input.value),
+      notifyChatWhenTabActive: timing.notifyChatActiveInput.checked,
+      desktopNotificationsEnabled: audio.desktopNotificationsInput.checked,
+      audioAlertsEnabled: audio.audioAlertsInput.checked,
+      instantOrderVolume: parseIntegerInputValue(audio.orderAudio.volumeField.input.value),
+      incomingChatVolume: parseIntegerInputValue(audio.chatAudio.volumeField.input.value),
+      instantOrderRepeats: parseIntegerInputValue(audio.orderAudio.repeatsField.input.value),
+      incomingChatRepeats: parseIntegerInputValue(audio.chatAudio.repeatsField.input.value),
+      telegramEnabled: telegram.telegramEnabledInput.checked,
+      telegramBotToken: telegram.tokenInput.value.trim(),
+      telegramChatId: telegram.chatIdInput.value.trim(),
     };
   }
 
   function renderDiagnosticEntries(entries: DiagnosticLogEntry[]): void {
     renderedDiagnostics = entries;
-    diagnosticCountEl.textContent = `${entries.length} / ${DIAGNOSTIC_LOG_MAX_ENTRIES} entries`;
-
-    if (entries.length === 0) {
-      const empty = doc.createElement("div");
-      empty.className = "diagnostic-empty";
-      empty.textContent = "No diagnostic events recorded yet.";
-      doc.replaceChildren(diagnosticLogList, empty);
-      return;
-    }
-
-    const nodes: OptionsDomElement[] = [];
-    for (const entry of entries) {
-      const row = doc.createElement("article");
-      row.className = "diagnostic-entry";
-      row.setAttribute("data-entry-id", entry.id);
-      row.setAttribute("data-level", entry.level);
-
-      const meta = doc.createElement("div");
-      meta.className = "diagnostic-entry-header";
-
-      const levelBadge = doc.createElement("span");
-      levelBadge.className = `diagnostic-level diagnostic-level--${entry.level}`;
-      levelBadge.textContent = entry.level.toUpperCase();
-
-      const categoryEl = doc.createElement("span");
-      categoryEl.className = "diagnostic-category";
-      categoryEl.textContent = entry.category;
-
-      const timestampEl = doc.createElement("span");
-      timestampEl.className = "diagnostic-timestamp";
-      timestampEl.textContent = formatDiagnosticTimestamp(entry.timestampMs);
-
-      doc.append(meta, levelBadge, categoryEl, timestampEl);
-
-      const msgEl = doc.createElement("div");
-      msgEl.className = "diagnostic-message";
-      msgEl.textContent = sanitizeDiagnosticText(
-        entry.message,
-        currentConfig.telegramBotToken,
-      );
-
-      doc.append(row, meta, msgEl);
-      nodes.push(row);
-    }
-
-    doc.replaceChildren(diagnosticLogList, ...nodes);
+    renderDiagnosticEntryList(
+      doc,
+      diagnostic.diagnosticLogList,
+      diagnostic.diagnosticCountEl,
+      entries,
+      currentConfig.telegramBotToken,
+    );
   }
 
   async function refreshDiagnosticLog(): Promise<void> {
@@ -1215,370 +1608,82 @@ export async function initOptionsController(
     renderDiagnosticEntries(entries);
   }
 
-  // Reveal/mask Bot Token toggle
-  toggleTokenVisibilityBtn.addEventListener("click", () => {
-    const currentlyMasked = tokenInput.type !== "text";
-    tokenInput.type = currentlyMasked ? "text" : "password";
-    tokenInput.setAttribute("type", tokenInput.type);
-    toggleTokenVisibilityBtn.textContent = currentlyMasked ? "Hide" : "Show";
-    toggleTokenVisibilityBtn.setAttribute(
-      "aria-pressed",
-      currentlyMasked ? "true" : "false",
-    );
-    toggleTokenVisibilityBtn.setAttribute(
-      "aria-label",
-      currentlyMasked ? "Hide Telegram Bot Token" : "Show Telegram Bot Token",
-    );
+  bindTokenVisibilityToggle(telegram.toggleTokenVisibilityBtn, telegram.tokenInput);
+
+  bindFormSubmitHandler({
+    form,
+    saveSettingsBtn: save.saveSettingsBtn,
+    saveFeedback: save.saveFeedback,
+    storage,
+    nowMs,
+    dirtyFields,
+    buildFormPatch,
+    getCurrentConfig: () => currentConfig,
+    setCurrentConfig: (next) => {
+      currentConfig = next;
+    },
+    clearAllFieldErrors,
+    applyValidationErrors,
+    syncFormFromConfig,
+    refreshDiagnosticLog,
   });
 
-  // Form submit handler
-  let isSaving = false;
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    if (isSaving) {
-      return;
-    }
-
-    const patch = buildFormPatch();
-    const validation = validateConfigUpdate(patch, currentConfig);
-    if (!validation.ok) {
-      applyValidationErrors(validation.errors);
-      setInlineFeedback(
-        saveFeedback,
-        "fail",
-        validation.errors._form ?? "Please fix the highlighted fields before saving.",
-      );
-      return;
-    }
-
-    isSaving = true;
-    saveSettingsBtn.disabled = true;
-    clearAllFieldErrors();
-    setInlineFeedback(saveFeedback, null, "");
-
-    void (async () => {
-      try {
-        const result = await updateValidatedConfig(storage, patch, { nowMs });
-        if (!result.ok) {
-          applyValidationErrors(result.errors);
-          setInlineFeedback(
-            saveFeedback,
-            "fail",
-            result.errors._form ?? "Please fix the highlighted fields before saving.",
-          );
-          await refreshDiagnosticLog();
-          return;
-        }
-        currentConfig = result.config;
-        dirtyFields.clear();
-        syncFormFromConfig(currentConfig);
-        setInlineFeedback(saveFeedback, "pass", "Settings saved.");
-        await refreshDiagnosticLog();
-      } catch (error: unknown) {
-        const detail = error instanceof Error ? error.message : String(error);
-        setInlineFeedback(
-          saveFeedback,
-          "fail",
-          sanitizeDiagnosticText(detail, currentConfig.telegramBotToken),
-        );
-      } finally {
-        isSaving = false;
-        saveSettingsBtn.disabled = false;
-      }
-    })();
-  });
-
-  // Audio preview buttons
-  const inFlightAudioPreviews = new Set<"instant-order" | "incoming-chat">();
-
-  function bindAudioPreview(options: {
-    cue: "instant-order" | "incoming-chat";
-    button: OptionsButtonElement;
-    feedbackEl: OptionsDomElement;
-    volumeInput: OptionsInputElement;
-    volumeErrorEl: OptionsDomElement;
-    repeatsInput: OptionsInputElement;
-    repeatsErrorEl: OptionsDomElement;
-  }): void {
-    options.button.addEventListener("click", () => {
-      if (inFlightAudioPreviews.has(options.cue)) {
-        return;
-      }
-      const volumeParsed = ExtensionConfigShape.instantOrderVolume.safeParse(
-        parseIntegerInputValue(options.volumeInput.value),
-      );
-      const repeatsParsed = ExtensionConfigShape.instantOrderRepeats.safeParse(
-        parseIntegerInputValue(options.repeatsInput.value),
-      );
-
-      setFieldError(
-        options.volumeInput,
-        options.volumeErrorEl,
-        volumeParsed.success ? undefined : volumeParsed.error.issues[0]?.message,
-      );
-      setFieldError(
-        options.repeatsInput,
-        options.repeatsErrorEl,
-        repeatsParsed.success ? undefined : repeatsParsed.error.issues[0]?.message,
-      );
-
-      if (!volumeParsed.success || !repeatsParsed.success) {
-        setInlineFeedback(
-          options.feedbackEl,
-          "fail",
-          "Fix audio volume (0–100%) and repeat count (1–5) before previewing.",
-        );
-        return;
-      }
-
-      inFlightAudioPreviews.add(options.cue);
-      options.button.disabled = true;
-      setInlineFeedback(options.feedbackEl, null, "");
-
-      void (async () => {
-        try {
-          const response = await runtime.sendMessage({
-            type: RUNTIME_COMMANDS.previewAudio,
-            cue: options.cue,
-            volumePercent: volumeParsed.data,
-            repeatCount: repeatsParsed.data,
-          });
-          const parsed = PreviewAudioResponseSchema.safeParse(response);
-          if (parsed.success && parsed.data.ok) {
-            const msg =
-              parsed.data.result?.skippedReason === "muted"
-                ? "Audio preview skipped because volume is 0% (muted)."
-                : "Audio preview played.";
-            setInlineFeedback(options.feedbackEl, "pass", msg);
-          } else {
-            const detail =
-              parsed.success
-                ? (parsed.data.result?.error ??
-                  parsed.data.error ??
-                  "Audio preview failed.")
-                : "Unexpected response while previewing audio.";
-            setInlineFeedback(
-              options.feedbackEl,
-              "fail",
-              sanitizeDiagnosticText(detail, currentConfig.telegramBotToken),
-            );
-          }
-        } catch (error: unknown) {
-          const detail = error instanceof Error ? error.message : String(error);
-          setInlineFeedback(
-            options.feedbackEl,
-            "fail",
-            sanitizeDiagnosticText(detail, currentConfig.telegramBotToken),
-          );
-        } finally {
-          inFlightAudioPreviews.delete(options.cue);
-          options.button.disabled = false;
-        }
-      })();
-    });
-  }
-
-  bindAudioPreview({
+  bindAudioPreviewHandler({
     cue: "instant-order",
-    button: previewOrderAudioBtn,
-    feedbackEl: previewOrderAudioFeedback,
-    volumeInput: orderVolumeField.input,
-    volumeErrorEl: orderVolumeField.errorEl,
-    repeatsInput: orderRepeatsField.input,
-    repeatsErrorEl: orderRepeatsField.errorEl,
+    button: audio.orderAudio.previewBtn,
+    feedbackEl: audio.orderAudio.feedbackEl,
+    volumeInput: audio.orderAudio.volumeField.input,
+    volumeErrorEl: audio.orderAudio.volumeField.errorEl,
+    repeatsInput: audio.orderAudio.repeatsField.input,
+    repeatsErrorEl: audio.orderAudio.repeatsField.errorEl,
+    inFlightAudioPreviews,
+    runtime,
+    getBotToken: () => currentConfig.telegramBotToken,
   });
 
-  bindAudioPreview({
+  bindAudioPreviewHandler({
     cue: "incoming-chat",
-    button: previewChatAudioBtn,
-    feedbackEl: previewChatAudioFeedback,
-    volumeInput: chatVolumeField.input,
-    volumeErrorEl: chatVolumeField.errorEl,
-    repeatsInput: chatRepeatsField.input,
-    repeatsErrorEl: chatRepeatsField.errorEl,
+    button: audio.chatAudio.previewBtn,
+    feedbackEl: audio.chatAudio.feedbackEl,
+    volumeInput: audio.chatAudio.volumeField.input,
+    volumeErrorEl: audio.chatAudio.volumeField.errorEl,
+    repeatsInput: audio.chatAudio.repeatsField.input,
+    repeatsErrorEl: audio.chatAudio.repeatsField.errorEl,
+    inFlightAudioPreviews,
+    runtime,
+    getBotToken: () => currentConfig.telegramBotToken,
   });
 
-  // Test Telegram button
-  let isTestingTelegram = false;
-  testTelegramBtn.addEventListener("click", () => {
-    if (isTestingTelegram) {
-      return;
-    }
-
-    const tokenValue = tokenInput.value.trim();
-    const chatIdValue = chatIdInput.value.trim();
-
-    let tokenErrorMsg: string | undefined;
-    if (tokenValue.length === 0) {
-      tokenErrorMsg = "Telegram Bot Token is required before testing.";
-    } else if (!TELEGRAM_BOT_TOKEN_REGEX.test(tokenValue)) {
-      tokenErrorMsg = "Telegram Bot Token must match '<digits>:<secret>' with no spaces.";
-    }
-
-    let chatIdErrorMsg: string | undefined;
-    if (chatIdValue.length === 0) {
-      chatIdErrorMsg = "Telegram Chat ID is required before testing.";
-    } else if (!TELEGRAM_CHAT_ID_REGEX.test(chatIdValue)) {
-      chatIdErrorMsg =
-        "Telegram Chat ID must be a numeric ID (e.g. '123456789' or '-1001234567890').";
-    }
-
-    setFieldError(tokenInput, tokenError, tokenErrorMsg);
-    setFieldError(chatIdInput, chatIdError, chatIdErrorMsg);
-
-    if (tokenErrorMsg || chatIdErrorMsg) {
-      setInlineFeedback(
-        testTelegramFeedback,
-        "fail",
-        "Enter a valid Telegram Bot Token and Chat ID before sending a test message.",
-      );
-      return;
-    }
-
-    isTestingTelegram = true;
-    testTelegramBtn.disabled = true;
-    setInlineFeedback(testTelegramFeedback, null, "");
-
-    void (async () => {
-      try {
-        if (
-          tokenValue !== currentConfig.telegramBotToken ||
-          chatIdValue !== currentConfig.telegramChatId
-        ) {
-          const savedCredentials = await updateValidatedConfig(
-            storage,
-            {
-              telegramBotToken: tokenValue,
-              telegramChatId: chatIdValue,
-            },
-            { nowMs },
-          );
-          if (!savedCredentials.ok) {
-            applyValidationErrors(savedCredentials.errors);
-            setInlineFeedback(
-              testTelegramFeedback,
-              "fail",
-              "Enter valid Telegram credentials before sending a test message.",
-            );
-            return;
-          }
-          currentConfig = savedCredentials.config;
-          dirtyFields.delete("telegramBotToken");
-          dirtyFields.delete("telegramChatId");
-        }
-
-        const response = await runtime.sendMessage({
-          type: RUNTIME_COMMANDS.testTelegram,
-        });
-        const parsed = TestTelegramResponseSchema.safeParse(response);
-        if (parsed.success && parsed.data.ok) {
-          setInlineFeedback(
-            testTelegramFeedback,
-            "pass",
-            "Test Telegram message sent.",
-          );
-        } else if (parsed.success) {
-          setInlineFeedback(
-            testTelegramFeedback,
-            "fail",
-            extractTelegramFailureMessage(parsed.data, tokenValue),
-          );
-        } else {
-          setInlineFeedback(
-            testTelegramFeedback,
-            "fail",
-            "Unexpected response while testing Telegram delivery.",
-          );
-        }
-        await refreshDiagnosticLog();
-      } catch (error: unknown) {
-        const detail = error instanceof Error ? error.message : String(error);
-        setInlineFeedback(
-          testTelegramFeedback,
-          "fail",
-          sanitizeDiagnosticText(detail, tokenValue),
-        );
-      } finally {
-        isTestingTelegram = false;
-        testTelegramBtn.disabled = false;
-      }
-    })();
+  bindTestTelegramHandler({
+    testTelegramBtn: telegram.testTelegramBtn,
+    testTelegramFeedback: telegram.testTelegramFeedback,
+    tokenInput: telegram.tokenInput,
+    tokenError: telegram.tokenError,
+    chatIdInput: telegram.chatIdInput,
+    chatIdError: telegram.chatIdError,
+    storage,
+    runtime,
+    nowMs,
+    dirtyFields,
+    getCurrentConfig: () => currentConfig,
+    setCurrentConfig: (next) => {
+      currentConfig = next;
+    },
+    applyValidationErrors,
+    refreshDiagnosticLog,
   });
 
-  // Opt-in Seller Region checkboxes
-  const inFlightRegionRequests = new Set<SellerRegionId>();
-
-  for (const regionId of OPTIONAL_SELLER_REGION_IDS) {
-    const checkbox = regionCheckboxes.get(regionId);
-    if (!checkbox) {
-      continue;
-    }
-    const region = SELLER_REGIONS[regionId];
-
-    checkbox.addEventListener("change", () => {
-      if (inFlightRegionRequests.has(regionId)) {
-        checkbox.checked = currentConfig.enabledRegions.includes(regionId);
-        return;
-      }
-
-      const wantsEnable = checkbox.checked;
-      inFlightRegionRequests.add(regionId);
-      checkbox.disabled = true;
-      setInlineFeedback(regionFeedback, null, "");
-
-      void (async () => {
-        try {
-          if (wantsEnable) {
-            const result = await permissionsAdapter.enableSellerRegion(regionId);
-            if (!result.granted) {
-              checkbox.checked = false;
-              currentConfig = result.config;
-              setInlineFeedback(
-                regionFeedback,
-                "fail",
-                `Permission denied for ${region.label} (${region.id}). Region was not enabled.`,
-              );
-              return;
-            }
-            checkbox.checked = true;
-            currentConfig = result.config;
-            setInlineFeedback(
-              regionFeedback,
-              "pass",
-              `Enabled ${region.label} (${region.id}).`,
-            );
-          } else {
-            currentConfig = await permissionsAdapter.disableSellerRegion(regionId);
-            checkbox.checked = false;
-            setInlineFeedback(
-              regionFeedback,
-              "pass",
-              `Disabled ${region.label} (${region.id}).`,
-            );
-          }
-
-          try {
-            await runtime.sendMessage({ type: RUNTIME_COMMANDS.reconcilePermissions });
-          } catch {
-            // Service Worker wake-up is best-effort; storage listener also reconciles.
-          }
-        } catch (error: unknown) {
-          checkbox.checked = currentConfig.enabledRegions.includes(regionId);
-          const detail = error instanceof Error ? error.message : String(error);
-          setInlineFeedback(
-            regionFeedback,
-            "fail",
-            wantsEnable
-              ? `Permission denied or unavailable for ${region.label} (${region.id}): ${sanitizeDiagnosticText(detail, currentConfig.telegramBotToken)}`
-              : `Failed to update ${region.label} (${region.id}): ${sanitizeDiagnosticText(detail, currentConfig.telegramBotToken)}`,
-          );
-        } finally {
-          inFlightRegionRequests.delete(regionId);
-          checkbox.disabled = false;
-        }
-      })();
-    });
-  }
+  bindRegionCheckboxHandlers({
+    regionCheckboxes: regions.regionCheckboxes,
+    regionFeedback: regions.regionFeedback,
+    inFlightRegionRequests,
+    permissionsAdapter,
+    runtime,
+    getCurrentConfig: () => currentConfig,
+    setCurrentConfig: (next) => {
+      currentConfig = next;
+    },
+  });
 
   // Track user edits so external storage sync does not clobber unsaved fields
   for (const binding of formFieldBindings) {
@@ -1587,12 +1692,11 @@ export async function initOptionsController(
     });
   }
 
-  // Diagnostic log controls
-  refreshLogBtn.addEventListener("click", () => {
+  diagnostic.refreshLogBtn.addEventListener("click", () => {
     void refreshDiagnosticLog();
   });
 
-  clearLogBtn.addEventListener("click", () => {
+  diagnostic.clearLogBtn.addEventListener("click", () => {
     void (async () => {
       const seq = ++diagnosticRefreshSeq;
       await storage.set(STORAGE_KEYS.diagnosticLog, []);
@@ -1603,7 +1707,6 @@ export async function initOptionsController(
     })();
   });
 
-  // Live storage updates for config and diagnostic log
   const storageChangedArea =
     deps.storageOnChanged ??
     (typeof chrome !== "undefined" && chrome.storage?.onChanged

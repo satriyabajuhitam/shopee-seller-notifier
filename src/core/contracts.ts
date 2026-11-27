@@ -286,6 +286,127 @@ export const STORAGE_KEYS = {
   pendingTelegramJobs: "pendingTelegramJobs",
 } as const;
 
+export function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function createDefaultHealthStatus(monitoringEnabled = true): HealthStatus {
+  return {
+    ...DEFAULT_HEALTH_STATUS,
+    monitoringEnabled,
+    telegram: { ...DEFAULT_HEALTH_STATUS.telegram },
+  };
+}
+
+export type SellerTabKind = "orders" | "webchat" | "other";
+
+export function classifySellerCenterTabUrl(
+  urlString: string,
+  enabledRegions: readonly SellerRegionId[],
+): { regionId: SellerRegionId; kind: SellerTabKind } | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(urlString);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== "https:") {
+    return null;
+  }
+
+  const matchedRegion = enabledRegions.find(
+    (regionId) => parsed.hostname.toLowerCase() === regionId,
+  );
+  if (!matchedRegion) {
+    return null;
+  }
+
+  const pathname = parsed.pathname.toLowerCase();
+  if (pathname.startsWith("/account/signin")) {
+    return { regionId: matchedRegion, kind: "other" };
+  }
+  if (pathname.startsWith("/webchat")) {
+    return { regionId: matchedRegion, kind: "webchat" };
+  }
+  if (pathname === "/portal/sale/order" || pathname === "/portal/sale/order/") {
+    const typeParam = parsed.searchParams.get("type")?.toLowerCase();
+    if (!typeParam || typeParam === "toship" || typeParam === "all") {
+      return { regionId: matchedRegion, kind: "orders" };
+    }
+    return { regionId: matchedRegion, kind: "other" };
+  }
+
+  return { regionId: matchedRegion, kind: "other" };
+}
+
+export const TestTelegramResponseSchema = z.object({
+  ok: z.boolean(),
+  error: z.string().optional(),
+  result: z
+    .object({
+      outcome: z.string(),
+      reason: z.string().optional(),
+      diagnosticMessage: z.string().optional(),
+      classification: z
+        .object({
+          diagnosticMessage: z.string().optional(),
+        })
+        .optional(),
+    })
+    .optional(),
+});
+export type TestTelegramResponse = z.infer<typeof TestTelegramResponseSchema>;
+
+export const LABELED_PII_PATTERN =
+  /\b(?:telp|telepon|no\.?\s*hp|hp|phone|whatsapp|alamat|address)\s*[:=]\s*[^|\n;]+/gi;
+export const LABELED_BUYER_PATTERN =
+  /\b(?:buyer(?:[\s_-]*name)?|pembeli|nama(?:[\s_-]*pembeli)?|customer|recipient|penerima)\s*[:=]\s*[^|\n;]+/gi;
+export const EMAIL_PII_PATTERN = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
+export const LOCAL_ID_PHONE_PATTERN = /(?:\+?62|0)[\s-]?8\d{2}[\s-]?\d{3,4}[\s-]?\d{3,6}/g;
+export const INTL_PHONE_PATTERN = /\+\d{1,3}[\s.-]?(?:\(\d{1,4}\)[\s.-]?)?\d[\d\s().-]{5,14}\d/g;
+export const BROAD_PHONE_PATTERN = /(?:\+|0\d|62\d)[\d\s().-]{6,16}\d/g;
+export const ADDRESS_PII_PATTERN =
+  /\b(?:Jl\.?|Jalan|Gg\.?|Gang|Komp\.?|Komplek|Perum\.?|Perumahan|Kav\.?|Blok|Apartemen|RT\s*\d+\s*\/?\s*RW\s*\d+|Kec\.?|Kecamatan|Kel\.?|Kelurahan|Kab\.?|Kota|Kode\s*Pos)\b[^\n;|]*/gi;
+export const ENGLISH_STREET_PATTERN =
+  /\b\d{1,5}\s+[A-Za-z0-9.\s]+?\b(?:street|st\.?|avenue|ave\.?|road|rd\.?|boulevard|blvd\.?|drive|dr\.?|lane|ln\.?)\b[^\n;|]*/gi;
+
+export interface ScrubPiiOptions {
+  replacement?: string;
+  includeBuyerAndEmail?: boolean;
+  broadPhone?: boolean;
+}
+
+export function scrubPiiText(
+  value: string,
+  options: ScrubPiiOptions = {},
+): string {
+  const replacement = options.replacement ?? "[REDACTED]";
+  let text = value.replace(/[\r\n\t]+/g, " ");
+
+  if (options.includeBuyerAndEmail) {
+    text = text.replace(LABELED_BUYER_PATTERN, replacement);
+  }
+  text = text.replace(LABELED_PII_PATTERN, replacement);
+  if (options.includeBuyerAndEmail) {
+    text = text.replace(EMAIL_PII_PATTERN, replacement);
+  }
+  if (options.broadPhone) {
+    text = text.replace(BROAD_PHONE_PATTERN, replacement);
+  } else {
+    text = text
+      .replace(LOCAL_ID_PHONE_PATTERN, replacement)
+      .replace(INTL_PHONE_PATTERN, replacement);
+  }
+  text = text
+    .replace(ADDRESS_PII_PATTERN, replacement)
+    .replace(ENGLISH_STREET_PATTERN, replacement)
+    .replace(/\s{2,}/g, " ")
+    .trim();
+
+  return text;
+}
+
 export function redactBotToken(input: string, botToken?: string): string {
   let sanitized = input;
   if (botToken && botToken.trim().length >= 4) {

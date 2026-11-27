@@ -12,8 +12,9 @@ import {
 } from "../adapters/chrome-tabs.js";
 import { appendDiagnosticLog, loadValidatedConfig } from "../core/config.js";
 import {
+  classifySellerCenterTabUrl,
   CONFIG_BOUNDS,
-  DEFAULT_HEALTH_STATUS,
+  createDefaultHealthStatus,
   DEFAULT_SELLER_REGION_ID,
   HealthStatusSchema,
   SELLER_REGIONS,
@@ -101,56 +102,6 @@ export interface TabRefreshCoordinator {
   resumeAfterSessionRecovered(): Promise<TabRefreshEvaluation>;
 }
 
-type SellerTabKind = "orders" | "webchat" | "other";
-
-function cloneDefaultHealth(monitoringEnabled: boolean): HealthStatus {
-  return {
-    ...DEFAULT_HEALTH_STATUS,
-    monitoringEnabled,
-    telegram: { ...DEFAULT_HEALTH_STATUS.telegram },
-  };
-}
-
-function classifySellerCenterTab(
-  urlString: string,
-  enabledRegions: readonly SellerRegionId[],
-): { regionId: SellerRegionId; kind: SellerTabKind } | null {
-  let parsed: URL;
-  try {
-    parsed = new URL(urlString);
-  } catch {
-    return null;
-  }
-
-  if (parsed.protocol !== "https:") {
-    return null;
-  }
-
-  const matchedRegion = enabledRegions.find(
-    (regionId) => parsed.hostname.toLowerCase() === regionId,
-  );
-  if (!matchedRegion) {
-    return null;
-  }
-
-  const pathname = parsed.pathname.toLowerCase();
-  if (pathname.startsWith("/account/signin")) {
-    return { regionId: matchedRegion, kind: "other" };
-  }
-  if (pathname.startsWith("/webchat")) {
-    return { regionId: matchedRegion, kind: "webchat" };
-  }
-  if (pathname === "/portal/sale/order" || pathname === "/portal/sale/order/") {
-    const typeParam = parsed.searchParams.get("type")?.toLowerCase();
-    if (!typeParam || typeParam === "toship" || typeParam === "all") {
-      return { regionId: matchedRegion, kind: "orders" };
-    }
-    return { regionId: matchedRegion, kind: "other" };
-  }
-
-  return { regionId: matchedRegion, kind: "other" };
-}
-
 function computeJitteredDelayMs(
   refreshIntervalSeconds: number,
   random: () => number,
@@ -217,7 +168,7 @@ export function createTabRefreshCoordinator(
         monitoringEnabled,
       };
     }
-    return cloneDefaultHealth(monitoringEnabled);
+    return createDefaultHealthStatus(monitoringEnabled);
   }
 
   async function writeHealthStatus(status: HealthStatus): Promise<void> {
@@ -278,7 +229,7 @@ export function createTabRefreshCoordinator(
       if (excludeTabIds?.has(tab.id)) {
         continue;
       }
-      const classification = classifySellerCenterTab(tab.url, config.enabledRegions);
+      const classification = classifySellerCenterTabUrl(tab.url, config.enabledRegions);
       if (!classification) {
         continue;
       }
@@ -541,7 +492,7 @@ export function createTabRefreshCoordinator(
           return handleClosedTargetTab(targetTabId, false);
         }
 
-        const targetClassification = classifySellerCenterTab(
+        const targetClassification = classifySellerCenterTabUrl(
           targetTab.url,
           config.enabledRegions,
         );

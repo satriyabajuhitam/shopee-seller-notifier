@@ -945,4 +945,71 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
     expect(recoveredResult.outcome).toBe("processed");
     expect(recoveredResult.alertedOrders.map((o) => o.orderSn)).toEqual(["261127OK0002"]);
   });
+
+  it("[DEDUP-01] resets session Baseline Snapshot across pause/resume while retaining seenOrders and re-seeding paused arrivals silently", async () => {
+    let now = BASE_NOW_MS;
+    const fakeStorage = createFakeStorage({
+      [STORAGE_KEYS.config]: makeConfig({ monitoringEnabled: true }),
+    });
+    const channels = createFakeChannels();
+
+    const pipeline = createEventPipeline({
+      storage: fakeStorage.adapter,
+      notifications: channels.notifications,
+      audio: channels.audio,
+      telegram: channels.telegram,
+      nowMs: () => now,
+    });
+
+    const initialSeed = await pipeline.ingestInterceptedPayload(
+      makeOrderEnvelope([{ order_sn: "261127PIPE01" }], { detectedAtMs: now }),
+    );
+    expect(initialSeed.seededOrdersBaseline).toBe(true);
+    expect(initialSeed.alertedOrders).toEqual([]);
+
+    // Pause monitoring and observe an incoming payload while paused.
+    now += 5_000;
+    await fakeStorage.adapter.set(
+      STORAGE_KEYS.config,
+      makeConfig({ monitoringEnabled: false }),
+    );
+    const pausedResult = await pipeline.ingestInterceptedPayload(
+      makeOrderEnvelope([{ order_sn: "261127PAUSED02" }], { detectedAtMs: now }),
+    );
+    expect(pausedResult.outcome).toBe("monitoring-disabled");
+
+    const dedupWhilePaused = DedupStateSchema.parse(
+      fakeStorage.store.get(STORAGE_KEYS.dedupState),
+    );
+    expect(dedupWhilePaused.ordersBaselineSeeded).toBe(false);
+    expect(dedupWhilePaused.seenOrders.map((o) => o.orderSn)).toEqual(["261127PIPE01"]);
+
+    // Resume monitoring: first batch must seed silently without firing alerts.
+    now += 10_000;
+    await fakeStorage.adapter.set(
+      STORAGE_KEYS.config,
+      makeConfig({ monitoringEnabled: true }),
+    );
+    const resumeSeed = await pipeline.ingestInterceptedPayload(
+      makeOrderEnvelope(
+        [{ order_sn: "261127PIPE01" }, { order_sn: "261127PAUSED02" }],
+        { detectedAtMs: now },
+      ),
+    );
+    expect(resumeSeed.outcome).toBe("processed");
+    expect(resumeSeed.seededOrdersBaseline).toBe(true);
+    expect(resumeSeed.alertedOrders).toEqual([]);
+    expect(channels.desktopOrderBatches).toHaveLength(0);
+
+    // Subsequent new order after resume alerts normally.
+    now += 10_000;
+    const postResumeAlert = await pipeline.ingestInterceptedPayload(
+      makeOrderEnvelope(
+        [{ order_sn: "261127PAUSED02" }, { order_sn: "261127LIVE03" }],
+        { detectedAtMs: now },
+      ),
+    );
+    expect(postResumeAlert.alertedOrders.map((o) => o.orderSn)).toEqual(["261127LIVE03"]);
+    expect(channels.desktopOrderBatches).toHaveLength(1);
+  });
 });

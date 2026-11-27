@@ -1468,4 +1468,224 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
     expect(env.alarms.has("orders-refresh:801")).toBe(false);
     expect(env.getBadge().text).toBe("!");
   });
+
+  it("[DEDUP-01] resets session Baseline Snapshot when monitoringEnabled toggles off then back on so paused arrivals seed silently without an alert flood", async () => {
+    let now = BASE_NOW_MS;
+    const env = createFakeChromeEnvironment({
+      nowMs: () => now,
+      initialStorage: {
+        [STORAGE_KEYS.config]: makeConfig({
+          monitoringEnabled: true,
+          telegramEnabled: true,
+        }),
+      },
+      initialTabs: [
+        {
+          id: 901,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          windowId: 1,
+          active: false,
+          autoDiscardable: false,
+        },
+      ],
+    });
+
+    const sw = initServiceWorker(env.deps);
+    handlesToDispose.push(sw);
+    await sw.ready;
+
+    // 1. Initial batch seeds baseline silently.
+    await env.dispatchRuntimeMessage(
+      {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
+        payload: {
+          url: "https://seller.shopee.co.id/api/v3/order/get_order_list?type=toship&source=to_process",
+          pageUrl: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          status: 200,
+          detectedAtMs: now,
+          body: {
+            code: 0,
+            data: {
+              order_list: [
+                {
+                  order_sn: "261127INIT001",
+                  status: "to_ship",
+                  source: "to_process",
+                  is_paid: true,
+                  shipping_service: "GoSend Instant",
+                },
+              ],
+            },
+          },
+        },
+      },
+      { tab: { id: 901 } },
+    );
+    await env.dispatchRuntimeMessage(
+      {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
+        payload: {
+          url: "https://seller.shopee.co.id/webchat/api/v1/conversations",
+          pageUrl: "https://seller.shopee.co.id/webchat/conversations",
+          status: 200,
+          detectedAtMs: now,
+          body: { code: 0, data: { unread_count: 1 } },
+        },
+      },
+      { tab: { id: 901 } },
+    );
+
+    expect(env.createdNotifications).toHaveLength(0);
+    expect(env.fetchCalls).toHaveLength(0);
+
+    // 2. Pause monitoring -> toggle monitoringEnabled to false.
+    now += 5_000;
+    await env.setStorageDirect({
+      [STORAGE_KEYS.config]: makeConfig({
+        monitoringEnabled: false,
+        telegramEnabled: true,
+      }),
+    });
+    await vi.waitFor(() => {
+      const health = HealthStatusSchema.safeParse(env.store.get(STORAGE_KEYS.healthStatus));
+      expect(health.success && health.data.monitoringEnabled === false).toBe(true);
+    });
+
+    // 3. Resume monitoring -> toggle monitoringEnabled back to true.
+    now += 35_000;
+    await env.setStorageDirect({
+      [STORAGE_KEYS.config]: makeConfig({
+        monitoringEnabled: true,
+        telegramEnabled: true,
+      }),
+    });
+    await vi.waitFor(() => {
+      const health = HealthStatusSchema.safeParse(env.store.get(STORAGE_KEYS.healthStatus));
+      expect(health.success && health.data.monitoringEnabled === true).toBe(true);
+    });
+
+    // 4. First observations after resume (orders & higher unread count that arrived while paused) must seed silently.
+    await env.dispatchRuntimeMessage(
+      {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
+        payload: {
+          url: "https://seller.shopee.co.id/api/v3/order/get_order_list?type=toship&source=to_process",
+          pageUrl: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          status: 200,
+          detectedAtMs: now,
+          body: {
+            code: 0,
+            data: {
+              order_list: [
+                {
+                  order_sn: "261127INIT001",
+                  status: "to_ship",
+                  source: "to_process",
+                  is_paid: true,
+                  shipping_service: "GoSend Instant",
+                },
+                {
+                  order_sn: "261127PAUSED01",
+                  status: "to_ship",
+                  source: "to_process",
+                  is_paid: true,
+                  shipping_service: "SPX Instant",
+                },
+              ],
+            },
+          },
+        },
+      },
+      { tab: { id: 901 } },
+    );
+    await env.dispatchRuntimeMessage(
+      {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
+        payload: {
+          url: "https://seller.shopee.co.id/webchat/api/v1/conversations",
+          pageUrl: "https://seller.shopee.co.id/webchat/conversations",
+          status: 200,
+          detectedAtMs: now,
+          body: { code: 0, data: { unread_count: 5 } },
+        },
+      },
+      { tab: { id: 901 } },
+    );
+
+    expect(env.createdNotifications).toHaveLength(0);
+    expect(env.fetchCalls).toHaveLength(0);
+
+    // 5. Subsequent new order and unread count increase after resume alert normally.
+    now += 40_000;
+    await env.dispatchRuntimeMessage(
+      {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
+        payload: {
+          url: "https://seller.shopee.co.id/api/v3/order/get_order_list?type=toship&source=to_process",
+          pageUrl: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          status: 200,
+          detectedAtMs: now,
+          body: {
+            code: 0,
+            data: {
+              order_list: [
+                {
+                  order_sn: "261127PAUSED01",
+                  status: "to_ship",
+                  source: "to_process",
+                  is_paid: true,
+                  shipping_service: "SPX Instant",
+                },
+                {
+                  order_sn: "261127AFTER01",
+                  status: "to_ship",
+                  source: "to_process",
+                  is_paid: true,
+                  shipping_service: "GrabExpress Instant",
+                },
+              ],
+            },
+          },
+        },
+      },
+      { tab: { id: 901 } },
+    );
+    await env.dispatchRuntimeMessage(
+      {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
+        payload: {
+          url: "https://seller.shopee.co.id/webchat/api/v1/conversations",
+          pageUrl: "https://seller.shopee.co.id/webchat/conversations",
+          status: 200,
+          detectedAtMs: now,
+          body: {
+            code: 0,
+            data: {
+              conversation_id: "conv-resumed",
+              message_id: "msg-resumed-1",
+              sender_type: "buyer",
+              buyer_name: "sari_buyer",
+              unread_count: 6,
+            },
+          },
+        },
+      },
+      { tab: { id: 901 } },
+    );
+
+    expect(env.createdNotifications).toHaveLength(2);
+    expect(env.fetchCalls).toHaveLength(2);
+  });
 });

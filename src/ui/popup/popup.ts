@@ -3,21 +3,25 @@ import {
   createChromeLocalStorageAdapter,
   type ChromeStorageLocalArea,
 } from "../../adapters/chrome-storage.js";
-import type {
-  ChromeTabsApi,
-  ChromeWindowsApi,
-  TrackedTabInfo,
+import {
+  createDefaultChromeTabsApi,
+  createDefaultChromeWindowsApi,
+  type ChromeTabsApi,
+  type ChromeWindowsApi,
 } from "../../adapters/chrome-tabs.js";
 import { loadValidatedConfig, updateValidatedConfig } from "../../core/config.js";
 import {
+  classifySellerCenterTabUrl,
   DEFAULT_SELLER_REGION_ID,
   HealthStatusSchema,
   redactBotToken,
   SELLER_REGIONS,
+  TestTelegramResponseSchema,
   type ExtensionConfig,
   type HealthStatus,
   type SellerRegionId,
 } from "../../core/contracts.js";
+import { createDefaultDomDocument } from "../shared/dom-helpers.js";
 
 const RUNTIME_COMMANDS = {
   getHealthStatus: "ssn:get-health-status",
@@ -39,23 +43,6 @@ const GetHealthStatusResponseSchema = z.object({
 const TestDesktopAudioResponseSchema = z.object({
   ok: z.boolean(),
   error: z.string().optional(),
-});
-
-const TestTelegramResponseSchema = z.object({
-  ok: z.boolean(),
-  error: z.string().optional(),
-  result: z
-    .object({
-      outcome: z.string(),
-      reason: z.string().optional(),
-      diagnosticMessage: z.string().optional(),
-      classification: z
-        .object({
-          diagnosticMessage: z.string().optional(),
-        })
-        .optional(),
-    })
-    .optional(),
 });
 
 export interface PopupDomEvent {
@@ -126,139 +113,11 @@ export interface PopupControllerHandle {
 
 type StatusTone = "ok" | "warn" | "error" | "muted" | "degraded";
 
-function createDefaultPopupDocument(nativeDoc: Document): PopupDocument {
-  const nativeNodes = new WeakMap<PopupDomElement, HTMLElement>();
-
-  function register<T extends HTMLElement>(el: T): T {
-    nativeNodes.set(el, el);
-    return el;
-  }
-
-  function createEl(tagName: "input"): PopupInputElement;
-  function createEl(tagName: "button"): PopupButtonElement;
-  function createEl(tagName: "a"): PopupAnchorElement;
-  function createEl(tagName: string): PopupDomElement;
-  function createEl(tagName: string): PopupDomElement {
-    if (tagName === "input") {
-      return register(nativeDoc.createElement("input"));
-    }
-    if (tagName === "button") {
-      return register(nativeDoc.createElement("button"));
-    }
-    if (tagName === "a") {
-      return register(nativeDoc.createElement("a"));
-    }
-    return register(nativeDoc.createElement(tagName));
-  }
-
-  function resolveNativeChildren(
-    nodes: Array<PopupDomElement | string>,
-  ): Array<Node | string> {
-    const resolved: Array<Node | string> = [];
-    for (const node of nodes) {
-      if (typeof node === "string") {
-        resolved.push(node);
-      } else {
-        const nativeChild = nativeNodes.get(node);
-        if (nativeChild) {
-          resolved.push(nativeChild);
-        }
-      }
-    }
-    return resolved;
-  }
-
-  return {
-    getElementById(elementId: string): PopupDomElement | null {
-      const el = nativeDoc.getElementById(elementId);
-      return el ? register(el) : null;
-    },
-    createElement: createEl,
-    append(parent: PopupDomElement, ...nodes: Array<PopupDomElement | string>): void {
-      const nativeParent = nativeNodes.get(parent);
-      if (nativeParent) {
-        nativeParent.append(...resolveNativeChildren(nodes));
-      }
-    },
-    replaceChildren(
-      parent: PopupDomElement,
-      ...nodes: Array<PopupDomElement | string>
-    ): void {
-      const nativeParent = nativeNodes.get(parent);
-      if (nativeParent) {
-        nativeParent.replaceChildren(...resolveNativeChildren(nodes));
-      }
-    },
-  };
-}
-
 function createDefaultRuntimeApi(): PopupRuntimeApi {
   return {
     sendMessage: (message) => chrome.runtime.sendMessage(message),
     openOptionsPage: () => chrome.runtime.openOptionsPage(),
     getURL: (path) => chrome.runtime.getURL(path),
-  };
-}
-
-function createDefaultTabsApi(): Pick<ChromeTabsApi, "query" | "update" | "create"> {
-  return {
-    async query(queryInfo): Promise<TrackedTabInfo[]> {
-      const results = await chrome.tabs.query(queryInfo);
-      const mapped: TrackedTabInfo[] = [];
-      for (const tab of results) {
-        if (typeof tab.id === "number" && typeof tab.url === "string") {
-          mapped.push({
-            id: tab.id,
-            url: tab.url,
-            windowId: typeof tab.windowId === "number" ? tab.windowId : -1,
-            active: Boolean(tab.active),
-            autoDiscardable: tab.autoDiscardable,
-            discarded: tab.discarded,
-          });
-        }
-      }
-      return mapped;
-    },
-    async update(tabId, updateProperties): Promise<TrackedTabInfo | undefined> {
-      const updated = await chrome.tabs.update(tabId, updateProperties);
-      if (!updated || typeof updated.id !== "number" || typeof updated.url !== "string") {
-        return undefined;
-      }
-      return {
-        id: updated.id,
-        url: updated.url,
-        windowId: typeof updated.windowId === "number" ? updated.windowId : -1,
-        active: Boolean(updated.active),
-        autoDiscardable: updated.autoDiscardable,
-        discarded: updated.discarded,
-      };
-    },
-    async create(createProperties): Promise<TrackedTabInfo | undefined> {
-      const created = await chrome.tabs.create(createProperties);
-      if (!created || typeof created.id !== "number" || typeof created.url !== "string") {
-        return undefined;
-      }
-      return {
-        id: created.id,
-        url: created.url,
-        windowId: typeof created.windowId === "number" ? created.windowId : -1,
-        active: Boolean(created.active),
-        autoDiscardable: created.autoDiscardable,
-        discarded: created.discarded,
-      };
-    },
-  };
-}
-
-function createDefaultWindowsApi(): Pick<ChromeWindowsApi, "update"> {
-  return {
-    async update(windowId, updateInfo) {
-      const win = await chrome.windows.update(windowId, updateInfo);
-      if (!win || typeof win.id !== "number") {
-        return undefined;
-      }
-      return { id: win.id, focused: Boolean(win.focused) };
-    },
   };
 }
 
@@ -277,25 +136,7 @@ function isMonitoredOrdersTabUrl(
   urlString: string,
   enabledRegions: readonly SellerRegionId[],
 ): boolean {
-  try {
-    const parsed = new URL(urlString);
-    if (parsed.protocol !== "https:") {
-      return false;
-    }
-    const hostname = parsed.hostname.toLowerCase();
-    if (!enabledRegions.some((regionId) => regionId === hostname)) {
-      return false;
-    }
-    const pathname = parsed.pathname.toLowerCase();
-    if (pathname !== "/portal/sale/order" && pathname !== "/portal/sale/order/") {
-      return false;
-    }
-    // Match tab-refresh-coordinator classification so completed/cancelled tabs are not treated as To-Ship targets.
-    const typeParam = parsed.searchParams.get("type")?.toLowerCase();
-    return !typeParam || typeParam === "toship" || typeParam === "all";
-  } catch {
-    return false;
-  }
+  return classifySellerCenterTabUrl(urlString, enabledRegions)?.kind === "orders";
 }
 
 function formatCheckTimestamp(timestampMs: number | null): string {
@@ -461,7 +302,7 @@ function extractTelegramFailureMessage(
 export async function initPopupController(
   deps: PopupControllerDeps = {},
 ): Promise<PopupControllerHandle> {
-  const doc = deps.document ?? createDefaultPopupDocument(document);
+  const doc = deps.document ?? createDefaultDomDocument(document);
   const root = deps.root ?? doc.getElementById("app");
   if (!root) {
     throw new Error("Popup root element #app not found");
@@ -469,8 +310,8 @@ export async function initPopupController(
 
   const storage = createChromeLocalStorageAdapter(deps.storageLocal);
   const runtime = deps.runtime ?? createDefaultRuntimeApi();
-  const tabsApi = deps.tabs ?? createDefaultTabsApi();
-  const windowsApi = deps.windows ?? createDefaultWindowsApi();
+  const tabsApi = deps.tabs ?? createDefaultChromeTabsApi();
+  const windowsApi = deps.windows ?? createDefaultChromeWindowsApi();
   const nowMs = deps.nowMs ?? (() => Date.now());
 
   let currentConfig = await loadValidatedConfig(storage, { nowMs });

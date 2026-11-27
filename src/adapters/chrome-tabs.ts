@@ -57,7 +57,7 @@ export interface ActionBadgeAdapter {
   clearBadge(title?: string): Promise<void>;
 }
 
-function normalizeChromeTab(tab: chrome.tabs.Tab): TrackedTabInfo | null {
+export function normalizeChromeTab(tab: chrome.tabs.Tab): TrackedTabInfo | null {
   if (typeof tab.id !== "number" || typeof tab.url !== "string") {
     return null;
   }
@@ -71,7 +71,7 @@ function normalizeChromeTab(tab: chrome.tabs.Tab): TrackedTabInfo | null {
   };
 }
 
-function normalizeChromeWindow(win: chrome.windows.Window): TrackedWindowInfo | null {
+export function normalizeChromeWindow(win: chrome.windows.Window): TrackedWindowInfo | null {
   if (typeof win.id !== "number") {
     return null;
   }
@@ -81,7 +81,7 @@ function normalizeChromeWindow(win: chrome.windows.Window): TrackedWindowInfo | 
   };
 }
 
-function createDefaultChromeTabsApi(): ChromeTabsApi {
+export function createDefaultChromeTabsApi(): ChromeTabsApi {
   return {
     async query(queryInfo) {
       const results = await chrome.tabs.query(queryInfo);
@@ -120,7 +120,7 @@ function createDefaultChromeTabsApi(): ChromeTabsApi {
   };
 }
 
-function createDefaultChromeWindowsApi(): ChromeWindowsApi {
+export function createDefaultChromeWindowsApi(): ChromeWindowsApi {
   return {
     async get(windowId) {
       try {

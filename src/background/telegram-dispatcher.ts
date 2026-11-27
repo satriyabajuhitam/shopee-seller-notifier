@@ -10,7 +10,7 @@ import type {
 } from "../core/alert-policy.js";
 import { appendDiagnosticLog, loadValidatedConfig } from "../core/config.js";
 import {
-  DEFAULT_HEALTH_STATUS,
+  createDefaultHealthStatus,
   HealthStatusSchema,
   SELLER_REGIONS,
   SellerRegionIdSchema,
@@ -147,14 +147,6 @@ function parsePendingJobs(raw: unknown): PendingTelegramJob[] {
   return jobs;
 }
 
-function cloneDefaultHealth(monitoringEnabled: boolean): HealthStatus {
-  return {
-    ...DEFAULT_HEALTH_STATUS,
-    monitoringEnabled,
-    telegram: { ...DEFAULT_HEALTH_STATUS.telegram },
-  };
-}
-
 export function createTelegramDispatcher(
   deps: TelegramDispatcherDependencies = {},
 ): TelegramDispatcher {
@@ -218,7 +210,7 @@ export function createTelegramDispatcher(
     const parsed = HealthStatusSchema.safeParse(raw);
     const current = parsed.success
       ? parsed.data
-      : cloneDefaultHealth(monitoringEnabled);
+      : createDefaultHealthStatus(monitoringEnabled);
 
     const sanitizedError =
       patch.lastErrorMessage !== undefined

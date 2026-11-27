@@ -1,5 +1,6 @@
 import {
   redactBotToken,
+  scrubPiiText,
   SELLER_REGIONS,
   TELEGRAM_BOT_TOKEN_REGEX,
   TELEGRAM_CHAT_ID_REGEX,
@@ -71,25 +72,8 @@ const ORDERS_DEEP_LINK_PATH =
   "/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc";
 const WEBCHAT_DEEP_LINK_PATH = "/webchat/conversations";
 
-const LABELED_PII_PATTERN =
-  /\b(?:telp|telepon|no\.?\s*hp|hp|phone|whatsapp|alamat|address)\s*:\s*[^|\n;]+/gi;
-const LOCAL_ID_PHONE_PATTERN = /(?:\+?62|0)[\s-]?8\d{2}[\s-]?\d{3,4}[\s-]?\d{3,6}/g;
-const INTL_PHONE_PATTERN = /\+\d{1,3}[\s.-]?(?:\(\d{1,4}\)[\s.-]?)?\d[\d\s().-]{5,14}\d/g;
-const ADDRESS_PII_PATTERN =
-  /\b(?:Jl\.?|Jalan|Gg\.?|Gang|Komp\.?|Komplek|Perum\.?|Perumahan|Kav\.?|Blok|Apartemen|RT\s*\d+\s*\/?\s*RW\s*\d+|Kec\.?|Kecamatan|Kel\.?|Kelurahan|Kode\s*Pos)\b[^\n;|]*/gi;
-const ENGLISH_STREET_PATTERN =
-  /\b\d{1,5}\s+[A-Za-z0-9.\s]+?\b(?:street|st\.?|avenue|ave\.?|road|rd\.?|boulevard|blvd\.?|drive|dr\.?|lane|ln\.?)\b[^\n;|]*/gi;
-
 function scrubTextPii(value: string): string {
-  return value
-    .replace(/[\r\n\t]+/g, " ")
-    .replace(LABELED_PII_PATTERN, "[REDACTED]")
-    .replace(LOCAL_ID_PHONE_PATTERN, "[REDACTED]")
-    .replace(INTL_PHONE_PATTERN, "[REDACTED]")
-    .replace(ADDRESS_PII_PATTERN, "[REDACTED]")
-    .replace(ENGLISH_STREET_PATTERN, "[REDACTED]")
-    .replace(/\s{2,}/g, " ")
-    .trim();
+  return scrubPiiText(value, { replacement: "[REDACTED]" });
 }
 
 function formatTimestamp(detectedAtMs: number): string {

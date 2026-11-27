@@ -3,6 +3,8 @@ import {
   DEFAULT_SELLER_REGION_ID,
   IncomingChatEventSchema,
   InstantOrderEventSchema,
+  isPlainRecord,
+  scrubPiiText,
   SellerRegionIdSchema,
   type IncomingChatEvent,
   type InstantOrderEvent,
@@ -184,10 +186,6 @@ const RawShopeeOrderSchema = z.object({
 
 type RawShopeeOrder = z.infer<typeof RawShopeeOrderSchema>;
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function normalizeToken(value: string): string {
   return value.trim().replace(/\s+/g, " ").toLowerCase();
 }
@@ -208,17 +206,7 @@ export function scrubBuyerPii(raw: string | undefined): string | undefined {
     return undefined;
   }
 
-  let text = raw
-    .replace(/\b(?:telp|telepon|no\.?\s*hp|hp|phone|alamat|address)\s*:\s*[^|\n;]+/gi, " ")
-    .replace(/(?:\+|0\d|62\d)[\d\s().-]{6,16}\d/g, " ")
-    .replace(
-      /\b(?:jl\.?|jalan|gg\.?|gang|komp\.?|komplek|perum\.?|perumahan|kav\.?|blok|apartemen|rt\s*\d+\s*\/?\s*rw\s*\d+|kec\.?|kecamatan|kel\.?|kelurahan|kab\.?|kota|kode\s*pos)\b[^|\n;]*/gi,
-      " ",
-    )
-    .replace(
-      /\b\d{1,5}\s+[A-Za-z0-9.\s]+?\b(?:street|st\.?|avenue|ave\.?|road|rd\.?|boulevard|blvd\.?|drive|dr\.?|lane|ln\.?)\b[^|\n;]*/gi,
-      " ",
-    )
+  let text = scrubPiiText(raw, { replacement: " ", broadPhone: true })
     .replace(/\(\s*\)/g, " ")
     .replace(/[|;]+/g, " ")
     .replace(/\s+/g, " ")
@@ -1476,14 +1464,24 @@ function finalizeChatCandidates(
   };
 }
 
-function parseChatFromRecord(
-  rawPayload: Record<string, unknown>,
-  urls: ReadonlyArray<string | undefined>,
-  explicitRegion: unknown,
-  detectedAtMs: number,
-  diagnostics: ParseDiagnostic[],
-  options: ParserOptions,
-): ParsePayloadResult {
+interface ChatParseContext {
+  rawPayload: Record<string, unknown>;
+  urls: ReadonlyArray<string | undefined>;
+  explicitRegion: unknown;
+  detectedAtMs: number;
+  diagnostics: ParseDiagnostic[];
+  options: ParserOptions;
+}
+
+function parseChatFromRecord(context: ChatParseContext): ParsePayloadResult {
+  const {
+    rawPayload,
+    urls,
+    explicitRegion,
+    detectedAtMs,
+    diagnostics,
+    options,
+  } = context;
   const regionId = extractRegionId(explicitRegion, urls);
   const baseline = resolveBaselineOption(options);
   const lastMessageId = options.chatUnreadState?.lastMessageId;
@@ -1593,14 +1591,14 @@ export function parseIncomingChatPayload(
   }
 
   return withAuthSignal(
-    parseChatFromRecord(
-      unwrapped.rawPayload,
-      unwrapped.urls,
-      unwrapped.explicitRegion,
-      unwrapped.detectedAtMs,
-      unwrapped.diagnostics,
+    parseChatFromRecord({
+      rawPayload: unwrapped.rawPayload,
+      urls: unwrapped.urls,
+      explicitRegion: unwrapped.explicitRegion,
+      detectedAtMs: unwrapped.detectedAtMs,
+      diagnostics: unwrapped.diagnostics,
       options,
-    ),
+    }),
     unwrapped.sessionAuthenticated,
   );
 }
@@ -1678,14 +1676,14 @@ export function parseInterceptedPayload(
 
   if (shouldRouteInterceptedPayloadToChat(rawPayload, urls)) {
     return withAuthSignal(
-      parseChatFromRecord(
+      parseChatFromRecord({
         rawPayload,
         urls,
         explicitRegion,
         detectedAtMs,
         diagnostics,
         options,
-      ),
+      }),
       sessionAuthenticated,
     );
   }

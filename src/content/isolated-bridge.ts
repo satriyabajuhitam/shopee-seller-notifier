@@ -133,6 +133,16 @@ const MessageEventEnvelopeShape = z.object({
   source: z.unknown().optional(),
 });
 
+const BANNER_SELECTORS = [
+  "[data-testid*='instant-banner']",
+  "[data-testid*='lightning-banner']",
+  "[class*='instant'][class*='banner']",
+  "[class*='lightning'][class*='banner']",
+  ".eds-alert__content",
+  ".shopee-alert__content",
+  "[role='alert']",
+];
+
 const CHAT_BADGE_SELECTORS = [
   "[data-testid*='chat-unread']",
   "[data-testid*='unread-chat']",
@@ -208,6 +218,7 @@ export function collectDomFallbackSnapshot(
   pageUrl: string,
   detectedAtMs: number,
 ): DomFallbackSnapshot | null {
+  const bannerText = readFirstMatchingText(doc, BANNER_SELECTORS);
   const activeTab = readFirstMatchingText(doc, ACTIVE_TAB_SELECTORS);
   const chatBadgeText = readFirstMatchingText(doc, CHAT_BADGE_SELECTORS);
   const chatUnreadCount = parseBadgeInteger(chatBadgeText);
@@ -237,6 +248,7 @@ export function collectDomFallbackSnapshot(
   const isSigninRoute = /\/account\/signin/i.test(pageUrl);
   if (
     !isSigninRoute &&
+    bannerText === undefined &&
     activeTab === undefined &&
     chatUnreadCount === undefined &&
     rows.length === 0
@@ -248,6 +260,7 @@ export function collectDomFallbackSnapshot(
     url: pageUrl,
     pageUrl,
     detectedAtMs,
+    ...(bannerText !== undefined ? { bannerText } : {}),
     ...(activeTab !== undefined ? { activeTab } : {}),
     ...(chatUnreadCount !== undefined ? { chatUnreadCount } : {}),
     ...(rows.length > 0 ? { rows } : {}),

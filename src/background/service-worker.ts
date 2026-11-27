@@ -28,6 +28,9 @@ import {
 import {
   createChromeActionBadgeAdapter,
   createChromeTabsAdapter,
+  createDefaultChromeTabsApi,
+  createDefaultChromeWindowsApi,
+  normalizeChromeTab,
   type ChromeActionApi,
   type ChromeTabsApi,
   type ChromeWindowsApi,
@@ -47,6 +50,8 @@ import { loadValidatedConfig } from "../core/config.js";
 import {
   CONFIG_BOUNDS,
   DEFAULT_SELLER_REGION_ID,
+  HealthStatusSchema,
+  isPlainRecord,
   SELLER_REGIONS,
   SellerRegionIdSchema,
   STORAGE_KEYS,
@@ -229,60 +234,13 @@ const UiRuntimeCommandSchema = z.discriminatedUnion("type", [
   }),
 ]);
 
-function normalizeTabRecord(tab: chrome.tabs.Tab): TrackedTabInfo | null {
-  if (typeof tab.id !== "number" || typeof tab.url !== "string") {
-    return null;
-  }
-  return {
-    id: tab.id,
-    url: tab.url,
-    windowId: typeof tab.windowId === "number" ? tab.windowId : -1,
-    active: Boolean(tab.active),
-    autoDiscardable: tab.autoDiscardable,
-    discarded: tab.discarded,
-  };
-}
-
 function createDefaultTabsWithEvents(): ChromeTabsApi & ChromeTabsEventsApi {
   return {
-    async query(queryInfo) {
-      const results = await chrome.tabs.query(queryInfo);
-      const normalized: TrackedTabInfo[] = [];
-      for (const tab of results) {
-        const mapped = normalizeTabRecord(tab);
-        if (mapped) {
-          normalized.push(mapped);
-        }
-      }
-      return normalized;
-    },
-    async get(tabId) {
-      try {
-        const tab = await chrome.tabs.get(tabId);
-        return normalizeTabRecord(tab) ?? undefined;
-      } catch {
-        return undefined;
-      }
-    },
-    async update(tabId, updateProperties) {
-      const updated = await chrome.tabs.update(tabId, updateProperties);
-      return updated ? (normalizeTabRecord(updated) ?? undefined) : undefined;
-    },
-    async reload(tabId, reloadProperties) {
-      if (reloadProperties !== undefined) {
-        await chrome.tabs.reload(tabId, reloadProperties);
-        return;
-      }
-      await chrome.tabs.reload(tabId);
-    },
-    async create(createProperties) {
-      const created = await chrome.tabs.create(createProperties);
-      return normalizeTabRecord(created) ?? undefined;
-    },
+    ...createDefaultChromeTabsApi(),
     onUpdated: {
       addListener(listener) {
         chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-          const mapped = normalizeTabRecord(tab);
+          const mapped = normalizeChromeTab(tab);
           if (!mapped) {
             return;
           }
@@ -300,7 +258,7 @@ function createDefaultTabsWithEvents(): ChromeTabsApi & ChromeTabsEventsApi {
     onCreated: {
       addListener(listener) {
         chrome.tabs.onCreated.addListener((tab) => {
-          const mapped = normalizeTabRecord(tab);
+          const mapped = normalizeChromeTab(tab);
           if (mapped) {
             listener(mapped);
           }
@@ -313,29 +271,6 @@ function createDefaultTabsWithEvents(): ChromeTabsApi & ChromeTabsEventsApi {
           listener({ tabId: activeInfo.tabId, windowId: activeInfo.windowId });
         });
       },
-    },
-  };
-}
-
-function createDefaultWindowsApi(): ChromeWindowsApi {
-  return {
-    async get(windowId) {
-      try {
-        const win = await chrome.windows.get(windowId);
-        if (typeof win.id !== "number") {
-          return undefined;
-        }
-        return { id: win.id, focused: Boolean(win.focused) };
-      } catch {
-        return undefined;
-      }
-    },
-    async update(windowId, updateInfo) {
-      const win = await chrome.windows.update(windowId, updateInfo);
-      if (typeof win.id !== "number") {
-        return undefined;
-      }
-      return { id: win.id, focused: Boolean(win.focused) };
     },
   };
 }
@@ -510,7 +445,7 @@ export function initServiceWorker(
   const random = deps.random ?? (() => Math.random());
 
   const tabsWithEvents = deps.tabs ?? createDefaultTabsWithEvents();
-  const windowsApi = deps.windows ?? createDefaultWindowsApi();
+  const windowsApi = deps.windows ?? createDefaultChromeWindowsApi();
   const alarmsWithEvents = deps.alarms ?? createDefaultAlarmsWithEvents();
   const runtimeWithLifecycle = deps.runtime ?? createDefaultRuntimeWithLifecycle();
 
@@ -854,7 +789,38 @@ export function initServiceWorker(
       return;
     }
     if (STORAGE_KEYS.config in changes) {
+      const configChange = changes[STORAGE_KEYS.config];
+      const oldEnabled =
+        isPlainRecord(configChange?.oldValue) &&
+        typeof configChange.oldValue["monitoringEnabled"] === "boolean"
+          ? configChange.oldValue["monitoringEnabled"]
+          : undefined;
+      const newEnabled =
+        isPlainRecord(configChange?.newValue) &&
+        typeof configChange.newValue["monitoringEnabled"] === "boolean"
+          ? configChange.newValue["monitoringEnabled"]
+          : undefined;
+
       void ready.then(async () => {
+        let shouldResetBaseline =
+          (oldEnabled === false && newEnabled === true) ||
+          (oldEnabled === true && newEnabled === false);
+
+        if (!shouldResetBaseline && oldEnabled === undefined && newEnabled === true) {
+          try {
+            const rawHealth = await storage.get(STORAGE_KEYS.healthStatus);
+            const parsedHealth = HealthStatusSchema.safeParse(rawHealth);
+            if (parsedHealth.success && !parsedHealth.data.monitoringEnabled) {
+              shouldResetBaseline = true;
+            }
+          } catch {
+            // Non-fatal; continue config sync.
+          }
+        }
+
+        if (shouldResetBaseline) {
+          await eventPipeline.resetSessionBaselines();
+        }
         try {
           await permissionsAdapter.reconcileSellerRegionPermissions();
         } catch {

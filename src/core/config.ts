@@ -6,6 +6,7 @@ import {
   DiagnosticLogEntrySchema,
   ExtensionConfigSchema,
   ExtensionConfigShape,
+  isPlainRecord,
   redactBotToken,
   STORAGE_KEYS,
   type DiagnosticLogEntry,
@@ -20,10 +21,6 @@ export interface ConfigRecoveryResult {
   config: ExtensionConfig;
   recoveredFields: Array<keyof ExtensionConfig | "_root">;
   diagnosticEntry: DiagnosticLogEntry | null;
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function cloneDefaultConfig(): ExtensionConfig {

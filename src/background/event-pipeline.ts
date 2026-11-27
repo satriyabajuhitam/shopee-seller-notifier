@@ -17,10 +17,13 @@ import {
 } from "../core/alert-policy.js";
 import { appendDiagnosticLog, loadValidatedConfig } from "../core/config.js";
 import {
-  DEFAULT_HEALTH_STATUS,
+  classifySellerCenterTabUrl,
+  createDefaultHealthStatus,
   DEFAULT_SELLER_REGION_ID,
   HealthStatusSchema,
+  isPlainRecord,
   redactBotToken,
+  SELLER_REGION_IDS,
   SELLER_REGIONS,
   SellerRegionIdSchema,
   STORAGE_KEYS,
@@ -39,6 +42,7 @@ import {
   evaluateChatObservation,
   evaluateOrdersBatch,
   parseDedupState,
+  resetSessionBaseline,
   type DedupState,
 } from "../core/dedup-engine.js";
 import {
@@ -135,6 +139,7 @@ export interface EventPipeline {
     regionId?: SellerRegionId,
     reason?: string,
   ): Promise<EventPipelineResult>;
+  resetSessionBaselines(regions?: readonly SellerRegionId[]): Promise<void>;
 }
 
 const NON_ORDER_DIAGNOSTIC_CODES = new Set([
@@ -165,10 +170,6 @@ const RuntimeBridgeMessageSchema = z.discriminatedUnion("type", [
     payload: z.record(z.unknown()),
   }),
 ]);
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function toSafeNowMs(nowMs: () => number): number {
   const raw = nowMs();
@@ -250,31 +251,6 @@ function dedupStatesEqual(left: DedupState, right: DedupState): boolean {
   return true;
 }
 
-function classifyTabUrlKind(
-  urlString: string,
-  enabledRegions: readonly SellerRegionId[],
-): { kind: ActiveTabKind; regionId?: SellerRegionId } {
-  try {
-    const parsed = new URL(urlString);
-    const region = enabledRegions.find(
-      (id) => parsed.hostname.toLowerCase() === id,
-    );
-    if (!region) {
-      return { kind: "other" };
-    }
-    const pathname = parsed.pathname.toLowerCase();
-    if (pathname.startsWith("/webchat")) {
-      return { kind: "webchat", regionId: region };
-    }
-    if (pathname === "/portal/sale/order" || pathname === "/portal/sale/order/") {
-      return { kind: "orders", regionId: region };
-    }
-    return { kind: "other", regionId: region };
-  } catch {
-    return { kind: "other" };
-  }
-}
-
 function shouldEvaluateOrders(
   sourceKind: "intercepted" | "dom",
   rawInput: unknown,
@@ -297,14 +273,6 @@ function shouldEvaluateOrders(
     return false;
   }
   return rawInput["rows"] !== undefined || rawInput["orders"] !== undefined || rawInput["pageText"] !== undefined;
-}
-
-function cloneDefaultHealth(monitoringEnabled: boolean): HealthStatus {
-  return {
-    ...DEFAULT_HEALTH_STATUS,
-    monitoringEnabled,
-    telegram: { ...DEFAULT_HEALTH_STATUS.telegram },
-  };
 }
 
 function alignEventRegion<T extends MonitoredEvent>(
@@ -432,7 +400,29 @@ export function createEventPipeline(
     const parsed = HealthStatusSchema.safeParse(raw);
     return parsed.success
       ? parsed.data
-      : cloneDefaultHealth(monitoringEnabled);
+      : createDefaultHealthStatus(monitoringEnabled);
+  }
+
+  async function resetRegionBaselineUnsafe(regionId: SellerRegionId): Promise<void> {
+    const dedupKey = resolveRegionStorageKey(regionId);
+    let rawDedup: unknown;
+    try {
+      rawDedup = await storage.get(dedupKey);
+    } catch {
+      return;
+    }
+    if (rawDedup === undefined) {
+      return;
+    }
+    const parsed = parseDedupState(rawDedup, nowMs());
+    const resetState = resetSessionBaseline(parsed.state);
+    if (parsed.recovered || !dedupStatesEqual(parsed.state, resetState)) {
+      try {
+        await storage.set(dedupKey, resetState);
+      } catch {
+        // Non-fatal during pause/resume baseline reset.
+      }
+    }
   }
 
   async function updateHealthTimestamp(
@@ -631,7 +621,10 @@ export function createEventPipeline(
         let fallbackContext: AlertDispatchContext | null = null;
         for (const activeTab of activeTabs) {
           const windowInfo = await deps.tabs.getWindow(activeTab.windowId);
-          const classification = classifyTabUrlKind(activeTab.url, config.enabledRegions);
+          const tabMatch = classifySellerCenterTabUrl(activeTab.url, config.enabledRegions);
+          const classification: { kind: ActiveTabKind; regionId?: SellerRegionId } = tabMatch
+            ? { kind: tabMatch.kind, regionId: tabMatch.regionId }
+            : { kind: "other" };
           const candidate: AlertDispatchContext = {
             windowFocused: Boolean(windowInfo?.focused),
             activeTabKind: classification.kind,
@@ -853,6 +846,7 @@ export function createEventPipeline(
     }
 
     if (!config.monitoringEnabled) {
+      await resetRegionBaselineUnsafe(regionId);
       return buildEmptyResult("monitoring-disabled", regionId);
     }
 
@@ -1116,6 +1110,16 @@ export function createEventPipeline(
         await handleSessionExpiredTransition(config, safeRegion, currentNowMs, reason);
         return buildEmptyResult("session-expired", safeRegion);
       });
+    },
+
+    async resetSessionBaselines(
+      regions: readonly SellerRegionId[] = SELLER_REGION_IDS,
+    ): Promise<void> {
+      await Promise.all(
+        regions.map((regionId) =>
+          enqueueForRegion(regionId, () => resetRegionBaselineUnsafe(regionId)),
+        ),
+      );
     },
   };
 }
