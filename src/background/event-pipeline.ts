@@ -42,6 +42,7 @@ import {
   type DedupState,
 } from "../core/dedup-engine.js";
 import {
+  extractSellerCenterRegion,
   parseDomFallbackSnapshot,
   parseInterceptedPayload,
   type ChatUnreadState,
@@ -64,6 +65,12 @@ import {
 export interface EventPipelineNotificationChannel {
   notifyInstantOrderBatch(events: InstantOrderEvent[]): Promise<string | null>;
   notifyIncomingChat(event: IncomingChatEvent): Promise<string>;
+  notifySessionExpired?(regionId?: SellerRegionId): Promise<string>;
+}
+
+export interface EventPipelineSessionCoordinator {
+  pauseForSessionExpired(): Promise<void>;
+  resumeAfterSessionRecovered(): Promise<unknown>;
 }
 
 export interface EventPipelineAudioChannel {
@@ -86,6 +93,7 @@ export interface EventPipelineDependencies {
   notifications?: EventPipelineNotificationChannel;
   audio?: EventPipelineAudioChannel;
   telegram?: EventPipelineTelegramChannel;
+  sessionCoordinator?: EventPipelineSessionCoordinator;
   tabs?: Pick<TabsAdapter, "queryTabs" | "getWindow">;
   getAlertContext?: (
     regionId: SellerRegionId,
@@ -123,6 +131,10 @@ export interface EventPipeline {
     message: unknown,
     options?: EventPipelineIngestOptions,
   ): Promise<EventPipelineResult>;
+  reportSessionExpired(
+    regionId?: SellerRegionId,
+    reason?: string,
+  ): Promise<EventPipelineResult>;
 }
 
 const NON_ORDER_DIAGNOSTIC_CODES = new Set([
@@ -131,6 +143,7 @@ const NON_ORDER_DIAGNOSTIC_CODES = new Set([
   "EMPTY_BODY",
   "MALFORMED_JSON",
   "INVALID_PAYLOAD_ROOT",
+  "NON_SHOPEE_ORIGIN",
   "NON_TO_PROCESS_VIEW",
   "NON_TO_PROCESS_TAB",
   "UNRECOGNIZED_ORDER_SCHEMA",
@@ -178,14 +191,9 @@ function extractRegionFromUrls(
     if (typeof candidate !== "string" || candidate.trim().length === 0) {
       continue;
     }
-    try {
-      const parsed = new URL(candidate);
-      const regionCheck = SellerRegionIdSchema.safeParse(parsed.hostname);
-      if (regionCheck.success) {
-        return regionCheck.data;
-      }
-    } catch {
-      // Ignore relative or malformed URLs when inferring region.
+    const region = extractSellerCenterRegion(candidate);
+    if (region) {
+      return region;
     }
   }
   return null;
@@ -341,6 +349,16 @@ function buildEmptyResult(
   };
 }
 
+function formatSessionExpiredTelegramMessage(regionId: SellerRegionId): string {
+  const region = SELLER_REGIONS[regionId];
+  return [
+    "⚠️ SESI SHOPEE SELLER BERAKHIR",
+    `Toko: ${region.label} (${region.id})`,
+    "Pemantauan dan auto-refresh dijeda sementara.",
+    `Silakan login ulang: ${region.ordersUrl}`,
+  ].join("\n");
+}
+
 export function createEventPipeline(
   deps: EventPipelineDependencies = {},
 ): EventPipeline {
@@ -350,6 +368,7 @@ export function createEventPipeline(
   const audio = deps.audio ?? createOffscreenAudioController({ storage, nowMs });
   const telegram = deps.telegram ?? createTelegramDispatcher({ storage, nowMs });
   const notifications = deps.notifications;
+  const sessionCoordinator = deps.sessionCoordinator;
 
   const regionQueues = new Map<SellerRegionId, Promise<void>>();
   let sharedStorageQueue: Promise<void> = Promise.resolve();
@@ -408,18 +427,21 @@ export function createEventPipeline(
     }
   }
 
+  async function readCurrentHealthUnsafe(monitoringEnabled: boolean): Promise<HealthStatus> {
+    const raw = await storage.get(STORAGE_KEYS.healthStatus);
+    const parsed = HealthStatusSchema.safeParse(raw);
+    return parsed.success
+      ? parsed.data
+      : cloneDefaultHealth(monitoringEnabled);
+  }
+
   async function updateHealthTimestamp(
     config: ExtensionConfig,
     timestampMs: number,
   ): Promise<void> {
     try {
       await enqueueSharedStorage(async () => {
-        const raw = await storage.get(STORAGE_KEYS.healthStatus);
-        const parsed = HealthStatusSchema.safeParse(raw);
-        const current = parsed.success
-          ? parsed.data
-          : cloneDefaultHealth(config.monitoringEnabled);
-
+        const current = await readCurrentHealthUnsafe(config.monitoringEnabled);
         const nextHealth: HealthStatus = {
           ...current,
           monitoringEnabled: config.monitoringEnabled,
@@ -429,6 +451,156 @@ export function createEventPipeline(
       });
     } catch {
       // Health update errors should not mask successful event processing.
+    }
+  }
+
+  async function handleSessionExpiredTransition(
+    config: ExtensionConfig,
+    regionId: SellerRegionId,
+    timestampMs: number,
+    reason: string,
+  ): Promise<void> {
+    let shouldEmitAlert = false;
+
+    try {
+      await enqueueSharedStorage(async () => {
+        const current = await readCurrentHealthUnsafe(config.monitoringEnabled);
+        const alreadyExpired = current.sessionState === "expired";
+        shouldEmitAlert = !alreadyExpired;
+
+        const nextHealth: HealthStatus = {
+          ...current,
+          monitoringEnabled: config.monitoringEnabled,
+          sessionState: "expired",
+          lastCheckAtMs: timestampMs,
+        };
+        await storage.set(STORAGE_KEYS.healthStatus, nextHealth);
+
+        if (sessionCoordinator) {
+          await sessionCoordinator.pauseForSessionExpired();
+          const refreshed = await readCurrentHealthUnsafe(config.monitoringEnabled);
+          await storage.set(STORAGE_KEYS.healthStatus, {
+            ...refreshed,
+            monitoringEnabled: config.monitoringEnabled,
+            sessionState: "expired",
+            lastCheckAtMs: timestampMs,
+          });
+        }
+      });
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error);
+      await recordDiagnostic(
+        "error",
+        "session",
+        `Failed to persist expired session state (${reason}): ${detail}`,
+        config.telegramBotToken,
+      );
+      return;
+    }
+
+    if (!shouldEmitAlert) {
+      return;
+    }
+
+    await recordDiagnostic(
+      "warn",
+      "session",
+      `Shopee Seller Center session expired (${reason}) for ${regionId}; auto-refresh paused until re-login.`,
+      config.telegramBotToken,
+    );
+
+    const channelTasks: Array<Promise<void>> = [];
+    if (notifications?.notifySessionExpired) {
+      channelTasks.push(
+        runIsolatedChannelTask(
+          "system",
+          "Desktop notification failed for Session Expired Alert",
+          config.telegramBotToken,
+          () => notifications.notifySessionExpired!(regionId),
+        ),
+      );
+    }
+
+    if (config.telegramEnabled) {
+      const plan: TelegramDispatchPlan = {
+        eventKind: "instant-order",
+        regionId,
+        text: formatSessionExpiredTelegramMessage(regionId),
+        orderSns: [],
+        deepLinkUrl: SELLER_REGIONS[regionId].ordersUrl,
+      };
+      channelTasks.push(
+        runIsolatedChannelTask(
+          "telegram",
+          "Telegram dispatch failed for Session Expired Alert",
+          config.telegramBotToken,
+          () => telegram.dispatchPlans([plan]),
+        ),
+      );
+    }
+
+    await Promise.allSettled(channelTasks);
+  }
+
+  async function handleAuthenticatedObservation(
+    config: ExtensionConfig,
+    regionId: SellerRegionId,
+    timestampMs: number,
+  ): Promise<void> {
+    let recoveredFromExpired = false;
+
+    try {
+      await enqueueSharedStorage(async () => {
+        const current = await readCurrentHealthUnsafe(config.monitoringEnabled);
+        if (current.sessionState === "expired") {
+          recoveredFromExpired = true;
+          if (sessionCoordinator) {
+            await sessionCoordinator.resumeAfterSessionRecovered();
+            const resumed = await readCurrentHealthUnsafe(config.monitoringEnabled);
+            await storage.set(STORAGE_KEYS.healthStatus, {
+              ...resumed,
+              monitoringEnabled: config.monitoringEnabled,
+              sessionState: "authenticated",
+              lastCheckAtMs: timestampMs,
+            });
+          } else {
+            await storage.set(STORAGE_KEYS.healthStatus, {
+              ...current,
+              monitoringEnabled: config.monitoringEnabled,
+              sessionState: "authenticated",
+              lastCheckAtMs: timestampMs,
+            });
+          }
+          return;
+        }
+
+        if (current.sessionState === "unknown") {
+          await storage.set(STORAGE_KEYS.healthStatus, {
+            ...current,
+            monitoringEnabled: config.monitoringEnabled,
+            sessionState: "authenticated",
+            lastCheckAtMs: timestampMs,
+          });
+        }
+      });
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error);
+      await recordDiagnostic(
+        "error",
+        "session",
+        `Failed to update authenticated session state: ${detail}`,
+        config.telegramBotToken,
+      );
+      return;
+    }
+
+    if (recoveredFromExpired) {
+      await recordDiagnostic(
+        "info",
+        "session",
+        `Shopee Seller Center session recovered for ${regionId}; auto-refresh resumed.`,
+        config.telegramBotToken,
+      );
     }
   }
 
@@ -725,8 +897,22 @@ export function createEventPipeline(
         ? parseInterceptedPayload(normalizedInput, { nowMs, chatUnreadState })
         : parseDomFallbackSnapshot(normalizedInput, { nowMs, chatUnreadState });
 
+    if (parseResult.diagnostics.some((diag) => diag.code === "NON_SHOPEE_ORIGIN")) {
+      return buildEmptyResult("ignored", regionId);
+    }
+
     if (parseResult.sessionExpired) {
+      await handleSessionExpiredTransition(
+        config,
+        regionId,
+        currentNowMs,
+        sourceKind === "intercepted" ? "http-auth-or-signin" : "dom-signin",
+      );
       return buildEmptyResult("session-expired", regionId);
+    }
+
+    if (parseResult.sessionAuthenticated) {
+      await handleAuthenticatedObservation(config, regionId, currentNowMs);
     }
 
     for (const diag of parseResult.diagnostics) {
@@ -895,6 +1081,41 @@ export function createEventPipeline(
       return enqueueForRegion(regionId, () =>
         processObservation("dom", parsed.data.payload, regionId),
       );
+    },
+
+    reportSessionExpired(
+      regionId: SellerRegionId = DEFAULT_SELLER_REGION_ID,
+      reason: string = "tab-redirect-signin",
+    ): Promise<EventPipelineResult> {
+      const parsedRegion = SellerRegionIdSchema.safeParse(regionId);
+      const safeRegion = parsedRegion.success ? parsedRegion.data : DEFAULT_SELLER_REGION_ID;
+      return enqueueForRegion(safeRegion, async () => {
+        const currentNowMs = nowMs();
+        let config: ExtensionConfig;
+        try {
+          config = await enqueueSharedStorage(() =>
+            loadValidatedConfig(storage, { nowMs }),
+          );
+        } catch (error: unknown) {
+          const detail = error instanceof Error ? error.message : String(error);
+          await recordDiagnostic(
+            "error",
+            "config",
+            `Failed to load extension configuration from storage: ${detail}`,
+          );
+          return buildEmptyResult("storage-error", safeRegion, detail);
+        }
+
+        if (!config.monitoringEnabled) {
+          return buildEmptyResult("monitoring-disabled", safeRegion);
+        }
+        if (!config.enabledRegions.includes(safeRegion)) {
+          return buildEmptyResult("ignored", safeRegion);
+        }
+
+        await handleSessionExpiredTransition(config, safeRegion, currentNowMs, reason);
+        return buildEmptyResult("session-expired", safeRegion);
+      });
     },
   };
 }

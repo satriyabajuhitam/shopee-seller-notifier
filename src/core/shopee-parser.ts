@@ -35,6 +35,7 @@ export interface ParsePayloadResult {
   events: MonitoredEvent[];
   diagnostics: ParseDiagnostic[];
   sessionExpired: boolean;
+  sessionAuthenticated?: boolean;
   trackedUnreadCount?: number | null;
 }
 
@@ -260,6 +261,101 @@ function extractRegionId(
   return DEFAULT_SELLER_REGION_ID;
 }
 
+export function extractSellerCenterRegion(urlString: string): SellerRegionId | null {
+  try {
+    const parsed = new URL(urlString);
+    if (parsed.protocol !== "https:") {
+      return null;
+    }
+    const regionCheck = SellerRegionIdSchema.safeParse(parsed.hostname.toLowerCase());
+    return regionCheck.success ? regionCheck.data : null;
+  } catch {
+    return null;
+  }
+}
+
+function isSigninPathname(pathname: string): boolean {
+  return /(?:^|\/)account\/signin(?:\/|$)/i.test(pathname);
+}
+
+export function extractSellerSigninRegion(urlString: string): SellerRegionId | null {
+  const regionId = extractSellerCenterRegion(urlString);
+  if (!regionId) {
+    return null;
+  }
+  const parsed = new URL(urlString);
+  return isSigninPathname(parsed.pathname) ? regionId : null;
+}
+
+function isRelativeUrlPath(urlString: string): boolean {
+  return urlString.trim().startsWith("/");
+}
+
+function isSigninUrl(urlString: string | undefined): boolean {
+  if (typeof urlString !== "string" || urlString.trim().length === 0) {
+    return false;
+  }
+  if (isRelativeUrlPath(urlString)) {
+    try {
+      const parsed = new URL(urlString, "https://seller.shopee.co.id");
+      return isSigninPathname(parsed.pathname);
+    } catch {
+      return false;
+    }
+  }
+  return extractSellerSigninRegion(urlString) !== null;
+}
+
+const STATIC_ASSET_OR_LOGIN_PATH_PATTERN =
+  /\.(?:js|mjs|css|map|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|eot)(?:$|\?)|\/api\/[^?]*\blogin\b/i;
+
+function isStaticAssetOrLoginUrl(urlString: string | undefined): boolean {
+  if (typeof urlString !== "string" || urlString.trim().length === 0) {
+    return false;
+  }
+  if (isSigninUrl(urlString)) {
+    return true;
+  }
+  return STATIC_ASSET_OR_LOGIN_PATH_PATTERN.test(urlString);
+}
+
+function hasInvalidNonShopeeOrigin(
+  requestUrls: ReadonlyArray<string | undefined>,
+  pageUrl?: string,
+): boolean {
+  const allCandidates = [...requestUrls, pageUrl];
+  for (const candidate of allCandidates) {
+    if (typeof candidate !== "string" || candidate.trim().length === 0) {
+      continue;
+    }
+    if (isRelativeUrlPath(candidate)) {
+      continue;
+    }
+    if (extractSellerCenterRegion(candidate) === null) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasSellerCenterOrigin(
+  urls: ReadonlyArray<string | undefined>,
+  explicitRegion: unknown,
+): boolean {
+  for (const candidateUrl of urls) {
+    if (!candidateUrl || candidateUrl.trim().length === 0) {
+      continue;
+    }
+    if (extractSellerCenterRegion(candidateUrl) !== null) {
+      return true;
+    }
+    if (!isRelativeUrlPath(candidateUrl)) {
+      return false;
+    }
+  }
+  return SellerRegionIdSchema.safeParse(explicitRegion).success;
+}
+
 function isSessionExpiredSignal(
   status: number | undefined,
   urls: ReadonlyArray<string | undefined>,
@@ -267,7 +363,30 @@ function isSessionExpiredSignal(
   if (status === 401 || status === 403) {
     return true;
   }
-  return urls.some((u) => typeof u === "string" && u.toLowerCase().includes("/account/signin"));
+  return urls.some((u) => isSigninUrl(u));
+}
+
+function payloadIndicatesSigninRedirect(rawPayload: Record<string, unknown>): boolean {
+  const candidates = [
+    rawPayload["redirect_url"],
+    rawPayload["redirectUrl"],
+    rawPayload["login_url"],
+    rawPayload["loginUrl"],
+  ];
+  return candidates.some((value) => typeof value === "string" && isSigninUrl(value));
+}
+
+function payloadIndicatesAuthError(rawPayload: Record<string, unknown>): boolean {
+  const code = rawPayload["code"];
+  const errcode = rawPayload["errcode"];
+  if (code === 401 || code === 403 || errcode === 401 || errcode === 403) {
+    return true;
+  }
+  const errorField = rawPayload["error"];
+  return (
+    typeof errorField === "string" &&
+    /^(?:error_auth|not_login|unauthenticated|unauthorized)$/i.test(errorField.trim())
+  );
 }
 
 function isUrlDisqualifiedForToProcess(urls: ReadonlyArray<string | undefined>): boolean {
@@ -514,7 +633,24 @@ type UnwrapEnvelopeResult =
       explicitRegion: unknown;
       detectedAtMs: number;
       diagnostics: ParseDiagnostic[];
+      sessionAuthenticated: boolean;
     };
+
+function isInterceptedEnvelopeRecord(envelope: Record<string, unknown>): boolean {
+  if ("body" in envelope || "payload" in envelope) {
+    return true;
+  }
+  const hasKnownUrl =
+    typeof envelope["url"] === "string" ||
+    typeof envelope["pageUrl"] === "string" ||
+    typeof envelope["requestUrl"] === "string";
+  const hasHttpStatus = typeof envelope["status"] === "number";
+  return hasKnownUrl && (hasHttpStatus || isSessionExpiredSignal(undefined, [
+    typeof envelope["url"] === "string" ? envelope["url"] : undefined,
+    typeof envelope["pageUrl"] === "string" ? envelope["pageUrl"] : undefined,
+    typeof envelope["requestUrl"] === "string" ? envelope["requestUrl"] : undefined,
+  ]));
+}
 
 function unwrapInterceptedEnvelope(
   envelope: unknown,
@@ -544,7 +680,7 @@ function unwrapInterceptedEnvelope(
       return { kind: "done", result: { events: [], diagnostics, sessionExpired: false } };
     }
     rawPayload = parsedJson.value;
-  } else if (isPlainRecord(envelope) && ("body" in envelope || "payload" in envelope)) {
+  } else if (isPlainRecord(envelope) && isInterceptedEnvelopeRecord(envelope)) {
     const parsedEnvelope = InterceptedEnvelopeSchema.safeParse(envelope);
     if (!parsedEnvelope.success) {
       diagnostics.push({
@@ -566,8 +702,46 @@ function unwrapInterceptedEnvelope(
       detectedAtMs = parsedEnvelope.data.detectedAtMs;
     }
 
+    if (
+      hasInvalidNonShopeeOrigin(
+        [parsedEnvelope.data.url, parsedEnvelope.data.requestUrl],
+        parsedEnvelope.data.pageUrl,
+      )
+    ) {
+      diagnostics.push({
+        level: "info",
+        code: "NON_SHOPEE_ORIGIN",
+        message: "Ignored intercepted payload from non-Shopee or insecure origin.",
+      });
+      return {
+        kind: "done",
+        result: { events: [], diagnostics, sessionExpired: false, sessionAuthenticated: false },
+      };
+    }
+
     if (isSessionExpiredSignal(httpStatus, urls)) {
-      return { kind: "done", result: { events: [], diagnostics, sessionExpired: true } };
+      return {
+        kind: "done",
+        result: { events: [], diagnostics, sessionExpired: true, sessionAuthenticated: false },
+      };
+    }
+
+    const isAuthenticatedUrl =
+      httpStatus === 200 &&
+      hasSellerCenterOrigin(urls, explicitRegion) &&
+      !urls.some((u) => isStaticAssetOrLoginUrl(u));
+
+    const hasBodyField = "body" in envelope || "payload" in envelope;
+    if (!hasBodyField) {
+      return {
+        kind: "done",
+        result: {
+          events: [],
+          diagnostics,
+          sessionExpired: false,
+          ...(isAuthenticatedUrl ? { sessionAuthenticated: true } : {}),
+        },
+      };
     }
 
     const inner =
@@ -597,6 +771,18 @@ function unwrapInterceptedEnvelope(
     return { kind: "done", result: { events: [], diagnostics, sessionExpired: false } };
   }
 
+  if (payloadIndicatesSigninRedirect(rawPayload) || payloadIndicatesAuthError(rawPayload)) {
+    return {
+      kind: "done",
+      result: { events: [], diagnostics, sessionExpired: true, sessionAuthenticated: false },
+    };
+  }
+
+  const sessionAuthenticated =
+    httpStatus === 200 &&
+    hasSellerCenterOrigin(urls, explicitRegion) &&
+    !urls.some((u) => isStaticAssetOrLoginUrl(u));
+
   return {
     kind: "ready",
     rawPayload,
@@ -604,6 +790,7 @@ function unwrapInterceptedEnvelope(
     explicitRegion,
     detectedAtMs,
     diagnostics,
+    sessionAuthenticated,
   };
 }
 
@@ -1383,6 +1570,19 @@ function parseChatFromRecord(
   );
 }
 
+function withAuthSignal(
+  result: ParsePayloadResult,
+  sessionAuthenticated: boolean,
+): ParsePayloadResult {
+  if (!sessionAuthenticated || result.sessionExpired) {
+    return result;
+  }
+  return {
+    ...result,
+    sessionAuthenticated: true,
+  };
+}
+
 export function parseIncomingChatPayload(
   envelope: unknown,
   options: ParserOptions = {},
@@ -1392,13 +1592,16 @@ export function parseIncomingChatPayload(
     return unwrapped.result;
   }
 
-  return parseChatFromRecord(
-    unwrapped.rawPayload,
-    unwrapped.urls,
-    unwrapped.explicitRegion,
-    unwrapped.detectedAtMs,
-    unwrapped.diagnostics,
-    options,
+  return withAuthSignal(
+    parseChatFromRecord(
+      unwrapped.rawPayload,
+      unwrapped.urls,
+      unwrapped.explicitRegion,
+      unwrapped.detectedAtMs,
+      unwrapped.diagnostics,
+      options,
+    ),
+    unwrapped.sessionAuthenticated,
   );
 }
 
@@ -1464,16 +1667,26 @@ export function parseInterceptedPayload(
     return unwrapped.result;
   }
 
-  const { rawPayload, urls, explicitRegion, detectedAtMs, diagnostics } = unwrapped;
+  const {
+    rawPayload,
+    urls,
+    explicitRegion,
+    detectedAtMs,
+    diagnostics,
+    sessionAuthenticated,
+  } = unwrapped;
 
   if (shouldRouteInterceptedPayloadToChat(rawPayload, urls)) {
-    return parseChatFromRecord(
-      rawPayload,
-      urls,
-      explicitRegion,
-      detectedAtMs,
-      diagnostics,
-      options,
+    return withAuthSignal(
+      parseChatFromRecord(
+        rawPayload,
+        urls,
+        explicitRegion,
+        detectedAtMs,
+        diagnostics,
+        options,
+      ),
+      sessionAuthenticated,
     );
   }
 
@@ -1483,7 +1696,10 @@ export function parseInterceptedPayload(
       code: "NON_TO_PROCESS_VIEW",
       message: "Ignored intercepted orders payload outside Perlu diproses view.",
     });
-    return { events: [], diagnostics, sessionExpired: false };
+    return withAuthSignal(
+      { events: [], diagnostics, sessionExpired: false },
+      sessionAuthenticated,
+    );
   }
 
   const orderArrayResult = extractOrderArrayField(rawPayload);
@@ -1493,7 +1709,10 @@ export function parseInterceptedPayload(
       code: "UNRECOGNIZED_ORDER_SCHEMA",
       message: "No recognizable order array found in intercepted Orders payload.",
     });
-    return { events: [], diagnostics, sessionExpired: false };
+    return withAuthSignal(
+      { events: [], diagnostics, sessionExpired: false },
+      sessionAuthenticated,
+    );
   }
 
   const arrayValidation = z.array(z.unknown()).safeParse(orderArrayResult.rawArray);
@@ -1503,7 +1722,10 @@ export function parseInterceptedPayload(
       code: "INVALID_ORDER_LIST",
       message: `Field '${orderArrayResult.fieldName}' failed Zod array validation.`,
     });
-    return { events: [], diagnostics, sessionExpired: false };
+    return withAuthSignal(
+      { events: [], diagnostics, sessionExpired: false },
+      sessionAuthenticated,
+    );
   }
 
   const regionId = extractRegionId(explicitRegion, urls);
@@ -1583,11 +1805,14 @@ export function parseInterceptedPayload(
     }
   }
 
-  return {
-    events,
-    diagnostics,
-    sessionExpired: false,
-  };
+  return withAuthSignal(
+    {
+      events,
+      diagnostics,
+      sessionExpired: false,
+    },
+    sessionAuthenticated,
+  );
 }
 
 const DomOrderRowSchema = z.object({
@@ -1811,6 +2036,15 @@ export function parseDomFallbackSnapshot(
 
   const data = parsedSnapshot.data;
   const urls = [data.url, data.pageUrl];
+
+  if (hasInvalidNonShopeeOrigin([data.url], data.pageUrl)) {
+    diagnostics.push({
+      level: "info",
+      code: "NON_SHOPEE_ORIGIN",
+      message: "Ignored DOM fallback snapshot from non-Shopee or insecure origin.",
+    });
+    return { events: [], diagnostics, sessionExpired: false };
+  }
 
   if (isSessionExpiredSignal(undefined, urls)) {
     return { events: [], diagnostics, sessionExpired: true };
