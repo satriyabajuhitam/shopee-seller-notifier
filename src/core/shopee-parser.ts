@@ -3,9 +3,9 @@ import {
   DEFAULT_SELLER_REGION_ID,
   InstantOrderEventSchema,
   isPlainRecord,
+  SameDayOrderEventSchema,
   scrubPiiText,
   SellerRegionIdSchema,
-  type InstantOrderEvent,
   type MonitoredEvent,
   type SellerRegionId,
 } from "./contracts.js";
@@ -36,9 +36,28 @@ export const INSTANT_SHIPPING_SERVICES = [
 ] as const;
 
 const INSTANT_SERVICE_PATTERN =
-  /\b(gosend\s+instant|grab\s*express\s+instant|spx\s+instant|shopee\s+express\s+instant|instant\s+2\s*jam|instant\s+car)\b/i;
+  /\b(gosend\s+instant|go-send\s+instant|grab\s*express\s+instant|spx\s+instant|shopee\s+express\s+instant|instant\s+2\s*jam|instant\s+car)\b/i;
 
-const SAME_DAY_EXCLUSION_PATTERN = /\bsame\s*day\b/i;
+const SAME_DAY_SERVICE_PATTERN = /\bsame[\s-]*day\b/i;
+
+const KNOWN_COURIER_PREFIX =
+  "(?:gosend|go-send|grab\\s*express|spx|shopee\\s*express|anteraja|paxel|ninja(?:\\s*xpress)?|lalamove|j&t|jne|sicepat|id\\s*express|kurir\\s*toko)";
+
+const EXACT_SAME_DAY_SEGMENT_PATTERN = new RegExp(
+  `^(?:${KNOWN_COURIER_PREFIX}\\s+same[\\s-]*day|same[\\s-]*day)$`,
+  "i",
+);
+
+const EXACT_INSTANT_SEGMENT_PATTERN =
+  /^(?:(?:gosend|go-send|grab\s*express|spx|shopee\s*express)\s+instant|instant\s+2\s*jam|instant\s+car|instant)$/i;
+
+const SAME_DAY_COURIER_TEXT_PATTERN = new RegExp(
+  `\\b(${KNOWN_COURIER_PREFIX}\\s+same[\\s-]*day)\\b`,
+  "i",
+);
+
+const STANDARD_COURIER_SEGMENT_PATTERN =
+  /^(?:jne|spx|shopee\s*express|j&t|sicepat|anteraja|pos(?:\s*indonesia)?|id\s*express|ninja(?:\s*xpress)?)\s+(?:reg(?:uler)?|standard|hemat|kargo|cargo|eco|express|next\s*day|oke|yes)\b/i;
 
 const DISQUALIFIED_STATUS_VALUES = new Set([
   "processed",
@@ -51,11 +70,15 @@ const DISQUALIFIED_STATUS_VALUES = new Set([
   "unpaid",
   "belum_bayar",
   "belum bayar",
+  "menunggu_pembayaran",
+  "menunggu pembayaran",
   "to_pay",
   "pending_payment",
   "cancelled",
   "canceled",
+  "dibatalkan",
   "completed",
+  "selesai",
   "shipped",
   "shipping",
   "to_receive",
@@ -83,85 +106,85 @@ const InterceptedEnvelopeSchema = z.object({
 });
 
 const RawLogisticsNestedSchema = z.object({
-  channel_name: z.string().optional(),
-  channelName: z.string().optional(),
-  service_name: z.string().optional(),
-  serviceName: z.string().optional(),
-  shipping_carrier: z.string().optional(),
-  shippingCarrier: z.string().optional(),
-  shipping_service: z.string().optional(),
-  shippingService: z.string().optional(),
+  channel_name: z.string().nullish(),
+  channelName: z.string().nullish(),
+  service_name: z.string().nullish(),
+  serviceName: z.string().nullish(),
+  shipping_carrier: z.string().nullish(),
+  shippingCarrier: z.string().nullish(),
+  shipping_service: z.string().nullish(),
+  shippingService: z.string().nullish(),
 });
 
 const RawOrderItemSchema = z.object({
-  name: z.string().optional(),
-  item_name: z.string().optional(),
-  product_name: z.string().optional(),
-  quantity: z.number().int().positive().optional(),
-  amount: z.number().int().positive().optional(),
-  model_quantity: z.number().int().positive().optional(),
+  name: z.string().nullish(),
+  item_name: z.string().nullish(),
+  product_name: z.string().nullish(),
+  quantity: z.number().int().nonnegative().nullish(),
+  amount: z.number().int().nonnegative().nullish(),
+  model_quantity: z.number().int().nonnegative().nullish(),
 });
 
 const RawShopeeOrderSchema = z.object({
-  order_sn: z.string().optional(),
-  orderSn: z.string().optional(),
-  order_id: z.union([z.string(), z.number()]).optional(),
-  status: z.union([z.string(), z.number()]).optional(),
-  order_status: z.union([z.string(), z.number()]).optional(),
-  list_type: z.union([z.string(), z.number()]).optional(),
-  sub_status: z.string().optional(),
-  tab: z.string().optional(),
-  source: z.string().optional(),
-  process_status: z.string().optional(),
-  fulfillment_status: z.string().optional(),
-  shipment_status: z.string().optional(),
-  logistics_status: z.string().optional(),
-  payment_status: z.string().optional(),
-  pay_status: z.union([z.string(), z.number()]).optional(),
-  is_paid: z.boolean().optional(),
-  paid: z.boolean().optional(),
-  is_unpaid: z.boolean().optional(),
-  status_text: z.string().optional(),
-  is_processed: z.boolean().optional(),
-  processed: z.boolean().optional(),
-  pickup_arranged: z.boolean().optional(),
-  is_pickup_arranged: z.boolean().optional(),
-  shipping_arranged: z.boolean().optional(),
-  has_arranged_shipment: z.boolean().optional(),
-  arranged: z.boolean().optional(),
-  shipping_service: z.string().optional(),
-  shippingService: z.string().optional(),
-  shipping_carrier: z.string().optional(),
-  shippingCarrier: z.string().optional(),
-  logistics_channel: z.string().optional(),
-  logisticsChannel: z.string().optional(),
-  channel_name: z.string().optional(),
-  channelName: z.string().optional(),
-  shipping_method: z.string().optional(),
-  shippingMethod: z.string().optional(),
-  courier_name: z.string().optional(),
-  courierName: z.string().optional(),
-  carrier_name: z.string().optional(),
-  carrierName: z.string().optional(),
-  delivery_type: z.string().optional(),
-  logistics: RawLogisticsNestedSchema.optional(),
-  shipping: RawLogisticsNestedSchema.optional(),
-  shipment: RawLogisticsNestedSchema.optional(),
-  package_list: z.array(RawLogisticsNestedSchema).optional(),
-  pickup_sla: z.string().optional(),
-  pickupSla: z.string().optional(),
-  sla_text: z.string().optional(),
-  slaText: z.string().optional(),
-  ship_by_text: z.string().optional(),
-  shipByText: z.string().optional(),
-  pickup_deadline_text: z.string().optional(),
-  item_summary: z.string().optional(),
-  itemSummary: z.string().optional(),
-  product_summary: z.string().optional(),
-  productSummary: z.string().optional(),
-  items: z.array(RawOrderItemSchema).optional(),
-  order_items: z.array(RawOrderItemSchema).optional(),
-  item_list: z.array(RawOrderItemSchema).optional(),
+  order_sn: z.string().nullish(),
+  orderSn: z.string().nullish(),
+  order_id: z.union([z.string(), z.number()]).nullish(),
+  status: z.union([z.string(), z.number()]).nullish(),
+  order_status: z.union([z.string(), z.number()]).nullish(),
+  list_type: z.union([z.string(), z.number()]).nullish(),
+  sub_status: z.string().nullish(),
+  tab: z.string().nullish(),
+  source: z.string().nullish(),
+  process_status: z.string().nullish(),
+  fulfillment_status: z.string().nullish(),
+  shipment_status: z.string().nullish(),
+  logistics_status: z.string().nullish(),
+  payment_status: z.string().nullish(),
+  pay_status: z.union([z.string(), z.number()]).nullish(),
+  is_paid: z.boolean().nullish(),
+  paid: z.boolean().nullish(),
+  is_unpaid: z.boolean().nullish(),
+  status_text: z.string().nullish(),
+  is_processed: z.boolean().nullish(),
+  processed: z.boolean().nullish(),
+  pickup_arranged: z.boolean().nullish(),
+  is_pickup_arranged: z.boolean().nullish(),
+  shipping_arranged: z.boolean().nullish(),
+  has_arranged_shipment: z.boolean().nullish(),
+  arranged: z.boolean().nullish(),
+  shipping_service: z.string().nullish(),
+  shippingService: z.string().nullish(),
+  shipping_carrier: z.string().nullish(),
+  shippingCarrier: z.string().nullish(),
+  logistics_channel: z.string().nullish(),
+  logisticsChannel: z.string().nullish(),
+  channel_name: z.string().nullish(),
+  channelName: z.string().nullish(),
+  shipping_method: z.string().nullish(),
+  shippingMethod: z.string().nullish(),
+  courier_name: z.string().nullish(),
+  courierName: z.string().nullish(),
+  carrier_name: z.string().nullish(),
+  carrierName: z.string().nullish(),
+  delivery_type: z.string().nullish(),
+  logistics: RawLogisticsNestedSchema.nullish(),
+  shipping: RawLogisticsNestedSchema.nullish(),
+  shipment: RawLogisticsNestedSchema.nullish(),
+  package_list: z.array(RawLogisticsNestedSchema).nullish(),
+  pickup_sla: z.string().nullish(),
+  pickupSla: z.string().nullish(),
+  sla_text: z.string().nullish(),
+  slaText: z.string().nullish(),
+  ship_by_text: z.string().nullish(),
+  shipByText: z.string().nullish(),
+  pickup_deadline_text: z.string().nullish(),
+  item_summary: z.string().nullish(),
+  itemSummary: z.string().nullish(),
+  product_summary: z.string().nullish(),
+  productSummary: z.string().nullish(),
+  items: z.array(RawOrderItemSchema).nullish(),
+  order_items: z.array(RawOrderItemSchema).nullish(),
+  item_list: z.array(RawOrderItemSchema).nullish(),
 });
 
 type RawShopeeOrder = z.infer<typeof RawShopeeOrderSchema>;
@@ -170,15 +193,111 @@ function normalizeToken(value: string): string {
   return value.trim().replace(/\s+/g, " ").toLowerCase();
 }
 
+type OrderTierKind = MonitoredEvent["kind"];
+
 export function isInstantShippingService(service: string): boolean {
   const trimmed = service.trim();
   if (trimmed.length === 0) {
     return false;
   }
-  if (SAME_DAY_EXCLUSION_PATTERN.test(trimmed)) {
+  if (SAME_DAY_SERVICE_PATTERN.test(trimmed)) {
     return false;
   }
   return INSTANT_SERVICE_PATTERN.test(trimmed);
+}
+
+export function isSameDayShippingService(service: string): boolean {
+  const trimmed = service.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  return SAME_DAY_SERVICE_PATTERN.test(trimmed);
+}
+
+function classifyShippingService(service: string): OrderTierKind | null {
+  if (isInstantShippingService(service)) {
+    return "instant-order";
+  }
+  if (isSameDayShippingService(service)) {
+    return "same-day-order";
+  }
+  return null;
+}
+
+const EXTRA_LABELED_PII_PATTERN =
+  /\b(?:telp|telepon|no\.?\s*hp|hp|phone|wa|whatsapp|alamat|address)\s*(?:[:=]\s*[^|\n;•·]+|\b(?=\s*(?:\+?\d|\(\s*0)))/gi;
+const EXTRA_PHONE_PII_PATTERN =
+  /(?<!\w)(?:\+?\s*62|\(\s*0\d{1,4}\s*\)|0\d)[\s().-]*(?:\(\s*\d{1,4}\s*\)[\s().-]*)?\d[\d\s().-]{4,22}\d(?!\w)/g;
+const EXTRA_ADDRESS_PII_PATTERN =
+  /\b(?:RT\.?\s*\d{1,3}(?:\s*\/\s*(?:RW\.?\s*)?\d{1,3})?(?:\s+RW\.?\s*\d{1,3})?|RW\.?\s*\d{1,3}|Dusun|Ds\.|Prov\.|Provinsi)\b[^\n;|•·]*/gi;
+const ADDRESS_HOUSE_NO_PATTERN =
+  /,\s*No\.?\s*\d+[A-Za-z]?(?=\s*(?:,|\/|\b(?:RT|RW|Jl|Jalan|Gg|Gang|Blok|Kav|Kel|Kec|Kab|Kota|Kode\s*Pos)|$))/gi;
+
+function scrubShippingServicePii(service: string): string {
+  return service
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(EXTRA_LABELED_PII_PATTERN, " ")
+    .replace(EXTRA_PHONE_PII_PATTERN, " ")
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, " ")
+    .replace(/[|;]+/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/^[\s,•·-]+|[\s,•·-]+$/g, "")
+    .trim();
+}
+
+function buildOrderEvent(params: {
+  kind: OrderTierKind;
+  regionId: SellerRegionId;
+  orderSn: string;
+  shippingService: string;
+  pickupSla: string | undefined;
+  itemSummary: string | undefined;
+  detectedAtMs: number;
+  detectionSource: "network-intercept" | "dom-fallback";
+}): MonitoredEvent | null {
+  const sanitizedService = scrubShippingServicePii(params.shippingService);
+  const payload = {
+    kind: params.kind,
+    regionId: params.regionId,
+    orderSn: params.orderSn,
+    shippingService: sanitizedService,
+    pickupSla: params.pickupSla,
+    itemSummary: params.itemSummary,
+    detectedAtMs: params.detectedAtMs,
+    detectionSource: params.detectionSource,
+  };
+  if (params.kind === "instant-order") {
+    const parsed = InstantOrderEventSchema.safeParse(payload);
+    return parsed.success ? parsed.data : null;
+  }
+  const parsed = SameDayOrderEventSchema.safeParse(payload);
+  return parsed.success ? parsed.data : null;
+}
+
+function cleanDanglingBrackets(value: string): string {
+  let result = value.replace(/\(\s*\)/g, " ");
+  // Remove unmatched opening '(' left when trailing address/phone inside parens was scrubbed
+  let depth = 0;
+  let lastUnmatchedOpen = -1;
+  for (let i = 0; i < result.length; i += 1) {
+    if (result[i] === "(") {
+      if (depth === 0) {
+        lastUnmatchedOpen = i;
+      }
+      depth += 1;
+    } else if (result[i] === ")") {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0) {
+          lastUnmatchedOpen = -1;
+        }
+      }
+    }
+  }
+  if (depth > 0 && lastUnmatchedOpen !== -1) {
+    result = result.slice(0, lastUnmatchedOpen);
+  }
+  return result;
 }
 
 export function scrubBuyerPii(raw: string | undefined): string | undefined {
@@ -186,11 +305,22 @@ export function scrubBuyerPii(raw: string | undefined): string | undefined {
     return undefined;
   }
 
-  let text = scrubPiiText(raw, { replacement: " ", broadPhone: true })
-    .replace(/\(\s*\)/g, " ")
-    .replace(/[|;]+/g, " ")
+  const preScrubbed = raw
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(EXTRA_LABELED_PII_PATTERN, " ")
+    .replace(EXTRA_PHONE_PII_PATTERN, " ")
+    .replace(EXTRA_ADDRESS_PII_PATTERN, " ")
+    .replace(ADDRESS_HOUSE_NO_PATTERN, " ");
+
+  let text = scrubPiiText(preScrubbed, {
+    replacement: " ",
+    broadPhone: true,
+    includeBuyerAndEmail: true,
+  }).replace(/[|;•·]+/g, " ");
+
+  text = cleanDanglingBrackets(text)
     .replace(/\s+/g, " ")
-    .replace(/^[\s,-]+|[\s,-]+$/g, "")
+    .replace(/^[\s,.:-]+|[\s,:-]+$/g, "")
     .trim();
 
   if (text.length === 0) {
@@ -198,7 +328,7 @@ export function scrubBuyerPii(raw: string | undefined): string | undefined {
   }
 
   // Re-trim trailing dangling punctuation left after scrubbing
-  text = text.replace(/[\s,-]+$/g, "").trim();
+  text = text.replace(/[\s,:-]+$/g, "").trim();
   return text.length > 0 ? text : undefined;
 }
 
@@ -396,11 +526,11 @@ function hasDisqualifiedStatus(order: RawShopeeOrder): boolean {
     return true;
   }
 
-  if (order.pay_status === 0) {
+  if (order.pay_status === 0 || order.pay_status === "0") {
     return true;
   }
 
-  if (order.source !== undefined) {
+  if (typeof order.source === "string") {
     const normalizedSource = normalizeToken(order.source);
     if (!QUALIFIED_SOURCE_VALUES.has(normalizedSource)) {
       return true;
@@ -435,7 +565,7 @@ function hasDisqualifiedStatus(order: RawShopeeOrder): boolean {
 }
 
 function firstNonEmptyString(
-  candidates: ReadonlyArray<string | undefined>,
+  candidates: ReadonlyArray<string | null | undefined>,
 ): string | undefined {
   for (const candidate of candidates) {
     if (typeof candidate === "string") {
@@ -526,7 +656,8 @@ function extractItemSummary(order: RawShopeeOrder): string | undefined {
     return undefined;
   }
   const qty = first.quantity ?? first.amount ?? first.model_quantity;
-  const formatted = qty !== undefined ? `${itemName} (x${qty})` : itemName;
+  const formatted =
+    typeof qty === "number" && qty > 0 ? `${itemName} (x${qty})` : itemName;
   const suffix = itemList.length > 1 ? ` (+${itemList.length - 1})` : "";
   return scrubBuyerPii(`${formatted}${suffix}`);
 }
@@ -832,7 +963,7 @@ export function parseInterceptedPayload(
   }
 
   const regionId = extractRegionId(explicitRegion, urls);
-  const events: InstantOrderEvent[] = [];
+  const events: MonitoredEvent[] = [];
 
   for (const [index, rawItem] of arrayValidation.data.entries()) {
     if (!isPlainRecord(rawItem)) {
@@ -860,7 +991,8 @@ export function parseInterceptedPayload(
     }
 
     const shippingService = extractShippingService(order);
-    if (!shippingService || !isInstantShippingService(shippingService)) {
+    const orderKind = shippingService ? classifyShippingService(shippingService) : null;
+    if (!shippingService || !orderKind) {
       continue;
     }
 
@@ -886,8 +1018,8 @@ export function parseInterceptedPayload(
     const pickupSla = scrubBuyerPii(rawPickupSla);
     const itemSummary = extractItemSummary(order);
 
-    const candidateEvent = InstantOrderEventSchema.safeParse({
-      kind: "instant-order",
+    const builtEvent = buildOrderEvent({
+      kind: orderKind,
       regionId,
       orderSn,
       shippingService,
@@ -897,13 +1029,13 @@ export function parseInterceptedPayload(
       detectionSource: "network-intercept",
     });
 
-    if (candidateEvent.success) {
-      events.push(candidateEvent.data);
+    if (builtEvent) {
+      events.push(builtEvent);
     } else {
       diagnostics.push({
         level: "warn",
         code: "INVALID_EVENT_OUTPUT",
-        message: `Emitted InstantOrderEvent failed schema validation for order '${orderSn}'.`,
+        message: `Emitted ${orderKind} failed schema validation for order '${orderSn}'.`,
       });
     }
   }
@@ -919,32 +1051,94 @@ export function parseInterceptedPayload(
 }
 
 const DomOrderRowSchema = z.object({
-  orderSn: z.string().optional(),
-  shippingService: z.string().optional(),
-  pickupSla: z.string().optional(),
-  itemSummary: z.string().optional(),
-  statusText: z.string().optional(),
-  text: z.string().optional(),
+  orderSn: z.string().nullish(),
+  shippingService: z.string().nullish(),
+  pickupSla: z.string().nullish(),
+  itemSummary: z.string().nullish(),
+  statusText: z.string().nullish(),
+  text: z.string().nullish(),
 });
 
 const DomFallbackSnapshotSchema = z.object({
-  url: z.string().optional(),
-  pageUrl: z.string().optional(),
-  regionId: z.string().optional(),
-  detectedAtMs: z.number().int().nonnegative().optional(),
-  bannerText: z.string().optional(),
-  topBannerText: z.string().optional(),
-  activeTab: z.string().optional(),
-  rows: z.array(z.unknown()).optional(),
-  orders: z.array(z.unknown()).optional(),
-  pageText: z.string().optional(),
+  url: z.string().nullish(),
+  pageUrl: z.string().nullish(),
+  regionId: z.string().nullish(),
+  detectedAtMs: z.number().int().nonnegative().nullish(),
+  bannerText: z.string().nullish(),
+  topBannerText: z.string().nullish(),
+  activeTab: z.string().nullish(),
+  rows: z.array(z.unknown()).nullish(),
+  orders: z.array(z.unknown()).nullish(),
+  pageText: z.string().nullish(),
 });
 
 const ORDER_SN_LABEL_PATTERN = /No\.?\s*Pesanan\s*:?\s*([A-Z0-9]{8,24})/i;
 const ORDER_SN_TOKEN_PATTERN = /\b(\d{6}[A-Z0-9]{6,16})\b/;
-const PICKUP_SLA_TEXT_PATTERN = /\b(Atur\s+pickup\s+dalam\s+[^|\n;]+)/i;
+const PICKUP_SLA_TEXT_PATTERN = /\b(Atur\s+pickup\s+(?:dalam|sebelum)\s+[^|\n;]+)/i;
 const DOM_DISQUALIFIED_ROW_PATTERN =
   /\b(telah\s+diproses|belum\s+bayar|menunggu\s+pembayaran|dibatalkan|selesai|processed|unpaid)\b/i;
+
+function normalizeSpaces(value: string): string {
+  return value.replace(/\s+/g, " ").trim();
+}
+
+function isLikelyProductLine(segment: string): boolean {
+  return /\(\s*x\d+\s*\)\s*$/i.test(segment.trim());
+}
+
+function extractDomServiceFromText(
+  rawText: string,
+  itemSummary?: string,
+): { kind: OrderTierKind; shippingService: string } | null {
+  let candidateText = rawText;
+  if (itemSummary && itemSummary.trim().length > 0) {
+    candidateText = candidateText.split(itemSummary.trim()).join(" ");
+  }
+
+  const segments = candidateText
+    .split(/[|\n;•·]+/)
+    .map((segment) => normalizeSpaces(segment))
+    .filter((segment) => segment.length > 0);
+
+  // Pass 1: exact standalone shipping-service segment (immune to product-name overlap in other segments)
+  for (const segment of segments) {
+    if (EXACT_SAME_DAY_SEGMENT_PATTERN.test(segment)) {
+      return { kind: "same-day-order", shippingService: segment };
+    }
+    if (EXACT_INSTANT_SEGMENT_PATTERN.test(segment)) {
+      return { kind: "instant-order", shippingService: segment };
+    }
+  }
+
+  const hasStandardCourierSegment = segments.some((segment) =>
+    STANDARD_COURIER_SEGMENT_PATTERN.test(segment),
+  );
+
+  // Pass 2: courier-prefixed shipping service inside non-product segments
+  for (const segment of segments) {
+    if (isLikelyProductLine(segment) || STANDARD_COURIER_SEGMENT_PATTERN.test(segment)) {
+      continue;
+    }
+    const courierSameDay = SAME_DAY_COURIER_TEXT_PATTERN.exec(segment);
+    if (courierSameDay?.[1]) {
+      return {
+        kind: "same-day-order",
+        shippingService: normalizeSpaces(courierSameDay[1]),
+      };
+    }
+    if (!hasStandardCourierSegment) {
+      const instantMatch = segment.match(INSTANT_SERVICE_PATTERN);
+      if (instantMatch?.[0] && !SAME_DAY_SERVICE_PATTERN.test(segment)) {
+        return {
+          kind: "instant-order",
+          shippingService: normalizeSpaces(instantMatch[0]),
+        };
+      }
+    }
+  }
+
+  return null;
+}
 
 export function parseDomFallbackSnapshot(
   snapshot: unknown,
@@ -973,9 +1167,9 @@ export function parseDomFallbackSnapshot(
   }
 
   const data = parsedSnapshot.data;
-  const urls = [data.url, data.pageUrl];
+  const urls = [data.url ?? undefined, data.pageUrl ?? undefined];
 
-  if (hasInvalidNonShopeeOrigin([data.url], data.pageUrl)) {
+  if (hasInvalidNonShopeeOrigin([data.url ?? undefined], data.pageUrl ?? undefined)) {
     diagnostics.push({
       level: "info",
       code: "NON_SHOPEE_ORIGIN",
@@ -1007,7 +1201,7 @@ export function parseDomFallbackSnapshot(
     };
   }
 
-  if (data.activeTab !== undefined) {
+  if (typeof data.activeTab === "string") {
     const normalizedTab = normalizeToken(data.activeTab);
     if (
       DISQUALIFIED_STATUS_VALUES.has(normalizedTab) ||
@@ -1046,20 +1240,24 @@ export function parseDomFallbackSnapshot(
         continue;
       }
 
+      let orderKind: OrderTierKind;
       let shippingService = firstNonEmptyString([row.shippingService]);
       if (shippingService) {
-        if (!isInstantShippingService(shippingService)) {
+        const classified = classifyShippingService(shippingService);
+        if (!classified) {
           continue;
         }
+        orderKind = classified;
       } else if (row.text) {
-        if (SAME_DAY_EXCLUSION_PATTERN.test(row.text)) {
+        const extractedService = extractDomServiceFromText(
+          row.text,
+          row.itemSummary ?? undefined,
+        );
+        if (!extractedService) {
           continue;
         }
-        const serviceMatch = row.text.match(INSTANT_SERVICE_PATTERN);
-        if (!serviceMatch?.[0]) {
-          continue;
-        }
-        shippingService = serviceMatch[0].replace(/\s+/g, " ").trim();
+        orderKind = extractedService.kind;
+        shippingService = extractedService.shippingService;
       } else {
         continue;
       }
@@ -1071,6 +1269,11 @@ export function parseDomFallbackSnapshot(
         orderSn = labelMatch?.[1] ?? tokenMatch?.[1];
       }
       if (!orderSn) {
+        diagnostics.push({
+          level: "warn",
+          code: "MISSING_ORDER_SN",
+          message: `DOM row at index ${index} lacked a valid orderSn.`,
+        });
         continue;
       }
 
@@ -1080,8 +1283,8 @@ export function parseDomFallbackSnapshot(
       const pickupSla = scrubBuyerPii(rawPickupSla);
       const itemSummary = scrubBuyerPii(firstNonEmptyString([row.itemSummary]));
 
-      const candidateEvent = InstantOrderEventSchema.safeParse({
-        kind: "instant-order",
+      const builtEvent = buildOrderEvent({
+        kind: orderKind,
         regionId,
         orderSn,
         shippingService,
@@ -1091,33 +1294,30 @@ export function parseDomFallbackSnapshot(
         detectionSource: "dom-fallback",
       });
 
-      if (candidateEvent.success) {
-        events.push(candidateEvent.data);
+      if (builtEvent) {
+        events.push(builtEvent);
       }
     }
   } else if (data.pageText) {
-    if (
-      !DOM_DISQUALIFIED_ROW_PATTERN.test(data.pageText) &&
-      !SAME_DAY_EXCLUSION_PATTERN.test(data.pageText)
-    ) {
-      const serviceMatch = data.pageText.match(INSTANT_SERVICE_PATTERN);
+    if (!DOM_DISQUALIFIED_ROW_PATTERN.test(data.pageText)) {
+      const extractedService = extractDomServiceFromText(data.pageText);
       const snMatch =
         data.pageText.match(ORDER_SN_LABEL_PATTERN) ??
         data.pageText.match(ORDER_SN_TOKEN_PATTERN);
-      if (serviceMatch?.[0] && snMatch?.[1]) {
+      if (extractedService && snMatch?.[1]) {
         const slaMatch = data.pageText.match(PICKUP_SLA_TEXT_PATTERN);
-        const candidateEvent = InstantOrderEventSchema.safeParse({
-          kind: "instant-order",
+        const builtEvent = buildOrderEvent({
+          kind: extractedService.kind,
           regionId,
           orderSn: snMatch[1],
-          shippingService: serviceMatch[0].replace(/\s+/g, " ").trim(),
+          shippingService: extractedService.shippingService,
           pickupSla: scrubBuyerPii(slaMatch?.[1]),
           itemSummary: undefined,
           detectedAtMs,
           detectionSource: "dom-fallback",
         });
-        if (candidateEvent.success) {
-          events.push(candidateEvent.data);
+        if (builtEvent) {
+          events.push(builtEvent);
         }
       }
     }
