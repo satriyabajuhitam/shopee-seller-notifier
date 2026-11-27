@@ -1,4 +1,10 @@
 import { z } from "zod";
+import {
+  ALL_WEEKDAYS,
+  HH_MM_TIME_REGEX,
+  type TierScheduleMode,
+  type TierScheduleStatus,
+} from "./monitoring-schedule.js";
 
 export const SELLER_REGION_IDS = [
   "seller.shopee.co.id",
@@ -75,8 +81,21 @@ export const InstantOrderEventSchema = z.object({
 });
 export type InstantOrderEvent = z.infer<typeof InstantOrderEventSchema>;
 
+export const SameDayOrderEventSchema = z.object({
+  kind: z.literal("same-day-order"),
+  regionId: SellerRegionIdSchema,
+  orderSn: z.string().min(1),
+  shippingService: z.string().min(1),
+  pickupSla: z.string().min(1).optional(),
+  itemSummary: z.string().min(1).optional(),
+  detectedAtMs: z.number().int().nonnegative(),
+  detectionSource: DetectionSourceSchema,
+});
+export type SameDayOrderEvent = z.infer<typeof SameDayOrderEventSchema>;
+
 export const MonitoredEventSchema = z.discriminatedUnion("kind", [
   InstantOrderEventSchema,
+  SameDayOrderEventSchema,
 ]);
 export type MonitoredEvent = z.infer<typeof MonitoredEventSchema>;
 
@@ -84,8 +103,31 @@ export const CONFIG_BOUNDS = {
   refreshIntervalSeconds: { min: 30, max: 600, default: 60 },
   idleGuardSeconds: { min: 0, max: 300, default: 30 },
   volume: { min: 0, max: 100, default: 80 },
-  repeats: { min: 1, max: 5, defaultInstantOrder: 2 },
+  repeats: { min: 1, max: 5, defaultInstantOrder: 2, defaultSameDayOrder: 1 },
+  instantSchedule: {
+    enabled: false,
+    days: [...ALL_WEEKDAYS],
+    startTime: "08:00",
+    endTime: "17:00",
+  },
+  sameDaySchedule: {
+    enabled: true,
+    days: [...ALL_WEEKDAYS],
+    startTime: "13:30",
+    endTime: "14:00",
+  },
 } as const;
+
+export const WeekdaySchema = z.number().int().min(0).max(6);
+
+export const ScheduleDaysSchema = z
+  .array(WeekdaySchema)
+  .min(1, "Select at least one active weekday")
+  .transform((days) => Array.from(new Set(days)).sort((left, right) => left - right));
+
+export const HhMmTimeSchema = z
+  .string()
+  .regex(HH_MM_TIME_REGEX, "Time must use 24-hour HH:MM format (00:00–23:59)");
 
 export const TELEGRAM_BOT_TOKEN_REGEX = /^\d+:[A-Za-z0-9_-]{10,}$/;
 export const TELEGRAM_CHAT_ID_REGEX = /^-?\d+$/;
@@ -107,6 +149,14 @@ export const TelegramChatIdFieldSchema = z
 export const ExtensionConfigShape = {
   monitoringEnabled: z.boolean(),
   instantOrderEnabled: z.boolean(),
+  instantScheduleEnabled: z.boolean(),
+  instantScheduleDays: ScheduleDaysSchema,
+  instantScheduleStartTime: HhMmTimeSchema,
+  instantScheduleEndTime: HhMmTimeSchema,
+  sameDayEnabled: z.boolean(),
+  sameDayScheduleDays: ScheduleDaysSchema,
+  sameDayStartTime: HhMmTimeSchema,
+  sameDayEndTime: HhMmTimeSchema,
   enabledRegions: z
     .array(SellerRegionIdSchema)
     .min(1)
@@ -136,6 +186,16 @@ export const ExtensionConfigShape = {
     .int()
     .min(CONFIG_BOUNDS.repeats.min)
     .max(CONFIG_BOUNDS.repeats.max),
+  sameDayOrderVolume: z
+    .number()
+    .int()
+    .min(CONFIG_BOUNDS.volume.min)
+    .max(CONFIG_BOUNDS.volume.max),
+  sameDayOrderRepeats: z
+    .number()
+    .int()
+    .min(CONFIG_BOUNDS.repeats.min)
+    .max(CONFIG_BOUNDS.repeats.max),
   telegramEnabled: z.boolean(),
   telegramBotToken: TelegramBotTokenFieldSchema,
   telegramChatId: TelegramChatIdFieldSchema,
@@ -144,6 +204,20 @@ export const ExtensionConfigShape = {
 export const ExtensionConfigSchema = z
   .object(ExtensionConfigShape)
   .superRefine((config, ctx) => {
+    if (config.instantScheduleStartTime === config.instantScheduleEndTime) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["instantScheduleEndTime"],
+        message: "Instant Order schedule end time must differ from start time",
+      });
+    }
+    if (config.sameDayStartTime === config.sameDayEndTime) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["sameDayEndTime"],
+        message: "Same Day Order schedule end time must differ from start time",
+      });
+    }
     if (config.telegramEnabled && config.telegramBotToken === "") {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -165,6 +239,14 @@ export type ExtensionConfig = z.infer<typeof ExtensionConfigSchema>;
 export const DEFAULT_EXTENSION_CONFIG: ExtensionConfig = {
   monitoringEnabled: true,
   instantOrderEnabled: true,
+  instantScheduleEnabled: CONFIG_BOUNDS.instantSchedule.enabled,
+  instantScheduleDays: [...CONFIG_BOUNDS.instantSchedule.days],
+  instantScheduleStartTime: CONFIG_BOUNDS.instantSchedule.startTime,
+  instantScheduleEndTime: CONFIG_BOUNDS.instantSchedule.endTime,
+  sameDayEnabled: CONFIG_BOUNDS.sameDaySchedule.enabled,
+  sameDayScheduleDays: [...CONFIG_BOUNDS.sameDaySchedule.days],
+  sameDayStartTime: CONFIG_BOUNDS.sameDaySchedule.startTime,
+  sameDayEndTime: CONFIG_BOUNDS.sameDaySchedule.endTime,
   enabledRegions: [DEFAULT_SELLER_REGION_ID],
   refreshIntervalSeconds: CONFIG_BOUNDS.refreshIntervalSeconds.default,
   idleGuardSeconds: CONFIG_BOUNDS.idleGuardSeconds.default,
@@ -172,6 +254,8 @@ export const DEFAULT_EXTENSION_CONFIG: ExtensionConfig = {
   audioAlertsEnabled: true,
   instantOrderVolume: CONFIG_BOUNDS.volume.default,
   instantOrderRepeats: CONFIG_BOUNDS.repeats.defaultInstantOrder,
+  sameDayOrderVolume: CONFIG_BOUNDS.volume.default,
+  sameDayOrderRepeats: CONFIG_BOUNDS.repeats.defaultSameDayOrder,
   telegramEnabled: false,
   telegramBotToken: "",
   telegramChatId: "",
@@ -215,6 +299,51 @@ export const TelegramDeliveryHealthSchema = z.object({
 });
 export type TelegramDeliveryHealth = z.infer<typeof TelegramDeliveryHealthSchema>;
 
+export const TierScheduleModeSchema = z.enum([
+  "disabled",
+  "always-on",
+  "in-window",
+  "outside-window",
+]);
+
+export const TierScheduleStatusSchema = z.object({
+  enabled: z.boolean(),
+  active: z.boolean(),
+  mode: TierScheduleModeSchema,
+  startTime: HhMmTimeSchema,
+  endTime: HhMmTimeSchema,
+  nextBoundaryMs: z.number().int().nonnegative().nullable(),
+});
+
+export type { TierScheduleMode, TierScheduleStatus };
+
+export const TierSchedulesSchema = z.object({
+  instant: TierScheduleStatusSchema,
+  sameDay: TierScheduleStatusSchema,
+});
+export type TierSchedules = z.infer<typeof TierSchedulesSchema>;
+
+export function createDefaultTierSchedules(): TierSchedules {
+  return {
+    instant: {
+      enabled: true,
+      active: true,
+      mode: "always-on",
+      startTime: CONFIG_BOUNDS.instantSchedule.startTime,
+      endTime: CONFIG_BOUNDS.instantSchedule.endTime,
+      nextBoundaryMs: null,
+    },
+    sameDay: {
+      enabled: true,
+      active: false,
+      mode: "outside-window",
+      startTime: CONFIG_BOUNDS.sameDaySchedule.startTime,
+      endTime: CONFIG_BOUNDS.sameDaySchedule.endTime,
+      nextBoundaryMs: null,
+    },
+  };
+}
+
 export const HealthStatusSchema = z.object({
   monitoringEnabled: z.boolean(),
   ordersTabOpen: z.boolean(),
@@ -222,6 +351,7 @@ export const HealthStatusSchema = z.object({
   lastCheckAtMs: z.number().int().nonnegative().nullable(),
   lastRefreshDeferredByIdleGuard: z.boolean(),
   telegram: TelegramDeliveryHealthSchema,
+  tierSchedules: TierSchedulesSchema.default(createDefaultTierSchedules),
 });
 export type HealthStatus = z.infer<typeof HealthStatusSchema>;
 
@@ -237,6 +367,7 @@ export const DEFAULT_HEALTH_STATUS: HealthStatus = {
     lastSuccessAtMs: null,
     lastErrorMessage: null,
   },
+  tierSchedules: createDefaultTierSchedules(),
 };
 
 export const STORAGE_KEYS = {
@@ -256,6 +387,7 @@ export function createDefaultHealthStatus(monitoringEnabled = true): HealthStatu
     ...DEFAULT_HEALTH_STATUS,
     monitoringEnabled,
     telegram: { ...DEFAULT_HEALTH_STATUS.telegram },
+    tierSchedules: createDefaultTierSchedules(),
   };
 }
 

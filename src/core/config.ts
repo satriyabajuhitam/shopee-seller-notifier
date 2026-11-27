@@ -27,6 +27,8 @@ function cloneDefaultConfig(): ExtensionConfig {
   return {
     ...DEFAULT_EXTENSION_CONFIG,
     enabledRegions: [...DEFAULT_EXTENSION_CONFIG.enabledRegions],
+    instantScheduleDays: [...DEFAULT_EXTENSION_CONFIG.instantScheduleDays],
+    sameDayScheduleDays: [...DEFAULT_EXTENSION_CONFIG.sameDayScheduleDays],
   };
 }
 
@@ -98,6 +100,62 @@ export function parseConfigWithRecovery(
       defaults.instantOrderEnabled,
       recoveredFields,
     ),
+    instantScheduleEnabled: recoverField(
+      raw,
+      "instantScheduleEnabled",
+      ExtensionConfigShape.instantScheduleEnabled,
+      defaults.instantScheduleEnabled,
+      recoveredFields,
+    ),
+    instantScheduleDays: recoverField(
+      raw,
+      "instantScheduleDays",
+      ExtensionConfigShape.instantScheduleDays,
+      defaults.instantScheduleDays,
+      recoveredFields,
+    ),
+    instantScheduleStartTime: recoverField(
+      raw,
+      "instantScheduleStartTime",
+      ExtensionConfigShape.instantScheduleStartTime,
+      defaults.instantScheduleStartTime,
+      recoveredFields,
+    ),
+    instantScheduleEndTime: recoverField(
+      raw,
+      "instantScheduleEndTime",
+      ExtensionConfigShape.instantScheduleEndTime,
+      defaults.instantScheduleEndTime,
+      recoveredFields,
+    ),
+    sameDayEnabled: recoverField(
+      raw,
+      "sameDayEnabled",
+      ExtensionConfigShape.sameDayEnabled,
+      defaults.sameDayEnabled,
+      recoveredFields,
+    ),
+    sameDayScheduleDays: recoverField(
+      raw,
+      "sameDayScheduleDays",
+      ExtensionConfigShape.sameDayScheduleDays,
+      defaults.sameDayScheduleDays,
+      recoveredFields,
+    ),
+    sameDayStartTime: recoverField(
+      raw,
+      "sameDayStartTime",
+      ExtensionConfigShape.sameDayStartTime,
+      defaults.sameDayStartTime,
+      recoveredFields,
+    ),
+    sameDayEndTime: recoverField(
+      raw,
+      "sameDayEndTime",
+      ExtensionConfigShape.sameDayEndTime,
+      defaults.sameDayEndTime,
+      recoveredFields,
+    ),
     enabledRegions: Array.from(
       new Set(
         recoverField(
@@ -151,6 +209,20 @@ export function parseConfigWithRecovery(
       defaults.instantOrderRepeats,
       recoveredFields,
     ),
+    sameDayOrderVolume: recoverField(
+      raw,
+      "sameDayOrderVolume",
+      ExtensionConfigShape.sameDayOrderVolume,
+      defaults.sameDayOrderVolume,
+      recoveredFields,
+    ),
+    sameDayOrderRepeats: recoverField(
+      raw,
+      "sameDayOrderRepeats",
+      ExtensionConfigShape.sameDayOrderRepeats,
+      defaults.sameDayOrderRepeats,
+      recoveredFields,
+    ),
     telegramEnabled: recoverField(
       raw,
       "telegramEnabled",
@@ -173,6 +245,28 @@ export function parseConfigWithRecovery(
       recoveredFields,
     ),
   };
+
+  if (candidate.instantScheduleStartTime === candidate.instantScheduleEndTime) {
+    candidate.instantScheduleStartTime = defaults.instantScheduleStartTime;
+    candidate.instantScheduleEndTime = defaults.instantScheduleEndTime;
+    if (!recoveredFields.includes("instantScheduleStartTime")) {
+      recoveredFields.push("instantScheduleStartTime");
+    }
+    if (!recoveredFields.includes("instantScheduleEndTime")) {
+      recoveredFields.push("instantScheduleEndTime");
+    }
+  }
+
+  if (candidate.sameDayStartTime === candidate.sameDayEndTime) {
+    candidate.sameDayStartTime = defaults.sameDayStartTime;
+    candidate.sameDayEndTime = defaults.sameDayEndTime;
+    if (!recoveredFields.includes("sameDayStartTime")) {
+      recoveredFields.push("sameDayStartTime");
+    }
+    if (!recoveredFields.includes("sameDayEndTime")) {
+      recoveredFields.push("sameDayEndTime");
+    }
+  }
 
   if (
     candidate.telegramEnabled &&
@@ -270,6 +364,8 @@ export function validateConfigUpdate(
   const candidate: Record<string, unknown> = {
     ...baseConfig,
     enabledRegions: [...baseConfig.enabledRegions],
+    instantScheduleDays: [...baseConfig.instantScheduleDays],
+    sameDayScheduleDays: [...baseConfig.sameDayScheduleDays],
   };
 
   for (const [key, value] of Object.entries(patch)) {
@@ -291,6 +387,34 @@ export function validateConfigUpdate(
         errors._form = issue.message;
       }
     }
+  }
+
+  if (
+    typeof candidate.instantScheduleStartTime === "string" &&
+    typeof candidate.instantScheduleEndTime === "string" &&
+    candidate.instantScheduleStartTime === candidate.instantScheduleEndTime &&
+    !errors.instantScheduleStartTime &&
+    !errors.instantScheduleEndTime
+  ) {
+    const targetField =
+      patch.instantScheduleStartTime !== undefined && patch.instantScheduleEndTime === undefined
+        ? "instantScheduleStartTime"
+        : "instantScheduleEndTime";
+    errors[targetField] = "Instant Order schedule end time must differ from start time";
+  }
+
+  if (
+    typeof candidate.sameDayStartTime === "string" &&
+    typeof candidate.sameDayEndTime === "string" &&
+    candidate.sameDayStartTime === candidate.sameDayEndTime &&
+    !errors.sameDayStartTime &&
+    !errors.sameDayEndTime
+  ) {
+    const targetField =
+      patch.sameDayStartTime !== undefined && patch.sameDayEndTime === undefined
+        ? "sameDayStartTime"
+        : "sameDayEndTime";
+    errors[targetField] = "Same Day Order schedule end time must differ from start time";
   }
 
   const telegramEnabled = candidate.telegramEnabled === true;
