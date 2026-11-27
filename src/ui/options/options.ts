@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { type AudioCue } from "../../adapters/chrome-offscreen.js";
 import {
   createSellerRegionPermissionsAdapter,
   type ChromePermissionsApi,
@@ -34,6 +35,7 @@ import {
   type SellerRegionId,
   type TestTelegramResponse,
 } from "../../core/contracts.js";
+import { type WeekdayNumber } from "../../core/monitoring-schedule.js";
 import { redactTelegramSecrets } from "../../core/telegram-client.js";
 import { createDefaultDomDocument } from "../shared/dom-helpers.js";
 
@@ -230,19 +232,19 @@ function setInlineFeedback(
 }
 
 function setFieldError(
-  inputEl: OptionsInputElement,
+  targetEl: OptionsDomElement,
   errorEl: OptionsDomElement,
   message: string | undefined,
 ): void {
   if (!message) {
     errorEl.hidden = true;
     errorEl.textContent = "";
-    inputEl.setAttribute("aria-invalid", "false");
+    targetEl.setAttribute("aria-invalid", "false");
     return;
   }
   errorEl.hidden = false;
   errorEl.textContent = message;
-  inputEl.setAttribute("aria-invalid", "true");
+  targetEl.setAttribute("aria-invalid", "true");
 }
 
 function extractTelegramFailureMessage(
@@ -401,6 +403,280 @@ async function loadBoundedRedactedDiagnosticLog(
   return [...retainedChronological].reverse();
 }
 
+const WEEKDAY_OPTIONS: ReadonlyArray<{
+  day: WeekdayNumber;
+  shortLabel: string;
+  fullLabel: string;
+}> = [
+  { day: 1, shortLabel: "Mon", fullLabel: "Monday" },
+  { day: 2, shortLabel: "Tue", fullLabel: "Tuesday" },
+  { day: 3, shortLabel: "Wed", fullLabel: "Wednesday" },
+  { day: 4, shortLabel: "Thu", fullLabel: "Thursday" },
+  { day: 5, shortLabel: "Fri", fullLabel: "Friday" },
+  { day: 6, shortLabel: "Sat", fullLabel: "Saturday" },
+  { day: 0, shortLabel: "Sun", fullLabel: "Sunday" },
+];
+
+interface TimeFieldElements {
+  group: OptionsDomElement;
+  input: OptionsInputElement;
+  errorEl: OptionsDomElement;
+}
+
+function buildTimeField(
+  doc: OptionsDocument,
+  options: {
+    id: string;
+    label: string;
+    hint: string;
+    placeholder: string;
+  },
+): TimeFieldElements {
+  const group = doc.createElement("div");
+  group.className = "field-group";
+
+  const label = doc.createElement("label");
+  label.className = "field-label";
+  label.htmlFor = options.id;
+  label.setAttribute("for", options.id);
+  label.textContent = options.label;
+
+  const input = doc.createElement("input");
+  input.id = options.id;
+  input.type = "text";
+  input.className = "text-input";
+  input.placeholder = options.placeholder;
+  input.setAttribute("inputmode", "numeric");
+  input.setAttribute("maxlength", "5");
+  input.setAttribute("autocomplete", "off");
+  input.setAttribute("aria-invalid", "false");
+
+  const hint = doc.createElement("span");
+  hint.className = "field-hint";
+  hint.textContent = options.hint;
+
+  const errorEl = doc.createElement("p");
+  errorEl.id = `${options.id}-error`;
+  errorEl.className = "field-error";
+  errorEl.hidden = true;
+  errorEl.setAttribute("role", "alert");
+
+  doc.append(group, label, input, hint, errorEl);
+  return { group, input, errorEl };
+}
+
+interface WeekdayChecklistElements {
+  group: OptionsDomElement;
+  checklistEl: OptionsDomElement;
+  dayCheckboxes: Map<WeekdayNumber, OptionsInputElement>;
+  errorEl: OptionsDomElement;
+}
+
+function buildWeekdayChecklistField(
+  doc: OptionsDocument,
+  options: {
+    groupId: string;
+    checkboxPrefix: string;
+    label: string;
+    hint: string;
+  },
+): WeekdayChecklistElements {
+  const group = doc.createElement("div");
+  group.className = "field-group";
+
+  const label = doc.createElement("span");
+  label.className = "field-label";
+  label.textContent = options.label;
+
+  const checklistEl = doc.createElement("div");
+  checklistEl.id = options.groupId;
+  checklistEl.className = "weekday-checklist";
+  checklistEl.setAttribute("role", "group");
+  checklistEl.setAttribute("aria-label", options.label);
+  checklistEl.setAttribute("aria-invalid", "false");
+
+  const dayCheckboxes = new Map<WeekdayNumber, OptionsInputElement>();
+  for (const weekday of WEEKDAY_OPTIONS) {
+    const chip = doc.createElement("label");
+    chip.className = "weekday-chip";
+    const checkboxId = `${options.checkboxPrefix}-${weekday.day}`;
+    chip.htmlFor = checkboxId;
+    chip.setAttribute("for", checkboxId);
+
+    const checkbox = doc.createElement("input");
+    checkbox.id = checkboxId;
+    checkbox.type = "checkbox";
+    checkbox.className = "weekday-checkbox";
+    checkbox.value = String(weekday.day);
+    checkbox.setAttribute("data-day", String(weekday.day));
+    checkbox.setAttribute("aria-label", `${options.label}: ${weekday.fullLabel}`);
+
+    const textEl = doc.createElement("span");
+    textEl.className = "weekday-chip-text";
+    textEl.textContent = weekday.shortLabel;
+
+    doc.append(chip, checkbox, textEl);
+    doc.append(checklistEl, chip);
+    dayCheckboxes.set(weekday.day, checkbox);
+  }
+
+  const hint = doc.createElement("span");
+  hint.className = "field-hint";
+  hint.textContent = options.hint;
+
+  const errorEl = doc.createElement("p");
+  errorEl.id = `${options.groupId}-error`;
+  errorEl.className = "field-error";
+  errorEl.hidden = true;
+  errorEl.setAttribute("role", "alert");
+
+  doc.append(group, label, checklistEl, hint, errorEl);
+  return { group, checklistEl, dayCheckboxes, errorEl };
+}
+
+function readSelectedWeekdays(
+  dayCheckboxes: Map<WeekdayNumber, OptionsInputElement>,
+): WeekdayNumber[] {
+  const selected: WeekdayNumber[] = [];
+  for (const [day, checkbox] of dayCheckboxes) {
+    if (checkbox.checked) {
+      selected.push(day);
+    }
+  }
+  return selected.sort((left, right) => left - right);
+}
+
+interface TierScheduleSubcardElements {
+  box: OptionsDomElement;
+  daysField: WeekdayChecklistElements;
+  startField: TimeFieldElements;
+  endField: TimeFieldElements;
+}
+
+function buildTierScheduleSubcard(
+  doc: OptionsDocument,
+  options: {
+    title: string;
+    description: string;
+    extraTopRow?: OptionsDomElement;
+    daysGroupId: string;
+    daysCheckboxPrefix: string;
+    daysLabel: string;
+    daysHint: string;
+    startTimeId: string;
+    startPlaceholder: string;
+    endTimeId: string;
+    endPlaceholder: string;
+  },
+): TierScheduleSubcardElements {
+  const box = doc.createElement("div");
+  box.className = "schedule-subcard";
+
+  const titleEl = doc.createElement("h3");
+  titleEl.className = "schedule-subcard-title";
+  titleEl.textContent = options.title;
+
+  const descEl = doc.createElement("p");
+  descEl.className = "section-description";
+  descEl.textContent = options.description;
+
+  const nodes: OptionsDomElement[] = [titleEl, descEl];
+  if (options.extraTopRow) {
+    nodes.push(options.extraTopRow);
+  }
+
+  const daysField = buildWeekdayChecklistField(doc, {
+    groupId: options.daysGroupId,
+    checkboxPrefix: options.daysCheckboxPrefix,
+    label: options.daysLabel,
+    hint: options.daysHint,
+  });
+
+  const timeGrid = doc.createElement("div");
+  timeGrid.className = "field-grid";
+  const startField = buildTimeField(doc, {
+    id: options.startTimeId,
+    label: "Start time (HH:MM)",
+    hint: `24-hour local time (e.g. ${options.startPlaceholder}).`,
+    placeholder: options.startPlaceholder,
+  });
+  const endField = buildTimeField(doc, {
+    id: options.endTimeId,
+    label: "End time (HH:MM)",
+    hint: `24-hour local time (e.g. ${options.endPlaceholder}); differs from start.`,
+    placeholder: options.endPlaceholder,
+  });
+  doc.append(timeGrid, startField.group, endField.group);
+
+  nodes.push(daysField.group, timeGrid);
+  doc.append(box, ...nodes);
+
+  return {
+    box,
+    daysField,
+    startField,
+    endField,
+  };
+}
+
+function buildScheduleCard(doc: OptionsDocument) {
+  const card = doc.createElement("section");
+  card.className = "card";
+
+  const heading = doc.createElement("h2");
+  heading.className = "section-heading";
+  heading.textContent = "Monitoring Schedules";
+
+  const desc = doc.createElement("p");
+  desc.className = "section-description";
+  desc.textContent =
+    "Configure independent active weekdays and local 24-hour HH:MM windows for Instant Orders and Same Day Orders. Auto-refresh pauses only when both tiers are inactive.";
+
+  const instantScheduleEnabledRow = buildSwitchRow(doc, {
+    id: "instant-schedule-enabled",
+    label: "Use custom schedule for Instant Orders",
+    hint: "When off, Instant Orders run 24/7; when on, alerts run only during the selected days and hours.",
+  });
+
+  const instant = buildTierScheduleSubcard(doc, {
+    title: "Instant Order Monitoring Schedule",
+    description:
+      "Optional schedule for Instant Courier orders. Leave custom schedule disabled to monitor Instant Orders 24/7.",
+    extraTopRow: instantScheduleEnabledRow.row,
+    daysGroupId: "instant-schedule-days",
+    daysCheckboxPrefix: "instant-schedule-day",
+    daysLabel: "Instant Order active weekdays",
+    daysHint: "Select at least one weekday.",
+    startTimeId: "instant-schedule-start-time",
+    startPlaceholder: CONFIG_BOUNDS.instantSchedule.startTime,
+    endTimeId: "instant-schedule-end-time",
+    endPlaceholder: CONFIG_BOUNDS.instantSchedule.endTime,
+  });
+
+  const sameDay = buildTierScheduleSubcard(doc, {
+    title: "Same Day Order Monitoring Schedule (Same Day Window)",
+    description:
+      "Recurring local-time window during which unprocessed Same Day Orders are monitored and eligible to trigger alerts.",
+    daysGroupId: "same-day-schedule-days",
+    daysCheckboxPrefix: "same-day-schedule-day",
+    daysLabel: "Same Day Order active weekdays",
+    daysHint: "Select at least one weekday.",
+    startTimeId: "same-day-start-time",
+    startPlaceholder: CONFIG_BOUNDS.sameDaySchedule.startTime,
+    endTimeId: "same-day-end-time",
+    endPlaceholder: CONFIG_BOUNDS.sameDaySchedule.endTime,
+  });
+
+  doc.append(card, heading, desc, instant.box, sameDay.box);
+
+  return {
+    card,
+    instantScheduleEnabledInput: instantScheduleEnabledRow.input,
+    instant,
+    sameDay,
+  };
+}
+
 function buildHeaderSection(doc: OptionsDocument): OptionsDomElement {
   const header = doc.createElement("header");
   header.className = "options-header";
@@ -412,7 +688,7 @@ function buildHeaderSection(doc: OptionsDocument): OptionsDomElement {
   const subtitle = doc.createElement("p");
   subtitle.className = "options-subtitle";
   subtitle.textContent =
-    "Configure Telegram delivery, refresh cadence, audio previews, regional permissions, and redacted diagnostics.";
+    "Configure Telegram delivery, refresh cadence, tier monitoring schedules, audio previews, regional permissions, and redacted diagnostics.";
   doc.append(titleWrap, title, subtitle);
   doc.append(header, titleWrap);
   return header;
@@ -428,7 +704,7 @@ function buildTelegramCard(doc: OptionsDocument) {
   const telegramEnabledRow = buildSwitchRow(doc, {
     id: "telegram-enabled",
     label: "Enable Telegram alerts",
-    hint: "Send instant-order alerts to your Telegram chat.",
+    hint: "Send Instant Order and Same Day Order alerts to your Telegram chat.",
   });
 
   const tokenGroup = doc.createElement("div");
@@ -545,10 +821,16 @@ function buildTimingCard(doc: OptionsDocument) {
     label: "Instant Order alerts",
     hint: "Alert on paid To-Process Instant Courier orders.",
   });
+  const sameDayEnabledRow = buildSwitchRow(doc, {
+    id: "same-day-enabled",
+    label: "Same Day Order alerts",
+    hint: "Alert on paid To-Process Same Day orders during the Same Day Window.",
+  });
   doc.append(
     monitoringToggleList,
     monitoringEnabledRow.row,
     instantOrderEnabledRow.row,
+    sameDayEnabledRow.row,
   );
 
   const timingGrid = doc.createElement("div");
@@ -575,6 +857,7 @@ function buildTimingCard(doc: OptionsDocument) {
     card,
     monitoringEnabledInput: monitoringEnabledRow.input,
     instantOrderEnabledInput: instantOrderEnabledRow.input,
+    sameDayEnabledInput: sameDayEnabledRow.input,
     refreshField,
     idleGuardField,
   };
@@ -671,13 +954,23 @@ function buildAudioCard(doc: OptionsDocument) {
     feedbackId: "preview-instant-order-audio-feedback",
   });
 
-  doc.append(card, heading, alertChannelsList, orderAudio.box);
+  const sameDayAudio = buildAudioSubcard(doc, {
+    title: "Same Day Order Audio",
+    volumeId: "same-day-order-volume",
+    repeatsId: "same-day-order-repeats",
+    previewButtonId: "preview-same-day-order-audio-btn",
+    previewButtonLabel: "Preview Same Day Order Audio",
+    feedbackId: "preview-same-day-order-audio-feedback",
+  });
+
+  doc.append(card, heading, alertChannelsList, orderAudio.box, sameDayAudio.box);
 
   return {
     card,
     desktopNotificationsInput: desktopNotificationsRow.input,
     audioAlertsInput: audioAlertsRow.input,
     orderAudio,
+    sameDayAudio,
   };
 }
 
@@ -881,14 +1174,14 @@ function bindTokenVisibilityToggle(
 }
 
 function bindAudioPreviewHandler(options: {
-  cue: "instant-order";
+  cue: AudioCue;
   button: OptionsButtonElement;
   feedbackEl: OptionsDomElement;
   volumeInput: OptionsInputElement;
   volumeErrorEl: OptionsDomElement;
   repeatsInput: OptionsInputElement;
   repeatsErrorEl: OptionsDomElement;
-  inFlightAudioPreviews: Set<"instant-order">;
+  inFlightAudioPreviews: Set<AudioCue>;
   runtime: OptionsRuntimeApi;
   getBotToken: () => string;
 }): void {
@@ -896,10 +1189,19 @@ function bindAudioPreviewHandler(options: {
     if (options.inFlightAudioPreviews.has(options.cue)) {
       return;
     }
-    const volumeParsed = ExtensionConfigShape.instantOrderVolume.safeParse(
+    const volumeSchema =
+      options.cue === "same-day-order"
+        ? ExtensionConfigShape.sameDayOrderVolume
+        : ExtensionConfigShape.instantOrderVolume;
+    const repeatsSchema =
+      options.cue === "same-day-order"
+        ? ExtensionConfigShape.sameDayOrderRepeats
+        : ExtensionConfigShape.instantOrderRepeats;
+
+    const volumeParsed = volumeSchema.safeParse(
       parseIntegerInputValue(options.volumeInput.value),
     );
-    const repeatsParsed = ExtensionConfigShape.instantOrderRepeats.safeParse(
+    const repeatsParsed = repeatsSchema.safeParse(
       parseIntegerInputValue(options.repeatsInput.value),
     );
 
@@ -1284,9 +1586,10 @@ export async function initOptionsController(
 
   const telegram = buildTelegramCard(doc);
   const timing = buildTimingCard(doc);
+  const schedule = buildScheduleCard(doc);
   const audio = buildAudioCard(doc);
   const save = buildSaveCard(doc);
-  doc.append(form, telegram.card, timing.card, audio.card, save.card);
+  doc.append(form, telegram.card, timing.card, schedule.card, audio.card, save.card);
 
   const regions = buildRegionsCard(doc);
   const diagnostic = buildDiagnosticCard(doc);
@@ -1308,12 +1611,12 @@ export async function initOptionsController(
   let diagnosticRefreshSeq = 0;
   const dirtyFields = new Set<keyof ExtensionConfig>();
   const inFlightRegionRequests = new Set<SellerRegionId>();
-  const inFlightAudioPreviews = new Set<"instant-order">();
+  const inFlightAudioPreviews = new Set<AudioCue>();
 
   const fieldErrorEntries: Array<
     readonly [
       keyof ExtensionConfig,
-      { input: OptionsInputElement; errorEl: OptionsDomElement },
+      { input: OptionsDomElement; errorEl: OptionsDomElement },
     ]
   > = [
     ["telegramBotToken", { input: telegram.tokenInput, errorEl: telegram.tokenError }],
@@ -1327,6 +1630,48 @@ export async function initOptionsController(
       { input: timing.idleGuardField.input, errorEl: timing.idleGuardField.errorEl },
     ],
     [
+      "instantScheduleDays",
+      {
+        input: schedule.instant.daysField.checklistEl,
+        errorEl: schedule.instant.daysField.errorEl,
+      },
+    ],
+    [
+      "instantScheduleStartTime",
+      {
+        input: schedule.instant.startField.input,
+        errorEl: schedule.instant.startField.errorEl,
+      },
+    ],
+    [
+      "instantScheduleEndTime",
+      {
+        input: schedule.instant.endField.input,
+        errorEl: schedule.instant.endField.errorEl,
+      },
+    ],
+    [
+      "sameDayScheduleDays",
+      {
+        input: schedule.sameDay.daysField.checklistEl,
+        errorEl: schedule.sameDay.daysField.errorEl,
+      },
+    ],
+    [
+      "sameDayStartTime",
+      {
+        input: schedule.sameDay.startField.input,
+        errorEl: schedule.sameDay.startField.errorEl,
+      },
+    ],
+    [
+      "sameDayEndTime",
+      {
+        input: schedule.sameDay.endField.input,
+        errorEl: schedule.sameDay.endField.errorEl,
+      },
+    ],
+    [
       "instantOrderVolume",
       {
         input: audio.orderAudio.volumeField.input,
@@ -1338,6 +1683,20 @@ export async function initOptionsController(
       {
         input: audio.orderAudio.repeatsField.input,
         errorEl: audio.orderAudio.repeatsField.errorEl,
+      },
+    ],
+    [
+      "sameDayOrderVolume",
+      {
+        input: audio.sameDayAudio.volumeField.input,
+        errorEl: audio.sameDayAudio.volumeField.errorEl,
+      },
+    ],
+    [
+      "sameDayOrderRepeats",
+      {
+        input: audio.sameDayAudio.repeatsField.input,
+        errorEl: audio.sameDayAudio.repeatsField.errorEl,
       },
     ],
   ];
@@ -1357,6 +1716,8 @@ export async function initOptionsController(
       }
     }
   }
+
+  const instantScheduleEnabledInput = schedule.instantScheduleEnabledInput;
 
   const formFieldBindings: Array<{
     key: keyof ExtensionConfig;
@@ -1405,6 +1766,14 @@ export async function initOptionsController(
       },
     },
     {
+      key: "sameDayEnabled",
+      input: timing.sameDayEnabledInput,
+      eventType: "change",
+      applyToInput: (config) => {
+        timing.sameDayEnabledInput.checked = config.sameDayEnabled;
+      },
+    },
+    {
       key: "refreshIntervalSeconds",
       input: timing.refreshField.input,
       eventType: "input",
@@ -1418,6 +1787,46 @@ export async function initOptionsController(
       eventType: "input",
       applyToInput: (config) => {
         timing.idleGuardField.input.value = String(config.idleGuardSeconds);
+      },
+    },
+    {
+      key: "instantScheduleEnabled",
+      input: instantScheduleEnabledInput,
+      eventType: "change",
+      applyToInput: (config) => {
+        instantScheduleEnabledInput.checked = config.instantScheduleEnabled;
+      },
+    },
+    {
+      key: "instantScheduleStartTime",
+      input: schedule.instant.startField.input,
+      eventType: "input",
+      applyToInput: (config) => {
+        schedule.instant.startField.input.value = config.instantScheduleStartTime;
+      },
+    },
+    {
+      key: "instantScheduleEndTime",
+      input: schedule.instant.endField.input,
+      eventType: "input",
+      applyToInput: (config) => {
+        schedule.instant.endField.input.value = config.instantScheduleEndTime;
+      },
+    },
+    {
+      key: "sameDayStartTime",
+      input: schedule.sameDay.startField.input,
+      eventType: "input",
+      applyToInput: (config) => {
+        schedule.sameDay.startField.input.value = config.sameDayStartTime;
+      },
+    },
+    {
+      key: "sameDayEndTime",
+      input: schedule.sameDay.endField.input,
+      eventType: "input",
+      applyToInput: (config) => {
+        schedule.sameDay.endField.input.value = config.sameDayEndTime;
       },
     },
     {
@@ -1452,6 +1861,39 @@ export async function initOptionsController(
         audio.orderAudio.repeatsField.input.value = String(config.instantOrderRepeats);
       },
     },
+    {
+      key: "sameDayOrderVolume",
+      input: audio.sameDayAudio.volumeField.input,
+      eventType: "input",
+      applyToInput: (config) => {
+        audio.sameDayAudio.volumeField.input.value = String(config.sameDayOrderVolume);
+      },
+    },
+    {
+      key: "sameDayOrderRepeats",
+      input: audio.sameDayAudio.repeatsField.input,
+      eventType: "input",
+      applyToInput: (config) => {
+        audio.sameDayAudio.repeatsField.input.value = String(config.sameDayOrderRepeats);
+      },
+    },
+  ];
+
+  const dayChecklistBindings: Array<{
+    key: "instantScheduleDays" | "sameDayScheduleDays";
+    dayCheckboxes: Map<WeekdayNumber, OptionsInputElement>;
+    getDays: (config: ExtensionConfig) => readonly number[];
+  }> = [
+    {
+      key: "instantScheduleDays",
+      dayCheckboxes: schedule.instant.daysField.dayCheckboxes,
+      getDays: (config) => config.instantScheduleDays,
+    },
+    {
+      key: "sameDayScheduleDays",
+      dayCheckboxes: schedule.sameDay.daysField.dayCheckboxes,
+      getDays: (config) => config.sameDayScheduleDays,
+    },
   ];
 
   function syncFormFromConfig(
@@ -1466,6 +1908,16 @@ export async function initOptionsController(
       binding.applyToInput(config);
     }
 
+    for (const dayGroup of dayChecklistBindings) {
+      if (respectDirty && dirtyFields.has(dayGroup.key)) {
+        continue;
+      }
+      const selectedDays = dayGroup.getDays(config);
+      for (const [day, checkbox] of dayGroup.dayCheckboxes) {
+        checkbox.checked = selectedDays.includes(day);
+      }
+    }
+
     for (const regionId of OPTIONAL_SELLER_REGION_IDS) {
       const checkbox = regions.regionCheckboxes.get(regionId);
       if (checkbox && (!respectDirty || !inFlightRegionRequests.has(regionId))) {
@@ -1478,12 +1930,22 @@ export async function initOptionsController(
     return {
       monitoringEnabled: timing.monitoringEnabledInput.checked,
       instantOrderEnabled: timing.instantOrderEnabledInput.checked,
+      instantScheduleEnabled: instantScheduleEnabledInput.checked,
+      instantScheduleDays: readSelectedWeekdays(schedule.instant.daysField.dayCheckboxes),
+      instantScheduleStartTime: schedule.instant.startField.input.value.trim(),
+      instantScheduleEndTime: schedule.instant.endField.input.value.trim(),
+      sameDayEnabled: timing.sameDayEnabledInput.checked,
+      sameDayScheduleDays: readSelectedWeekdays(schedule.sameDay.daysField.dayCheckboxes),
+      sameDayStartTime: schedule.sameDay.startField.input.value.trim(),
+      sameDayEndTime: schedule.sameDay.endField.input.value.trim(),
       refreshIntervalSeconds: parseIntegerInputValue(timing.refreshField.input.value),
       idleGuardSeconds: parseIntegerInputValue(timing.idleGuardField.input.value),
       desktopNotificationsEnabled: audio.desktopNotificationsInput.checked,
       audioAlertsEnabled: audio.audioAlertsInput.checked,
       instantOrderVolume: parseIntegerInputValue(audio.orderAudio.volumeField.input.value),
       instantOrderRepeats: parseIntegerInputValue(audio.orderAudio.repeatsField.input.value),
+      sameDayOrderVolume: parseIntegerInputValue(audio.sameDayAudio.volumeField.input.value),
+      sameDayOrderRepeats: parseIntegerInputValue(audio.sameDayAudio.repeatsField.input.value),
       telegramEnabled: telegram.telegramEnabledInput.checked,
       telegramBotToken: telegram.tokenInput.value.trim(),
       telegramChatId: telegram.chatIdInput.value.trim(),
@@ -1546,6 +2008,19 @@ export async function initOptionsController(
     getBotToken: () => currentConfig.telegramBotToken,
   });
 
+  bindAudioPreviewHandler({
+    cue: "same-day-order",
+    button: audio.sameDayAudio.previewBtn,
+    feedbackEl: audio.sameDayAudio.feedbackEl,
+    volumeInput: audio.sameDayAudio.volumeField.input,
+    volumeErrorEl: audio.sameDayAudio.volumeField.errorEl,
+    repeatsInput: audio.sameDayAudio.repeatsField.input,
+    repeatsErrorEl: audio.sameDayAudio.repeatsField.errorEl,
+    inFlightAudioPreviews,
+    runtime,
+    getBotToken: () => currentConfig.telegramBotToken,
+  });
+
   bindTestTelegramHandler({
     testTelegramBtn: telegram.testTelegramBtn,
     testTelegramFeedback: telegram.testTelegramFeedback,
@@ -1582,6 +2057,13 @@ export async function initOptionsController(
     binding.input.addEventListener(binding.eventType, () => {
       dirtyFields.add(binding.key);
     });
+  }
+  for (const dayGroup of dayChecklistBindings) {
+    for (const checkbox of dayGroup.dayCheckboxes.values()) {
+      checkbox.addEventListener("change", () => {
+        dirtyFields.add(dayGroup.key);
+      });
+    }
   }
 
   diagnostic.refreshLogBtn.addEventListener("click", () => {
@@ -1632,6 +2114,8 @@ export async function initOptionsController(
     getCurrentConfig: () => ({
       ...currentConfig,
       enabledRegions: [...currentConfig.enabledRegions],
+      instantScheduleDays: [...currentConfig.instantScheduleDays],
+      sameDayScheduleDays: [...currentConfig.sameDayScheduleDays],
     }),
     getRenderedDiagnosticEntries: () => [...renderedDiagnostics],
     refreshDiagnosticLog,

@@ -245,7 +245,8 @@ body {
   transform: translateX(18px);
 }
 
-.audio-channel-card {
+.audio-channel-card,
+.schedule-subcard {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   padding: 12px;
@@ -254,10 +255,50 @@ body {
   gap: 10px;
 }
 
-.audio-channel-title {
+.audio-channel-title,
+.schedule-subcard-title {
   margin: 0;
   font-size: 13px;
   font-weight: 700;
+}
+
+.weekday-checklist {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px;
+  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+}
+
+.weekday-checklist[aria-invalid="true"] {
+  border-color: var(--error-text);
+  background: #fffafa;
+}
+
+.weekday-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+}
+
+.weekday-checkbox {
+  margin: 0;
+  accent-color: var(--accent-primary);
+  cursor: pointer;
+}
+
+.weekday-checkbox:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
 }
 
 .actions-row {

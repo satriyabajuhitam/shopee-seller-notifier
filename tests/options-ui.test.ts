@@ -458,8 +458,37 @@ describe("Frameworkless Options Configuration Page & Redacted Diagnostic Log", (
     requireElement(root, "telegram-chat-id").setInputValue(VALID_CHAT_ID);
     requireElement(root, "refresh-interval-seconds").setInputValue("90");
     requireElement(root, "idle-guard-seconds").setInputValue("45");
+
+    // Independent Instant Order schedule & audio controls
+    requireElement(root, "instant-schedule-enabled").toggle(true);
+    requireElement(root, "instant-schedule-day-0").toggle(false);
+    requireElement(root, "instant-schedule-day-6").toggle(false);
+    requireElement(root, "instant-schedule-start-time").setInputValue("09:00");
+    requireElement(root, "instant-schedule-end-time").setInputValue("18:00");
     requireElement(root, "instant-order-volume").setInputValue("65");
     requireElement(root, "instant-order-repeats").setInputValue("3");
+
+    // Independent Same Day Order schedule & audio controls
+    requireElement(root, "same-day-enabled").toggle(false);
+    requireElement(root, "same-day-enabled").toggle(true);
+    requireElement(root, "same-day-schedule-day-0").toggle(false);
+    requireElement(root, "same-day-start-time").setInputValue("13:15");
+    requireElement(root, "same-day-end-time").setInputValue("14:15");
+    requireElement(root, "same-day-order-volume").setInputValue("75");
+    requireElement(root, "same-day-order-repeats").setInputValue("4");
+
+    // Verify zero chat-monitoring controls exist
+    for (const removedId of [
+      "incoming-chat-enabled",
+      "chat-cooldown-seconds",
+      "notify-chat-when-tab-active",
+      "incoming-chat-volume",
+      "incoming-chat-repeats",
+      "preview-chat-audio-btn",
+    ]) {
+      expect(root.findById(removedId)).toBeNull();
+    }
+    expect(root.textContent ?? "").not.toMatch(/incoming chat|chat cooldown|active-tab override/i);
 
     requireElement(root, "preview-instant-order-audio-btn").click();
     await flushMicrotasks();
@@ -471,6 +500,17 @@ describe("Frameworkless Options Configuration Page & Redacted Diagnostic Log", (
       repeatCount: 3,
     });
     expect(requireElement(root, "preview-instant-order-audio-feedback").getAttribute("data-status")).toBe("pass");
+
+    requireElement(root, "preview-same-day-order-audio-btn").click();
+    await flushMicrotasks();
+
+    expect(runtimeMessages).toContainEqual({
+      type: PREVIEW_AUDIO_MESSAGE_TYPE,
+      cue: "same-day-order",
+      volumePercent: 75,
+      repeatCount: 4,
+    });
+    expect(requireElement(root, "preview-same-day-order-audio-feedback").getAttribute("data-status")).toBe("pass");
 
     const form = requireElement(root, "options-form");
     const submitResult = form.submit();
@@ -490,8 +530,18 @@ describe("Frameworkless Options Configuration Page & Redacted Diagnostic Log", (
       telegramChatId: VALID_CHAT_ID,
       refreshIntervalSeconds: 90,
       idleGuardSeconds: 45,
+      instantScheduleEnabled: true,
+      instantScheduleDays: [1, 2, 3, 4, 5],
+      instantScheduleStartTime: "09:00",
+      instantScheduleEndTime: "18:00",
+      sameDayEnabled: true,
+      sameDayScheduleDays: [1, 2, 3, 4, 5, 6],
+      sameDayStartTime: "13:15",
+      sameDayEndTime: "14:15",
       instantOrderVolume: 65,
       instantOrderRepeats: 3,
+      sameDayOrderVolume: 75,
+      sameDayOrderRepeats: 4,
     });
     expect(store.get(STORAGE_KEYS.config)).toEqual(persisted);
 
@@ -831,13 +881,24 @@ describe("Frameworkless Options Configuration Page & Redacted Diagnostic Log", (
       "test-telegram-feedback",
       "monitoring-enabled",
       "instant-order-enabled",
+      "same-day-enabled",
       "refresh-interval-seconds",
       "idle-guard-seconds",
+      "instant-schedule-enabled",
+      "instant-schedule-days",
+      "instant-schedule-start-time",
+      "instant-schedule-end-time",
+      "same-day-schedule-days",
+      "same-day-start-time",
+      "same-day-end-time",
       "desktop-notifications-enabled",
       "audio-alerts-enabled",
       "instant-order-volume",
       "instant-order-repeats",
       "preview-instant-order-audio-btn",
+      "same-day-order-volume",
+      "same-day-order-repeats",
+      "preview-same-day-order-audio-btn",
       "save-settings-btn",
       "save-feedback",
       "region-feedback",
@@ -1039,14 +1100,16 @@ describe("Frameworkless Options Configuration Page & Redacted Diagnostic Log", (
     expect(requireElement(root, "region-checkbox-seller.shopee.com.my").checked).toBe(false);
     expect(controller.getCurrentConfig().enabledRegions).toEqual(["seller.shopee.co.id"]);
 
-    // User starts editing refresh interval without saving yet
+    // User starts editing refresh interval and Same Day weekdays without saving yet
     const refreshInput = requireElement(root, "refresh-interval-seconds");
     refreshInput.setInputValue("120");
+    requireElement(root, "same-day-schedule-day-0").toggle(false);
 
     // External update (e.g. Popup toggle + SW permission update) modifies storage
     const externalConfig: ExtensionConfig = {
       ...DEFAULT_EXTENSION_CONFIG,
       monitoringEnabled: false,
+      sameDayEnabled: false,
       enabledRegions: ["seller.shopee.co.id", "seller.shopee.sg"],
       refreshIntervalSeconds: 60,
     };
@@ -1056,19 +1119,99 @@ describe("Frameworkless Options Configuration Page & Redacted Diagnostic Log", (
     }
     await flushMicrotasks();
 
-    // Untouched controls and region checkboxes reflect live update, while dirty field stays 120
+    // Untouched controls and region checkboxes reflect live update, while dirty fields stay intact
     expect(requireElement(root, "monitoring-enabled").checked).toBe(false);
+    expect(requireElement(root, "same-day-enabled").checked).toBe(false);
     expect(requireElement(root, "region-checkbox-seller.shopee.sg").checked).toBe(true);
     expect(refreshInput.value).toBe("120");
+    expect(requireElement(root, "same-day-schedule-day-0").checked).toBe(false);
 
-    // Submitting form saves 120 without clobbering enabledRegions from external update
+    // Submitting form saves 120 and dirty weekdays without clobbering enabledRegions/sameDayEnabled from external update
     requireElement(root, "options-form").submit();
     await flushMicrotasks();
 
     const saved = await loadValidatedConfig(createChromeLocalStorageAdapter(storageLocal));
     expect(saved.refreshIntervalSeconds).toBe(120);
     expect(saved.monitoringEnabled).toBe(false);
+    expect(saved.sameDayEnabled).toBe(false);
+    expect(saved.sameDayScheduleDays).toEqual([1, 2, 3, 4, 5, 6]);
     expect(saved.enabledRegions).toEqual(["seller.shopee.co.id", "seller.shopee.sg"]);
+
+    controller.dispose();
+  });
+
+  it("[ERR-UI-01] blocks malformed HH:MM schedule times, equal start/end times, empty weekday selections, and invalid Same Day audio preview bounds", async () => {
+    const { root, document } = createFakeOptionsDocument();
+    const initialConfig: ExtensionConfig = { ...DEFAULT_EXTENSION_CONFIG };
+    const { store, setCalls, storageLocal } = createFakeStorage({
+      [STORAGE_KEYS.config]: initialConfig,
+    });
+    const { permissions, scripting } = createFakePermissions();
+    const sendMessageSpy = vi.fn(async () => ({ ok: true }));
+
+    const controller = await initOptionsController({
+      document,
+      root,
+      storageLocal,
+      permissions,
+      scripting,
+      runtime: { sendMessage: sendMessageSpy },
+      nowMs: () => BASE_NOW_MS,
+    });
+
+    // 1. Malformed HH:MM schedule times & empty weekday selections
+    requireElement(root, "instant-schedule-start-time").setInputValue("99:00");
+    requireElement(root, "same-day-start-time").setInputValue("24:00");
+    for (let day = 0; day <= 6; day += 1) {
+      requireElement(root, `instant-schedule-day-${day}`).toggle(false);
+      requireElement(root, `same-day-schedule-day-${day}`).toggle(false);
+    }
+
+    requireElement(root, "options-form").submit();
+    await flushMicrotasks();
+
+    for (const invalidId of [
+      "instant-schedule-start-time",
+      "same-day-start-time",
+      "instant-schedule-days",
+      "same-day-schedule-days",
+    ]) {
+      expect(requireElement(root, invalidId).getAttribute("aria-invalid")).toBe("true");
+      expect(requireElement(root, `${invalidId}-error`).hidden).toBe(false);
+    }
+    expect(requireElement(root, "save-feedback").getAttribute("data-status")).toBe("fail");
+    expect(setCalls).toHaveLength(0);
+    expect(store.get(STORAGE_KEYS.config)).toEqual(initialConfig);
+
+    // 2. Equal start/end schedule bounds
+    requireElement(root, "instant-schedule-day-1").toggle(true);
+    requireElement(root, "same-day-schedule-day-1").toggle(true);
+    requireElement(root, "instant-schedule-start-time").setInputValue("09:00");
+    requireElement(root, "instant-schedule-end-time").setInputValue("09:00");
+    requireElement(root, "same-day-start-time").setInputValue("13:30");
+    requireElement(root, "same-day-end-time").setInputValue("13:30");
+
+    requireElement(root, "options-form").submit();
+    await flushMicrotasks();
+
+    expect(requireElement(root, "instant-schedule-end-time").getAttribute("aria-invalid")).toBe("true");
+    expect(requireElement(root, "instant-schedule-end-time-error").hidden).toBe(false);
+    expect(requireElement(root, "same-day-end-time").getAttribute("aria-invalid")).toBe("true");
+    expect(requireElement(root, "same-day-end-time-error").hidden).toBe(false);
+    expect(setCalls).toHaveLength(0);
+
+    // 3. Invalid Same Day Order audio preview bounds block runtime.sendMessage
+    requireElement(root, "same-day-order-volume").setInputValue("120");
+    requireElement(root, "same-day-order-repeats").setInputValue("0");
+    requireElement(root, "preview-same-day-order-audio-btn").click();
+    await flushMicrotasks();
+
+    expect(sendMessageSpy).not.toHaveBeenCalled();
+    expect(requireElement(root, "same-day-order-volume").getAttribute("aria-invalid")).toBe("true");
+    expect(requireElement(root, "same-day-order-volume-error").hidden).toBe(false);
+    expect(requireElement(root, "same-day-order-repeats").getAttribute("aria-invalid")).toBe("true");
+    expect(requireElement(root, "same-day-order-repeats-error").hidden).toBe(false);
+    expect(requireElement(root, "preview-same-day-order-audio-feedback").getAttribute("data-status")).toBe("fail");
 
     controller.dispose();
   });
