@@ -765,6 +765,7 @@ export async function initPopupController(
             "Unexpected response while testing Telegram delivery.",
           );
         }
+        await refreshHealthStatus();
       } catch (error: unknown) {
         const detail = error instanceof Error ? error.message : String(error);
         setInlineFeedback(

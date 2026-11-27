@@ -512,7 +512,8 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
     });
   });
 
-  it("[UI-01] shows inline fail feedback with redacted Bot Token when Test Telegram fails", async () => {
+  it("[UI-01] shows inline fail feedback with redacted Bot Token when Test Telegram fails and refreshes live health status", async () => {
+    let telegramHealthAfterTest: "unconfigured" | "error" | "healthy" = "unconfigured";
     const env = createPopupEnv({
       sendMessageImpl: async (message) => {
         const type =
@@ -530,15 +531,20 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
               lastCheckAtMs: null,
               lastRefreshDeferredByIdleGuard: false,
               telegram: {
-                status: "error",
-                lastAttemptAtMs: BASE_NOW_MS,
+                status: telegramHealthAfterTest,
+                lastAttemptAtMs:
+                  telegramHealthAfterTest === "unconfigured" ? null : BASE_NOW_MS,
                 lastSuccessAtMs: null,
-                lastErrorMessage: `Failed calling https://api.telegram.org/bot${VALID_BOT_TOKEN}/sendMessage`,
+                lastErrorMessage:
+                  telegramHealthAfterTest === "error"
+                    ? `Failed calling https://api.telegram.org/bot${VALID_BOT_TOKEN}/sendMessage`
+                    : null,
               },
             },
           };
         }
         if (type === TEST_TELEGRAM_MESSAGE_TYPE) {
+          telegramHealthAfterTest = "error";
           return {
             ok: false,
             result: {
@@ -561,6 +567,8 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
       nowMs: () => BASE_NOW_MS,
     });
 
+    expect(env.fakeDom.byId("status-telegram").textContent).toContain("Unconfigured");
+
     const testTelegramBtn = env.fakeDom.byId("test-telegram-btn");
     testTelegramBtn.click();
 
@@ -569,6 +577,7 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
       expect(feedback.getAttribute("data-status")).toBe("fail");
       expect(feedback.textContent).toContain("401");
       expect(feedback.textContent).not.toContain(VALID_BOT_TOKEN);
+      expect(env.fakeDom.byId("status-telegram").textContent).toContain("Error");
     });
   });
 
