@@ -8,10 +8,12 @@ import {
   type ExtensionConfig,
   type InstantOrderEvent,
   type MonitoredEvent,
+  type SameDayOrderEvent,
   type SellerRegionId,
 } from "./contracts.js";
 
 export type ActiveTabKind = "orders" | "other" | "none";
+export type OrderAlertKind = "instant-order" | "same-day-order";
 
 export interface AlertDispatchContext {
   windowFocused: boolean;
@@ -21,7 +23,7 @@ export interface AlertDispatchContext {
 }
 
 export interface DesktopNotificationPlan {
-  eventKind: "instant-order";
+  eventKind: OrderAlertKind;
   regionId: SellerRegionId;
   title: string;
   message: string;
@@ -30,15 +32,15 @@ export interface DesktopNotificationPlan {
 }
 
 export interface AudioAlertPlan {
-  eventKind: "instant-order";
-  asset: "instant-order";
+  eventKind: OrderAlertKind;
+  asset: OrderAlertKind;
   volumePercent: number;
   volume: number;
   repeatCount: number;
 }
 
 export interface TelegramDispatchPlan {
-  eventKind: "instant-order";
+  eventKind: OrderAlertKind;
   regionId: SellerRegionId;
   text: string;
   orderSns: string[];
@@ -61,10 +63,35 @@ export interface AlertDispatchPlan {
 
 export type TelegramMessageBatch =
   | { kind: "instant-order"; orders: readonly InstantOrderEvent[] }
-  | readonly InstantOrderEvent[];
+  | { kind: "same-day-order"; orders: readonly SameDayOrderEvent[] }
+  | readonly InstantOrderEvent[]
+  | readonly SameDayOrderEvent[];
 
 const ORDERS_DEEP_LINK_PATH =
   "/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc";
+
+const ORDER_TIER_TEMPLATES: Record<
+  OrderAlertKind,
+  {
+    telegramTitle: string;
+    desktopSingleTitle: string;
+    desktopMultiPrefix: string;
+    desktopMultiSuffix: string;
+  }
+> = {
+  "instant-order": {
+    telegramTitle: "🚨 PESANAN INSTANT BARU",
+    desktopSingleTitle: "🚨 PESANAN INSTANT BARU",
+    desktopMultiPrefix: "🚨",
+    desktopMultiSuffix: "PESANAN INSTANT BARU",
+  },
+  "same-day-order": {
+    telegramTitle: "📦 PESANAN SAME DAY",
+    desktopSingleTitle: "📦 PESANAN SAME DAY",
+    desktopMultiPrefix: "📦",
+    desktopMultiSuffix: "PESANAN SAME DAY",
+  },
+};
 
 function scrubTextPii(value: string): string {
   return scrubPiiText(value, { replacement: "[REDACTED]" });
@@ -81,7 +108,10 @@ function formatTimestamp(detectedAtMs: number): string {
   return date.toISOString();
 }
 
-function normalizeBaseUrl(regionBaseUrl: string | undefined, regionId: SellerRegionId): string {
+function normalizeBaseUrl(
+  regionBaseUrl: string | undefined,
+  regionId: SellerRegionId,
+): string {
   const candidate =
     regionBaseUrl && regionBaseUrl.trim().length > 0
       ? regionBaseUrl.trim()
@@ -89,10 +119,10 @@ function normalizeBaseUrl(regionBaseUrl: string | undefined, regionId: SellerReg
   return candidate.replace(/\/+$/, "");
 }
 
-function deduplicateOrdersBySn(
-  orders: readonly InstantOrderEvent[],
-): InstantOrderEvent[] {
-  const bySn = new Map<string, InstantOrderEvent>();
+function deduplicateOrdersBySn<T extends MonitoredEvent>(
+  orders: readonly T[],
+): T[] {
+  const bySn = new Map<string, T>();
   for (const order of orders) {
     const existing = bySn.get(order.orderSn);
     if (!existing) {
@@ -112,8 +142,9 @@ function deduplicateOrdersBySn(
   return Array.from(bySn.values());
 }
 
-function formatInstantOrdersTelegram(
-  orders: readonly InstantOrderEvent[],
+function formatOrdersTelegram(
+  kind: OrderAlertKind,
+  orders: readonly MonitoredEvent[],
   regionBaseUrl?: string,
 ): string {
   const uniqueOrders = deduplicateOrdersBySn(orders);
@@ -121,16 +152,19 @@ function formatInstantOrdersTelegram(
   if (!firstOrder) {
     return "";
   }
+
+  const template = ORDER_TIER_TEMPLATES[kind];
   const baseUrl = normalizeBaseUrl(regionBaseUrl, firstOrder.regionId);
   const deepLink = `${baseUrl}${ORDERS_DEEP_LINK_PATH}`;
   const header =
     uniqueOrders.length > 1
-      ? `🚨 PESANAN INSTANT BARU (${uniqueOrders.length} pesanan)`
-      : "🚨 PESANAN INSTANT BARU";
+      ? `${template.telegramTitle} (${uniqueOrders.length} pesanan)`
+      : template.telegramTitle;
 
   const lines: string[] = [header];
   for (const order of uniqueOrders) {
-    const courier = scrubTextPii(order.shippingService) || order.shippingService.trim();
+    const courier =
+      scrubTextPii(order.shippingService) || order.shippingService.trim();
     lines.push(`• No. Pesanan: ${order.orderSn}`);
     lines.push(`  Kurir: ${courier}`);
     if (order.pickupSla) {
@@ -158,7 +192,7 @@ function formatInstantOrdersTelegram(
 
 function isOrderArray(
   batch: TelegramMessageBatch,
-): batch is readonly InstantOrderEvent[] {
+): batch is readonly InstantOrderEvent[] | readonly SameDayOrderEvent[] {
   return Array.isArray(batch);
 }
 
@@ -167,9 +201,15 @@ export function formatTelegramMessage(
   regionBaseUrl?: string,
 ): string {
   if (isOrderArray(batch)) {
-    return formatInstantOrdersTelegram(batch, regionBaseUrl);
+    const firstOrder = batch[0];
+    if (!firstOrder) {
+      return "";
+    }
+    const kind: OrderAlertKind =
+      firstOrder.kind === "same-day-order" ? "same-day-order" : "instant-order";
+    return formatOrdersTelegram(kind, batch, regionBaseUrl);
   }
-  return formatInstantOrdersTelegram(batch.orders, regionBaseUrl);
+  return formatOrdersTelegram(batch.kind, batch.orders, regionBaseUrl);
 }
 
 function hasValidTelegramCredentials(config: ExtensionConfig): boolean {
@@ -179,14 +219,17 @@ function hasValidTelegramCredentials(config: ExtensionConfig): boolean {
   );
 }
 
-function buildInstantOrdersDesktopPlan(
+function buildOrdersDesktopPlan(
+  kind: OrderAlertKind,
   regionId: SellerRegionId,
-  orders: readonly InstantOrderEvent[],
+  orders: readonly MonitoredEvent[],
 ): DesktopNotificationPlan | null {
   const firstOrder = orders[0];
   if (!firstOrder) {
     return null;
   }
+
+  const template = ORDER_TIER_TEMPLATES[kind];
   const targetUrl = SELLER_REGIONS[regionId].ordersUrl;
   const orderSns = orders.map((order) => order.orderSn);
 
@@ -199,9 +242,9 @@ function buildInstantOrdersDesktopPlan(
       .join(" — ");
 
     return {
-      eventKind: "instant-order",
+      eventKind: kind,
       regionId,
-      title: "🚨 PESANAN INSTANT BARU",
+      title: template.desktopSingleTitle,
       message: details,
       targetUrl,
       orderSns,
@@ -209,9 +252,9 @@ function buildInstantOrdersDesktopPlan(
   }
 
   return {
-    eventKind: "instant-order",
+    eventKind: kind,
     regionId,
-    title: `🚨 ${orders.length} PESANAN INSTANT BARU`,
+    title: `${template.desktopMultiPrefix} ${orders.length} ${template.desktopMultiSuffix}`,
     message: `Pesanan: ${orderSns.join(", ")}`,
     targetUrl,
     orderSns,
@@ -235,10 +278,12 @@ function partitionEligibleEvents(
   events: readonly MonitoredEvent[],
   config: ExtensionConfig,
 ): {
-  ordersByRegion: Map<SellerRegionId, InstantOrderEvent[]>;
+  instantByRegion: Map<SellerRegionId, InstantOrderEvent[]>;
+  sameDayByRegion: Map<SellerRegionId, SameDayOrderEvent[]>;
   suppressed: SuppressedEventRecord[];
 } {
-  const ordersByRegion = new Map<SellerRegionId, InstantOrderEvent[]>();
+  const instantByRegion = new Map<SellerRegionId, InstantOrderEvent[]>();
+  const sameDayByRegion = new Map<SellerRegionId, SameDayOrderEvent[]>();
   const suppressed: SuppressedEventRecord[] = [];
 
   for (const event of events) {
@@ -247,15 +292,60 @@ function partitionEligibleEvents(
       continue;
     }
 
-    if (!config.instantOrderEnabled) {
-      suppressed.push({ event, reason: "event-type-disabled" });
+    if (event.kind === "instant-order") {
+      if (!config.instantOrderEnabled) {
+        suppressed.push({ event, reason: "event-type-disabled" });
+        continue;
+      }
+      appendToRegionGroup(instantByRegion, event.regionId, event);
       continue;
     }
 
-    appendToRegionGroup(ordersByRegion, event.regionId, event);
+    if (!config.sameDayEnabled) {
+      suppressed.push({ event, reason: "event-type-disabled" });
+      continue;
+    }
+    appendToRegionGroup(sameDayByRegion, event.regionId, event);
   }
 
-  return { ordersByRegion, suppressed };
+  return { instantByRegion, sameDayByRegion, suppressed };
+}
+
+function appendTierDispatchPlans(
+  kind: OrderAlertKind,
+  ordersByRegion: Map<SellerRegionId, readonly MonitoredEvent[]>,
+  config: ExtensionConfig,
+  telegramValid: boolean,
+  desktop: DesktopNotificationPlan[],
+  telegram: TelegramDispatchPlan[],
+): boolean {
+  let hasEligible = false;
+  for (const [regionId, rawOrders] of ordersByRegion) {
+    const orders = deduplicateOrdersBySn(rawOrders);
+    if (orders.length === 0) {
+      continue;
+    }
+    hasEligible = true;
+    const region = SELLER_REGIONS[regionId];
+
+    if (config.desktopNotificationsEnabled) {
+      const desktopPlan = buildOrdersDesktopPlan(kind, regionId, orders);
+      if (desktopPlan) {
+        desktop.push(desktopPlan);
+      }
+    }
+
+    if (config.telegramEnabled && telegramValid) {
+      telegram.push({
+        eventKind: kind,
+        regionId,
+        text: formatOrdersTelegram(kind, orders, region.baseUrl),
+        orderSns: orders.map((order) => order.orderSn),
+        deepLinkUrl: region.ordersUrl,
+      });
+    }
+  }
+  return hasEligible;
 }
 
 function resolveDiagnosticTimestampMs(
@@ -279,40 +369,28 @@ export function decideAlertDispatch(
   const telegram: TelegramDispatchPlan[] = [];
   const diagnostics: DiagnosticLogEntry[] = [];
 
-  const { ordersByRegion, suppressed } = partitionEligibleEvents(
-    events,
-    config,
-  );
+  const { instantByRegion, sameDayByRegion, suppressed } =
+    partitionEligibleEvents(events, config);
   const telegramValid = hasValidTelegramCredentials(config);
 
-  let hasEligibleOrders = false;
-  for (const [regionId, rawOrders] of ordersByRegion) {
-    const orders = deduplicateOrdersBySn(rawOrders);
-    if (orders.length === 0) {
-      continue;
-    }
-    hasEligibleOrders = true;
-    const region = SELLER_REGIONS[regionId];
+  const hasInstantOrders = appendTierDispatchPlans(
+    "instant-order",
+    instantByRegion,
+    config,
+    telegramValid,
+    desktop,
+    telegram,
+  );
+  const hasSameDayOrders = appendTierDispatchPlans(
+    "same-day-order",
+    sameDayByRegion,
+    config,
+    telegramValid,
+    desktop,
+    telegram,
+  );
 
-    if (config.desktopNotificationsEnabled) {
-      const desktopPlan = buildInstantOrdersDesktopPlan(regionId, orders);
-      if (desktopPlan) {
-        desktop.push(desktopPlan);
-      }
-    }
-
-    if (config.telegramEnabled && telegramValid) {
-      telegram.push({
-        eventKind: "instant-order",
-        regionId,
-        text: formatTelegramMessage({ kind: "instant-order", orders }, region.baseUrl),
-        orderSns: orders.map((order) => order.orderSn),
-        deepLinkUrl: region.ordersUrl,
-      });
-    }
-  }
-
-  if (hasEligibleOrders && config.audioAlertsEnabled) {
+  if (hasInstantOrders && config.audioAlertsEnabled) {
     audio.push({
       eventKind: "instant-order",
       asset: "instant-order",
@@ -322,6 +400,17 @@ export function decideAlertDispatch(
     });
   }
 
+  if (hasSameDayOrders && config.audioAlertsEnabled) {
+    audio.push({
+      eventKind: "same-day-order",
+      asset: "same-day-order",
+      volumePercent: config.sameDayOrderVolume,
+      volume: config.sameDayOrderVolume / 100,
+      repeatCount: config.sameDayOrderRepeats,
+    });
+  }
+
+  const hasEligibleOrders = hasInstantOrders || hasSameDayOrders;
   let telegramSkippedReason: "disabled" | "missing-credentials" | null = null;
   if (!config.telegramEnabled) {
     telegramSkippedReason = "disabled";
