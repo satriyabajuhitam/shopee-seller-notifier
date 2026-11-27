@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { SellerRegionIdSchema, type SellerRegionId } from "../core/contracts.js";
+import { extractSellerCenterRegion } from "../core/shopee-parser.js";
 import {
   BRIDGE_PROTOCOL_SOURCE,
   BRIDGE_PROTOCOL_VERSION,
@@ -281,6 +283,88 @@ function getDefaultDocument(): BridgeDocumentTarget | undefined {
   return globalThis.document;
 }
 
+function extractWindowHostname(pageUrl: string): string | null {
+  try {
+    return new URL(pageUrl).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function isRelativeUrlPath(value: string): boolean {
+  return value.trim().startsWith("/");
+}
+
+function isSameOriginUrl(candidateUrl: string, baseHref: string, expectedOrigin: string): boolean {
+  try {
+    const parsed = new URL(candidateUrl, baseHref);
+    return parsed.origin === expectedOrigin;
+  } catch {
+    return false;
+  }
+}
+
+function extractTargetSellerRegion(candidateUrl: string, baseHref: string): SellerRegionId | null {
+  const httpsRegion = extractSellerCenterRegion(candidateUrl);
+  if (httpsRegion) {
+    return httpsRegion;
+  }
+  try {
+    const parsed = new URL(candidateUrl, baseHref);
+    const parsedRegion = SellerRegionIdSchema.safeParse(parsed.hostname.toLowerCase());
+    return parsedRegion.success ? parsedRegion.data : null;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeUntrustedMainPayload(
+  payload: InterceptedPayload,
+  windowHref: string,
+  expectedOrigin: string,
+): InterceptedPayload | null {
+  const authoritativeRegionId = extractSellerCenterRegion(windowHref);
+  const windowHostname = extractWindowHostname(windowHref);
+
+  if (payload.pageUrl !== undefined) {
+    if (
+      payload.pageUrl.trim().length === 0 ||
+      !isSameOriginUrl(payload.pageUrl, windowHref, expectedOrigin)
+    ) {
+      return null;
+    }
+  }
+
+  if (payload.regionId !== undefined) {
+    const normalizedPayloadRegion = payload.regionId.trim().toLowerCase();
+    const expectedRegionOrHost = authoritativeRegionId ?? windowHostname;
+    if (!expectedRegionOrHost || normalizedPayloadRegion !== expectedRegionOrHost) {
+      return null;
+    }
+  }
+
+  for (const candidateUrl of [payload.url, payload.requestUrl]) {
+    if (candidateUrl === undefined) {
+      continue;
+    }
+    const trimmed = candidateUrl.trim();
+    if (trimmed.length === 0 || isRelativeUrlPath(trimmed)) {
+      continue;
+    }
+    const targetRegion = extractTargetSellerRegion(trimmed, windowHref);
+    if (targetRegion !== null && targetRegion !== authoritativeRegionId) {
+      return null;
+    }
+  }
+
+  const { regionId: _untrustedRegionId, ...restPayload } = payload;
+  return {
+    ...restPayload,
+    pageUrl: windowHref,
+    ...(authoritativeRegionId ? { regionId: authoritativeRegionId } : {}),
+  };
+}
+
 export function installIsolatedBridge(
   deps: IsolatedBridgeDependencies = {},
 ): IsolatedBridgeHandle {
@@ -333,11 +417,20 @@ export function installIsolatedBridge(
       return;
     }
 
+    const sanitizedPayload = sanitizeUntrustedMainPayload(
+      parsedEnvelope.data.payload,
+      windowTarget.location.href,
+      expectedOrigin,
+    );
+    if (!sanitizedPayload) {
+      return;
+    }
+
     safeForwardMessage(sendRuntimeMessage, {
       source: BRIDGE_PROTOCOL_SOURCE,
       protocolVersion: BRIDGE_PROTOCOL_VERSION,
       type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
-      payload: parsedEnvelope.data.payload,
+      payload: sanitizedPayload,
     });
   };
 

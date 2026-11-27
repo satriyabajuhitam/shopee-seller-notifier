@@ -130,6 +130,9 @@ export interface ChromeAlarmsEventsApi {
 }
 
 export interface RuntimeMessageSenderInfo {
+  id?: string;
+  url?: string;
+  origin?: string;
   tab?: {
     id?: number;
     url?: string;
@@ -308,6 +311,9 @@ function createDefaultRuntimeWithLifecycle(): ChromeRuntimeAudioMessenger &
           listener(
             message,
             {
+              id: sender.id,
+              url: sender.url,
+              origin: sender.origin,
               tab: sender.tab
                 ? { id: sender.tab.id, url: sender.tab.url }
                 : undefined,
@@ -520,19 +526,116 @@ export function initServiceWorker(
     }
   }
 
-  function resolveSenderFallbackRegion(
-    payload: Record<string, unknown>,
-    senderTabUrl: string | undefined,
-  ): SellerRegionId | undefined {
-    const senderRegion = senderTabUrl ? extractSellerCenterRegion(senderTabUrl) : null;
-    if (!senderRegion) {
-      return undefined;
+  function resolveExtensionRuntimeIdentity(): {
+    expectedRuntimeId?: string;
+    extensionOrigin?: string;
+  } {
+    const chromeRuntimeId =
+      typeof chrome !== "undefined" &&
+      typeof chrome.runtime?.id === "string" &&
+      chrome.runtime.id.length > 0
+        ? chrome.runtime.id
+        : undefined;
+
+    let extensionOrigin: string | undefined;
+    let urlRuntimeId: string | undefined;
+    try {
+      const rootUrl = runtimeWithLifecycle.getURL("");
+      if (typeof rootUrl === "string" && rootUrl.length > 0) {
+        const parsed = new URL(rootUrl);
+        if (parsed.protocol === "chrome-extension:" && parsed.hostname.length > 0) {
+          extensionOrigin = `${parsed.protocol}//${parsed.host.toLowerCase()}`;
+          urlRuntimeId = parsed.hostname.toLowerCase();
+        } else {
+          const stripped = rootUrl.replace(/\/+$/, "");
+          if (stripped.length > 0) {
+            extensionOrigin = stripped;
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed runtime root URL in partial test doubles.
     }
-    const candidateFields = [payload["url"], payload["requestUrl"], payload["pageUrl"]];
-    const hasAbsoluteUrl = candidateFields.some(
-      (value) => typeof value === "string" && value.trim().length > 0 && !value.trim().startsWith("/"),
-    );
-    return hasAbsoluteUrl ? undefined : senderRegion;
+
+    return {
+      expectedRuntimeId: chromeRuntimeId ?? urlRuntimeId,
+      extensionOrigin,
+    };
+  }
+
+  function isRelativeUrlPath(value: string): boolean {
+    return value.trim().startsWith("/");
+  }
+
+  function extractAnyProtocolSellerRegion(candidate: string): SellerRegionId | null {
+    const httpsRegion = extractSellerCenterRegion(candidate);
+    if (httpsRegion) {
+      return httpsRegion;
+    }
+    try {
+      const parsed = new URL(candidate);
+      const regionCheck = SellerRegionIdSchema.safeParse(parsed.hostname.toLowerCase());
+      return regionCheck.success ? regionCheck.data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function validateBridgePayloadRegion(
+    payload: Record<string, unknown>,
+    senderRegion: SellerRegionId,
+  ): string | null {
+    const rawPageUrl = payload["pageUrl"];
+    if (typeof rawPageUrl === "string" && rawPageUrl.trim().length > 0) {
+      if (!isRelativeUrlPath(rawPageUrl)) {
+        const pageRegion = extractSellerCenterRegion(rawPageUrl);
+        if (pageRegion === null || pageRegion !== senderRegion) {
+          return "Bridge payload pageUrl does not match sender tab region.";
+        }
+      }
+    }
+
+    const rawRegionId = payload["regionId"];
+    if (typeof rawRegionId === "string" && rawRegionId.trim().length > 0) {
+      const parsedRegion = SellerRegionIdSchema.safeParse(rawRegionId.trim().toLowerCase());
+      if (parsedRegion.success && parsedRegion.data !== senderRegion) {
+        return "Bridge payload regionId does not match sender tab region.";
+      }
+    }
+
+    for (const key of ["url", "requestUrl"] as const) {
+      const candidate = payload[key];
+      if (typeof candidate !== "string" || candidate.trim().length === 0) {
+        continue;
+      }
+      if (isRelativeUrlPath(candidate)) {
+        continue;
+      }
+      const targetRegion = extractAnyProtocolSellerRegion(candidate);
+      if (targetRegion !== null && targetRegion !== senderRegion) {
+        return `Bridge payload ${key} targets a different Seller Center region.`;
+      }
+    }
+
+    return null;
+  }
+
+  function isAllowedExtensionSenderUrl(
+    senderUrl: string,
+    extensionOrigin: string | undefined,
+  ): boolean {
+    if (!extensionOrigin) {
+      return false;
+    }
+    try {
+      const parsed = new URL(senderUrl);
+      if (parsed.protocol !== "chrome-extension:" || parsed.hostname.length === 0) {
+        return false;
+      }
+      return `${parsed.protocol}//${parsed.host.toLowerCase()}` === extensionOrigin;
+    } catch {
+      return false;
+    }
   }
 
   async function handleRuntimeMessage(
@@ -541,25 +644,72 @@ export function initServiceWorker(
   ): Promise<unknown> {
     await ready;
 
+    const { expectedRuntimeId, extensionOrigin } = resolveExtensionRuntimeIdentity();
+    if (
+      sender.id !== undefined &&
+      expectedRuntimeId !== undefined &&
+      sender.id !== expectedRuntimeId
+    ) {
+      return { ok: false, error: "Unauthorized runtime sender." };
+    }
+
     const bridgeParsed = BridgeRuntimeCommandSchema.safeParse(message);
     if (bridgeParsed.success) {
+      const senderTabId = sender.tab?.id;
+      const senderTabUrl = sender.tab?.url;
+      const senderRegion =
+        typeof senderTabUrl === "string"
+          ? extractSellerCenterRegion(senderTabUrl)
+          : null;
+      if (
+        typeof senderTabId !== "number" ||
+        !Number.isFinite(senderTabId) ||
+        !senderRegion
+      ) {
+        return { ok: false, error: "Unauthorized bridge sender." };
+      }
+
+      if (
+        sender.url !== undefined &&
+        extractSellerCenterRegion(sender.url) !== senderRegion
+      ) {
+        return { ok: false, error: "Mismatched bridge sender URL." };
+      }
+
+      if (
+        sender.origin !== undefined &&
+        extractSellerCenterRegion(sender.origin) !== senderRegion
+      ) {
+        return { ok: false, error: "Mismatched bridge sender origin." };
+      }
+
       if (bridgeParsed.data.type === USER_INTERACTION_RUNTIME_TYPE) {
-        if (typeof sender.tab?.id === "number") {
-          tabRefreshCoordinator.recordUserInteraction(
-            sender.tab.id,
-            bridgeParsed.data.timestampMs,
-          );
+        const rawPageUrl = bridgeParsed.data.pageUrl;
+        if (
+          rawPageUrl.trim().length > 0 &&
+          !isRelativeUrlPath(rawPageUrl) &&
+          extractSellerCenterRegion(rawPageUrl) !== senderRegion
+        ) {
+          return { ok: false, error: "Bridge interaction pageUrl does not match sender tab region." };
         }
+        tabRefreshCoordinator.recordUserInteraction(
+          senderTabId,
+          bridgeParsed.data.timestampMs,
+        );
         return { ok: true };
       }
 
-      const fallbackRegionId = resolveSenderFallbackRegion(
+      const payloadViolation = validateBridgePayloadRegion(
         bridgeParsed.data.payload,
-        sender.tab?.url,
+        senderRegion,
       );
+      if (payloadViolation) {
+        return { ok: false, error: payloadViolation };
+      }
+
       const result = await eventPipeline.ingestRuntimeMessage(bridgeParsed.data, {
-        tabId: sender.tab?.id,
-        ...(fallbackRegionId ? { regionId: fallbackRegionId } : {}),
+        tabId: senderTabId,
+        regionId: senderRegion,
       });
       return {
         ok: result.outcome !== "storage-error",
@@ -570,6 +720,16 @@ export function initServiceWorker(
     const uiParsed = UiRuntimeCommandSchema.safeParse(message);
     if (!uiParsed.success) {
       return { ok: false, error: "Unsupported runtime message." };
+    }
+
+    if (
+      sender.tab !== undefined ||
+      (sender.url !== undefined &&
+        !isAllowedExtensionSenderUrl(sender.url, extensionOrigin)) ||
+      (sender.origin !== undefined &&
+        (!extensionOrigin || sender.origin.toLowerCase() !== extensionOrigin))
+    ) {
+      return { ok: false, error: "Unauthorized UI command sender." };
     }
 
     switch (uiParsed.data.type) {

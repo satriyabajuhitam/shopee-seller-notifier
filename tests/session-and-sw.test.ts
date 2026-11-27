@@ -25,12 +25,14 @@ import {
   GET_HEALTH_STATUS_MESSAGE_TYPE,
   initServiceWorker,
   PREVIEW_AUDIO_MESSAGE_TYPE,
+  RECONCILE_PERMISSIONS_MESSAGE_TYPE,
   TEST_DESKTOP_AUDIO_MESSAGE_TYPE,
   TEST_TELEGRAM_MESSAGE_TYPE,
   type ChromeAlarmsEventsApi,
   type ChromeRuntimeLifecycleApi,
   type ChromeStorageChangedArea,
   type ChromeTabsEventsApi,
+  type RuntimeMessageSenderInfo,
   type ServiceWorkerDependencies,
 } from "../src/background/service-worker.js";
 import {
@@ -376,7 +378,7 @@ function createFakeChromeEnvironment(options: {
 
   type RuntimeMessageListener = (
     message: unknown,
-    sender: { tab?: { id?: number; url?: string } },
+    sender: RuntimeMessageSenderInfo,
     sendResponse: (response?: unknown) => void,
   ) => boolean | undefined;
 
@@ -482,7 +484,7 @@ function createFakeChromeEnvironment(options: {
 
   async function dispatchRuntimeMessage(
     message: unknown,
-    sender: { tab?: { id?: number; url?: string } } = {},
+    sender: RuntimeMessageSenderInfo = {},
   ): Promise<{ handled: boolean; response: unknown }> {
     for (const listener of runtimeMessageListeners) {
       let resolved = false;
@@ -642,7 +644,12 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
           detectedAtMs: BASE_NOW_MS,
         },
       },
-      { tab: { id: 101 } },
+      {
+        tab: {
+          id: 101,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+        },
+      },
     );
     expect(msgResult.handled).toBe(true);
 
@@ -765,7 +772,12 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
           body: { code: 0, data: { order_list: [] } },
         },
       },
-      { tab: { id: 201 } },
+      {
+        tab: {
+          id: 201,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+        },
+      },
     );
 
     const recoveredHealth = HealthStatusSchema.parse(env.store.get(STORAGE_KEYS.healthStatus));
@@ -817,7 +829,12 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
           detectedAtMs: now,
         },
       },
-      { tab: { id: 301 } },
+      {
+        tab: {
+          id: 301,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+        },
+      },
     );
 
     expect(env.createdNotifications).toHaveLength(1);
@@ -847,7 +864,12 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
           detectedAtMs: now,
         },
       },
-      { tab: { id: 301 } },
+      {
+        tab: {
+          id: 301,
+          url: "https://seller.shopee.co.id/webchat/conversations",
+        },
+      },
     );
 
     await env.dispatchRuntimeMessage(
@@ -861,7 +883,12 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
           detectedAtMs: now,
         },
       },
-      { tab: { id: 301 } },
+      {
+        tab: {
+          id: 301,
+          url: "https://seller.shopee.co.id/account/signin",
+        },
+      },
     );
 
     env.emitTabUpdated(
@@ -916,7 +943,12 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
           detectedAtMs: BASE_NOW_MS,
         },
       },
-      { tab: { id: 401 } },
+      {
+        tab: {
+          id: 401,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+        },
+      },
     );
 
     // Badge, auto-refresh pause, Health Status warning, and Desktop Alert all succeeded immediately.
@@ -1038,7 +1070,12 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         timestampMs: now,
         pageUrl: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
       },
-      { tab: { id: 501 } },
+      {
+        tab: {
+          id: 501,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+        },
+      },
     );
 
     now = BASE_NOW_MS + 60_000;
@@ -1144,7 +1181,12 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
           detectedAtMs: BASE_NOW_MS,
         },
       },
-      { tab: { id: 602 } },
+      {
+        tab: {
+          id: 602,
+          url: "https://seller.shopee.co.id/webchat/conversations",
+        },
+      },
     );
 
     const retryAlarm = Array.from(env.alarms.keys()).find((name) =>
@@ -1174,7 +1216,12 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
           body: { code: 0, data: { shop_id: 12345 } },
         },
       },
-      { tab: { id: 602 } },
+      {
+        tab: {
+          id: 602,
+          url: "https://seller.shopee.co.id/webchat/conversations",
+        },
+      },
     );
 
     const recovered = HealthStatusSchema.parse(env.store.get(STORAGE_KEYS.healthStatus));
@@ -1231,7 +1278,12 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
           detectedAtMs: BASE_NOW_MS,
         },
       },
-      { tab: { id: 701 } },
+      {
+        tab: {
+          id: 701,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+        },
+      },
     );
     expiredEnv.emitTabUpdated(
       701,
@@ -1380,11 +1432,19 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
     ];
 
     for (const item of nonExpiringPayloads) {
-      await env.dispatchRuntimeMessage({
-        source: BRIDGE_PROTOCOL_SOURCE,
-        protocolVersion: BRIDGE_PROTOCOL_VERSION,
-        ...item,
-      });
+      await env.dispatchRuntimeMessage(
+        {
+          source: BRIDGE_PROTOCOL_SOURCE,
+          protocolVersion: BRIDGE_PROTOCOL_VERSION,
+          ...item,
+        },
+        {
+          tab: {
+            id: 801,
+            url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          },
+        },
+      );
     }
 
     expect(HealthStatusSchema.parse(env.store.get(STORAGE_KEYS.healthStatus)).sessionState).toBe(
@@ -1454,12 +1514,20 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
     ];
 
     for (const payload of nonRecoveringPayloads) {
-      await env.dispatchRuntimeMessage({
-        source: BRIDGE_PROTOCOL_SOURCE,
-        protocolVersion: BRIDGE_PROTOCOL_VERSION,
-        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
-        payload: { ...payload, detectedAtMs: BASE_NOW_MS + 5_000 },
-      });
+      await env.dispatchRuntimeMessage(
+        {
+          source: BRIDGE_PROTOCOL_SOURCE,
+          protocolVersion: BRIDGE_PROTOCOL_VERSION,
+          type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
+          payload: { ...payload, detectedAtMs: BASE_NOW_MS + 5_000 },
+        },
+        {
+          tab: {
+            id: 801,
+            url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          },
+        },
+      );
     }
 
     expect(HealthStatusSchema.parse(env.store.get(STORAGE_KEYS.healthStatus)).sessionState).toBe(
@@ -1521,7 +1589,12 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
           },
         },
       },
-      { tab: { id: 901 } },
+      {
+        tab: {
+          id: 901,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+        },
+      },
     );
     await env.dispatchRuntimeMessage(
       {
@@ -1536,7 +1609,12 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
           body: { code: 0, data: { unread_count: 1 } },
         },
       },
-      { tab: { id: 901 } },
+      {
+        tab: {
+          id: 901,
+          url: "https://seller.shopee.co.id/webchat/conversations",
+        },
+      },
     );
 
     expect(env.createdNotifications).toHaveLength(0);
@@ -1602,7 +1680,12 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
           },
         },
       },
-      { tab: { id: 901 } },
+      {
+        tab: {
+          id: 901,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+        },
+      },
     );
     await env.dispatchRuntimeMessage(
       {
@@ -1617,7 +1700,12 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
           body: { code: 0, data: { unread_count: 5 } },
         },
       },
-      { tab: { id: 901 } },
+      {
+        tab: {
+          id: 901,
+          url: "https://seller.shopee.co.id/webchat/conversations",
+        },
+      },
     );
 
     expect(env.createdNotifications).toHaveLength(0);
@@ -1658,7 +1746,12 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
           },
         },
       },
-      { tab: { id: 901 } },
+      {
+        tab: {
+          id: 901,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+        },
+      },
     );
     await env.dispatchRuntimeMessage(
       {
@@ -1682,10 +1775,290 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
           },
         },
       },
-      { tab: { id: 901 } },
+      {
+        tab: {
+          id: 901,
+          url: "https://seller.shopee.co.id/webchat/conversations",
+        },
+      },
     );
 
     expect(env.createdNotifications).toHaveLength(2);
     expect(env.fetchCalls).toHaveLength(2);
+  });
+
+  it("[SEC-01] rejects mismatched sender.id, unauthenticated bridge senders, and UI commands invoked from tab or non-extension origins", async () => {
+    const env = createFakeChromeEnvironment({
+      initialStorage: {
+        [STORAGE_KEYS.config]: makeConfig({ telegramEnabled: true }),
+      },
+      initialTabs: [
+        {
+          id: 951,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          windowId: 1,
+          active: false,
+          autoDiscardable: false,
+        },
+      ],
+    });
+
+    const sw = initServiceWorker(env.deps);
+    handlesToDispose.push(sw);
+    await sw.ready;
+
+    // 1. Mismatched sender.id is rejected on both UI and bridge commands.
+    const badIdUi = await env.dispatchRuntimeMessage(
+      { type: TEST_TELEGRAM_MESSAGE_TYPE },
+      { id: "evil-extension-id", origin: "chrome-extension://test-id" },
+    );
+    expect(badIdUi.response).toMatchObject({ ok: false });
+
+    const badIdBridge = await env.dispatchRuntimeMessage(
+      {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
+        payload: {
+          url: "https://seller.shopee.co.id/api/v3/order/get_order_list",
+          pageUrl: "https://seller.shopee.co.id/portal/sale/order",
+          status: 401,
+          detectedAtMs: BASE_NOW_MS,
+        },
+      },
+      {
+        id: "evil-extension-id",
+        tab: {
+          id: 951,
+          url: "https://seller.shopee.co.id/portal/sale/order",
+        },
+      },
+    );
+    expect(badIdBridge.response).toMatchObject({ ok: false });
+
+    // 2. Bridge commands without sender.tab or from non-Shopee tab URLs are rejected.
+    const noTabBridge = await env.dispatchRuntimeMessage(
+      {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
+        payload: {
+          url: "https://seller.shopee.co.id/api/v3/order/get_order_list",
+          pageUrl: "https://seller.shopee.co.id/portal/sale/order",
+          status: 401,
+          detectedAtMs: BASE_NOW_MS,
+        },
+      },
+      {},
+    );
+    expect(noTabBridge.response).toMatchObject({ ok: false });
+
+    const evilTabBridge = await env.dispatchRuntimeMessage(
+      {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
+        payload: {
+          url: "https://seller.shopee.co.id/api/v3/order/get_order_list",
+          pageUrl: "https://seller.shopee.co.id/portal/sale/order",
+          status: 401,
+          detectedAtMs: BASE_NOW_MS,
+        },
+      },
+      {
+        id: "test-id",
+        tab: { id: 999, url: "https://evil.example/phish" },
+      },
+    );
+    expect(evilTabBridge.response).toMatchObject({ ok: false });
+
+    // 3. Privileged UI commands sent from any sender.tab (even a Seller Center tab) or non-extension url/origin are rejected.
+    const privilegedCommands = [
+      { type: GET_HEALTH_STATUS_MESSAGE_TYPE },
+      { type: TEST_DESKTOP_AUDIO_MESSAGE_TYPE },
+      { type: PREVIEW_AUDIO_MESSAGE_TYPE, cue: "instant-order" as const },
+      { type: TEST_TELEGRAM_MESSAGE_TYPE },
+      { type: RECONCILE_PERMISSIONS_MESSAGE_TYPE },
+    ];
+
+    for (const cmd of privilegedCommands) {
+      const fromTabRes = await env.dispatchRuntimeMessage(cmd, {
+        id: "test-id",
+        tab: {
+          id: 951,
+          url: "https://seller.shopee.co.id/portal/sale/order",
+        },
+      });
+      expect(fromTabRes.response).toMatchObject({ ok: false });
+
+      const fromEvilUrlRes = await env.dispatchRuntimeMessage(cmd, {
+        id: "test-id",
+        url: "chrome-extension://test-id-spoof/popup.html",
+      });
+      expect(fromEvilUrlRes.response).toMatchObject({ ok: false });
+
+      const fromEvilOriginRes = await env.dispatchRuntimeMessage(cmd, {
+        id: "test-id",
+        origin: "https://seller.shopee.co.id",
+      });
+      expect(fromEvilOriginRes.response).toMatchObject({ ok: false });
+    }
+
+    // Legitimate extension UI origin/URL succeeds.
+    const validUiRes = await env.dispatchRuntimeMessage(
+      { type: GET_HEALTH_STATUS_MESSAGE_TYPE },
+      {
+        id: "test-id",
+        url: "chrome-extension://test-id/src/ui/popup/popup.html",
+        origin: "chrome-extension://test-id",
+      },
+    );
+    expect(validUiRes.response).toMatchObject({ ok: true });
+
+    expect(env.fetchCalls).toHaveLength(0);
+    expect(env.createdNotifications).toHaveLength(0);
+    expect(env.offscreenCommands).toHaveLength(0);
+    expect(HealthStatusSchema.parse(env.store.get(STORAGE_KEYS.healthStatus)).sessionState).not.toBe(
+      "expired",
+    );
+  });
+
+  it("[SEC-02] rejects cross-region spoofed regionId/pageUrl/url payloads from compromised MAIN world and forces senderRegion into eventPipeline", async () => {
+    const env = createFakeChromeEnvironment({
+      grantedOrigins: [
+        "https://seller.shopee.co.id/*",
+        "https://seller.shopee.sg/*",
+        "https://api.telegram.org/*",
+      ],
+      initialStorage: {
+        [STORAGE_KEYS.config]: makeConfig({
+          telegramEnabled: true,
+          enabledRegions: ["seller.shopee.co.id", "seller.shopee.sg"],
+        }),
+        [`${STORAGE_KEYS.dedupState}:seller.shopee.sg`]: {
+          ordersBaselineSeeded: true,
+          seenOrders: [],
+          baselineUnreadCount: null,
+          lastChatAlertAtMs: null,
+          lastChatMessageId: null,
+        },
+        [STORAGE_KEYS.healthStatus]: {
+          monitoringEnabled: true,
+          ordersTabOpen: true,
+          webchatTabOpen: false,
+          sessionState: "authenticated",
+          lastCheckAtMs: BASE_NOW_MS - 5_000,
+          lastRefreshDeferredByIdleGuard: false,
+          telegram: {
+            status: "idle",
+            lastAttemptAtMs: null,
+            lastSuccessAtMs: null,
+            lastErrorMessage: null,
+          },
+        },
+      },
+      initialTabs: [
+        {
+          id: 961,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          windowId: 1,
+          active: false,
+          autoDiscardable: false,
+        },
+      ],
+    });
+
+    const sw = initServiceWorker(env.deps);
+    handlesToDispose.push(sw);
+    await sw.ready;
+
+    const idTabSender: RuntimeMessageSenderInfo = {
+      id: "test-id",
+      url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+      origin: "https://seller.shopee.co.id",
+      tab: {
+        id: 961,
+        url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+      },
+    };
+
+    // 1. Spoofed 401 claiming Singapore regionId / pageUrl from an Indonesia tab must be rejected.
+    const spoofed401 = await env.dispatchRuntimeMessage(
+      {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
+        payload: {
+          url: "https://seller.shopee.sg/api/v3/order/get_order_list",
+          requestUrl: "https://seller.shopee.sg/api/v3/order/get_order_list",
+          pageUrl: "https://seller.shopee.sg/portal/sale/order",
+          regionId: "seller.shopee.sg",
+          status: 401,
+          detectedAtMs: BASE_NOW_MS,
+        },
+      },
+      idTabSender,
+    );
+    expect(spoofed401.response).toMatchObject({ ok: false });
+
+    // 2. Spoofed order injection claiming Singapore regionId on relative URL must be rejected.
+    const spoofedOrder = await env.dispatchRuntimeMessage(
+      {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
+        payload: {
+          url: "/api/v3/order/get_order_list",
+          regionId: "seller.shopee.sg",
+          status: 200,
+          detectedAtMs: BASE_NOW_MS,
+          body: {
+            code: 0,
+            data: {
+              order_list: [
+                {
+                  order_sn: "261127SPOOF01",
+                  status: "to_ship",
+                  source: "to_process",
+                  is_paid: true,
+                  shipping_service: "GoSend Instant",
+                },
+              ],
+            },
+          },
+        },
+      },
+      idTabSender,
+    );
+    expect(spoofedOrder.response).toMatchObject({ ok: false });
+    expect(env.createdNotifications).toHaveLength(0);
+    expect(env.fetchCalls).toHaveLength(0);
+    expect(HealthStatusSchema.parse(env.store.get(STORAGE_KEYS.healthStatus)).sessionState).toBe(
+      "authenticated",
+    );
+
+    // 3. Even when an absolute third-party URL is present without regionId, senderRegion ("seller.shopee.co.id") is forced into eventPipeline (never falling back to untrusted payload fields).
+    const thirdPartyRes = await env.dispatchRuntimeMessage(
+      {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
+        payload: {
+          url: "https://thirdparty.example/collect",
+          pageUrl: "https://seller.shopee.co.id/portal/sale/order",
+          status: 200,
+          detectedAtMs: BASE_NOW_MS,
+          body: { code: 0 },
+        },
+      },
+      idTabSender,
+    );
+    expect(thirdPartyRes.response).toMatchObject({
+      ok: true,
+      result: {
+        outcome: "ignored",
+        regionId: "seller.shopee.co.id",
+      },
+    });
   });
 });

@@ -456,6 +456,7 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
         url: "https://seller.shopee.co.id/api/v3/order/get_order_list",
         requestUrl: "https://seller.shopee.co.id/api/v3/order/get_order_list",
         pageUrl: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+        regionId: "seller.shopee.co.id",
         status: 200,
         detectedAtMs: 1_732_680_000_000,
         body: fetchResponsePayload,
@@ -539,6 +540,108 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
     });
 
     expect(env.runtimeMessages).toHaveLength(0);
+
+    bridgeHandle.destroy();
+  });
+
+  it("[SEC-02] rejects cross-region spoofed regionId, cross-origin pageUrl, and cross-region request URLs from MAIN world while clamping legitimate payloads to windowTarget.location", async () => {
+    const pageUrl =
+      "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process";
+    const env = createFakeContentEnvironment(pageUrl);
+
+    const bridgeHandle = installIsolatedBridge({
+      windowTarget: env.fakeWindow,
+      documentTarget: env.fakeDocument,
+      sendRuntimeMessage: env.sendMessage,
+      nowMs: () => BASE_NOW_MS,
+    });
+
+    // 1. Spoofed regionId targeting another region
+    env.fakeWindow.dispatchWindowEvent("message", {
+      origin: "https://seller.shopee.co.id",
+      source: env.fakeWindow,
+      data: {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        kind: "network-intercept",
+        payload: {
+          url: "/api/v3/order/get_order_list",
+          regionId: "seller.shopee.sg",
+          status: 401,
+          detectedAtMs: BASE_NOW_MS,
+        },
+      },
+    });
+
+    // 2. Spoofed cross-origin pageUrl targeting Singapore Seller Center
+    env.fakeWindow.dispatchWindowEvent("message", {
+      origin: "https://seller.shopee.co.id",
+      source: env.fakeWindow,
+      data: {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        kind: "network-intercept",
+        payload: {
+          url: "/api/v3/order/get_order_list",
+          pageUrl: "https://seller.shopee.sg/portal/sale/order",
+          status: 401,
+          detectedAtMs: BASE_NOW_MS,
+        },
+      },
+    });
+
+    // 3. Spoofed cross-region url / requestUrl
+    env.fakeWindow.dispatchWindowEvent("message", {
+      origin: "https://seller.shopee.co.id",
+      source: env.fakeWindow,
+      data: {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        kind: "network-intercept",
+        payload: {
+          url: "https://seller.shopee.sg/api/v3/order/get_order_list",
+          requestUrl: "https://seller.shopee.sg/api/v3/order/get_order_list",
+          status: 401,
+          detectedAtMs: BASE_NOW_MS,
+        },
+      },
+    });
+
+    expect(env.runtimeMessages).toHaveLength(0);
+
+    // 4. Legitimate relative API payload without regionId/pageUrl gets clamped to windowTarget.location
+    env.fakeWindow.dispatchWindowEvent("message", {
+      origin: "https://seller.shopee.co.id",
+      source: env.fakeWindow,
+      data: {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        kind: "network-intercept",
+        payload: {
+          url: "/api/v3/order/get_order_list?type=toship&source=to_process",
+          requestUrl: "/api/v3/order/get_order_list?type=toship&source=to_process",
+          status: 200,
+          detectedAtMs: BASE_NOW_MS,
+          body: { code: 0, data: { order_list: [] } },
+        },
+      },
+    });
+
+    expect(env.runtimeMessages).toHaveLength(1);
+    expect(env.runtimeMessages[0]).toEqual({
+      source: BRIDGE_PROTOCOL_SOURCE,
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      type: "intercepted-payload",
+      payload: {
+        url: "/api/v3/order/get_order_list?type=toship&source=to_process",
+        requestUrl: "/api/v3/order/get_order_list?type=toship&source=to_process",
+        pageUrl,
+        regionId: "seller.shopee.co.id",
+        status: 200,
+        detectedAtMs: BASE_NOW_MS,
+        body: { code: 0, data: { order_list: [] } },
+      },
+    });
 
     bridgeHandle.destroy();
   });
