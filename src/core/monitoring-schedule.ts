@@ -17,6 +17,7 @@ export interface MonitoringScheduleConfig {
   readonly instantScheduleStartTime: string;
   readonly instantScheduleEndTime: string;
   readonly sameDayEnabled: boolean;
+  readonly sameDayScheduleEnabled: boolean;
   readonly sameDayScheduleDays: readonly number[];
   readonly sameDayStartTime: string;
   readonly sameDayEndTime: string;
@@ -268,7 +269,7 @@ export function evaluateMonitoringSchedule(
 
   const sameDay = evaluateTierSchedule(
     config.sameDayEnabled,
-    true,
+    config.sameDayScheduleEnabled,
     {
       days: config.sameDayScheduleDays,
       startTime: config.sameDayStartTime,

@@ -1366,6 +1366,7 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
       instantScheduleStartTime: "08:00",
       instantScheduleEndTime: "17:00",
       sameDayEnabled: true,
+      sameDayScheduleEnabled: true,
       sameDayStartTime: "13:30",
       sameDayEndTime: "14:00",
       refreshIntervalSeconds: 60,
@@ -1471,6 +1472,23 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
     expect(await fakeAlarms.api.getAll()).toHaveLength(0);
     expect(evalBothDisabled.healthStatus.tierSchedules.instant.mode).toBe("disabled");
     expect(evalBothDisabled.healthStatus.tierSchedules.sameDay.mode).toBe("disabled");
+
+    // 5. Same Day 24/7 default (sameDayScheduleEnabled: false) keeps auto-refresh active outside 13:30-14:00 even when Instant is outside-window
+    currentNowMs = localTimeMs(27, 17, 30);
+    await fakeStorage.area.set({
+      [STORAGE_KEYS.config]: {
+        ...initialConfig,
+        sameDayEnabled: true,
+        sameDayScheduleEnabled: false,
+      },
+    });
+    const evalSameDayAlwaysOn = await coordinator.registerAndSchedule();
+    expect(evalSameDayAlwaysOn.anyTierActive).toBe(true);
+    expect(evalSameDayAlwaysOn.scheduledAlarmName).toBe("orders-refresh:12");
+    expect(evalSameDayAlwaysOn.scheduledBoundaryAlarmName).toBeNull();
+    expect(evalSameDayAlwaysOn.healthStatus.tierSchedules.instant.active).toBe(false);
+    expect(evalSameDayAlwaysOn.healthStatus.tierSchedules.sameDay.mode).toBe("always-on");
+    expect(evalSameDayAlwaysOn.healthStatus.tierSchedules.sameDay.active).toBe(true);
   });
 
   it("[HYB-05] wakes promptly via schedule-boundary alarm when Same Day Window opens, reloads tab immediately, and schedules jittered refresh cycle", async () => {
@@ -1483,6 +1501,7 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
       [STORAGE_KEYS.config]: makeMonitoringConfig({
         instantOrderEnabled: false,
         sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
         sameDayStartTime: "13:30",
         sameDayEndTime: "14:00",
         refreshIntervalSeconds: 60,
@@ -1568,6 +1587,7 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
       [STORAGE_KEYS.config]: makeMonitoringConfig({
         instantOrderEnabled: false,
         sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
         sameDayStartTime: "13:30",
         sameDayEndTime: "14:00",
         idleGuardSeconds: 30,
@@ -1664,6 +1684,7 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
       [STORAGE_KEYS.config]: makeMonitoringConfig({
         instantOrderEnabled: false,
         sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
         sameDayStartTime: "13:30",
         sameDayEndTime: "14:00",
         refreshIntervalSeconds: 60,
@@ -1751,6 +1772,7 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
       [STORAGE_KEYS.config]: makeMonitoringConfig({
         instantOrderEnabled: false,
         sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
         sameDayStartTime: "13:30",
         sameDayEndTime: "14:00",
         refreshIntervalSeconds: 60,
@@ -1815,6 +1837,7 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
       [STORAGE_KEYS.config]: makeMonitoringConfig({
         instantOrderEnabled: false,
         sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
         sameDayStartTime: "13:30",
         sameDayEndTime: "14:00",
       }),
@@ -1864,6 +1887,7 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
         monitoringEnabled: false,
         instantOrderEnabled: false,
         sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
         sameDayStartTime: "13:30",
         sameDayEndTime: "14:00",
       }),
@@ -1885,6 +1909,7 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
       [STORAGE_KEYS.config]: makeMonitoringConfig({
         instantOrderEnabled: false,
         sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
         sameDayStartTime: "13:30",
         sameDayEndTime: "14:00",
       }),

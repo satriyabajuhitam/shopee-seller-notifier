@@ -933,6 +933,7 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
       [STORAGE_KEYS.config]: makeConfig({
         instantOrderEnabled: false,
         sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
         sameDayScheduleDays: [0, 1, 2, 3, 4, 5, 6],
         sameDayStartTime: "13:30",
         sameDayEndTime: "14:00",
@@ -1031,6 +1032,7 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
         [STORAGE_KEYS.config]: makeConfig({
           instantOrderEnabled: false,
           sameDayEnabled: true,
+          sameDayScheduleEnabled: true,
           sameDayStartTime: "13:30",
           sameDayEndTime: "14:00",
         }),
@@ -1098,6 +1100,7 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
         instantOrderEnabled: true,
         instantScheduleEnabled: false,
         sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
         sameDayStartTime: "13:30",
         sameDayEndTime: "14:00",
       }),
@@ -1157,6 +1160,7 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
         [STORAGE_KEYS.config]: makeConfig({
           instantOrderEnabled: false,
           sameDayEnabled: true,
+          sameDayScheduleEnabled: true,
           sameDayStartTime: "13:30",
           sameDayEndTime: "14:00",
         }),
@@ -1207,6 +1211,7 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
       [STORAGE_KEYS.config]: makeConfig({
         instantOrderEnabled: false,
         sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
         sameDayScheduleDays: [0, 1, 2, 3, 4, 5, 6],
         sameDayStartTime: "23:30",
         sameDayEndTime: "00:30",
@@ -1274,6 +1279,7 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
         [STORAGE_KEYS.config]: makeConfig({
           instantOrderEnabled: false,
           sameDayEnabled: true,
+          sameDayScheduleEnabled: true,
           sameDayStartTime: "13:30",
           sameDayEndTime: "14:00",
         }),
@@ -1329,6 +1335,7 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
         instantOrderEnabled: true,
         instantScheduleEnabled: false,
         sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
         sameDayStartTime: "13:30",
         sameDayEndTime: "14:00",
         instantOrderVolume: 90,
@@ -1400,6 +1407,7 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
         instantScheduleStartTime: "08:00",
         instantScheduleEndTime: "17:00",
         sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
         sameDayStartTime: "13:30",
         sameDayEndTime: "14:00",
       }),
@@ -1453,6 +1461,7 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
         instantScheduleStartTime: "08:00",
         instantScheduleEndTime: "17:00",
         sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
         sameDayStartTime: "13:30",
         sameDayEndTime: "14:00",
       }),
@@ -1490,6 +1499,7 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
           instantOrderEnabled: true,
           instantScheduleEnabled: false,
           sameDayEnabled: true,
+          sameDayScheduleEnabled: true,
           sameDayStartTime: "13:30",
           sameDayEndTime: "14:00",
         }),
@@ -1541,6 +1551,7 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
           instantOrderEnabled: true,
           instantScheduleEnabled: false,
           sameDayEnabled: true,
+          sameDayScheduleEnabled: true,
           sameDayStartTime: "13:30",
           sameDayEndTime: "14:00",
         }),
@@ -1584,5 +1595,48 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
     expect(channels.desktopSameDayOrderBatches).toHaveLength(1);
     expect(channels.audioRequests).toHaveLength(2);
     expect(channels.telegramPlans).toHaveLength(2);
+  });
+
+  it("[SD-DEDUP-01] alerts unprocessed Same Day Orders 24/7 outside 13:30-14:00 when sameDayScheduleEnabled is false (default) while deduplicating per local calendar day", async () => {
+    const now = localTimeMs(2026, 11, 27, 10, 0);
+    const fakeStorage = createFakeStorage({
+      [STORAGE_KEYS.config]: makeConfig({
+        instantOrderEnabled: false,
+        sameDayEnabled: true,
+        sameDayScheduleEnabled: false,
+        sameDayStartTime: "13:30",
+        sameDayEndTime: "14:00",
+      }),
+    });
+    const channels = createFakeChannels();
+
+    const pipeline = createEventPipeline({
+      storage: fakeStorage.adapter,
+      notifications: channels.notifications,
+      audio: channels.audio,
+      telegram: channels.telegram,
+      nowMs: () => now,
+    });
+
+    const first = await pipeline.ingestInterceptedPayload(
+      makeOrderEnvelope([{ order_sn: "261127SD247A", shipping_service: "SPX Same Day" }], {
+        detectedAtMs: now,
+      }),
+    );
+    expect(first.outcome).toBe("processed");
+    expect(first.alertedSameDayOrders.map((o) => o.orderSn)).toEqual(["261127SD247A"]);
+    expect(channels.desktopSameDayOrderBatches).toHaveLength(1);
+
+    const repeat = await pipeline.ingestInterceptedPayload(
+      makeOrderEnvelope([{ order_sn: "261127SD247A", shipping_service: "SPX Same Day" }], {
+        detectedAtMs: now + 60_000,
+      }),
+    );
+    expect(repeat.alertedSameDayOrders).toEqual([]);
+    expect(channels.desktopSameDayOrderBatches).toHaveLength(1);
+
+    const health = HealthStatusSchema.parse(fakeStorage.store.get(STORAGE_KEYS.healthStatus));
+    expect(health.tierSchedules.sameDay.mode).toBe("always-on");
+    expect(health.tierSchedules.sameDay.active).toBe(true);
   });
 });

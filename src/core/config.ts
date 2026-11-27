@@ -135,6 +135,13 @@ export function parseConfigWithRecovery(
       defaults.sameDayEnabled,
       recoveredFields,
     ),
+    sameDayScheduleEnabled: recoverField(
+      raw,
+      "sameDayScheduleEnabled",
+      ExtensionConfigShape.sameDayScheduleEnabled,
+      defaults.sameDayScheduleEnabled,
+      recoveredFields,
+    ),
     sameDayScheduleDays: recoverField(
       raw,
       "sameDayScheduleDays",

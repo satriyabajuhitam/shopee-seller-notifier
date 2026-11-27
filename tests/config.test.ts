@@ -77,6 +77,7 @@ describe("Configuration Contracts, Storage Isolation & Seller Region Permissions
       instantScheduleStartTime: "08:00",
       instantScheduleEndTime: "17:00",
       sameDayEnabled: true,
+      sameDayScheduleEnabled: false,
       sameDayScheduleDays: [0, 1, 2, 3, 4, 5, 6],
       sameDayStartTime: "13:30",
       sameDayEndTime: "14:00",
@@ -105,8 +106,8 @@ describe("Configuration Contracts, Storage Isolation & Seller Region Permissions
       },
       sameDay: {
         enabled: true,
-        active: false,
-        mode: "outside-window",
+        active: true,
+        mode: "always-on",
         startTime: "13:30",
         endTime: "14:00",
         nextBoundaryMs: null,
@@ -553,6 +554,7 @@ describe("Configuration Contracts, Storage Isolation & Seller Region Permissions
     expect(recoveryResult.config.telegramChatId).toBe(validChatId);
     expect(recoveryResult.config.refreshIntervalSeconds).toBe(45);
     expect(recoveryResult.config.sameDayEnabled).toBe(true);
+    expect(recoveryResult.config.sameDayScheduleEnabled).toBe(false);
     expect(recoveryResult.config.sameDayStartTime).toBe("13:30");
     expect(recoveryResult.config.sameDayEndTime).toBe("14:00");
     expect(recoveryResult.config.instantScheduleEnabled).toBe(false);
@@ -680,6 +682,19 @@ describe("Configuration Contracts, Storage Isolation & Seller Region Permissions
     if (normalizedDays.ok) {
       expect(normalizedDays.config.instantScheduleDays).toEqual([1, 5]);
     }
+
+    // Valid sameDayScheduleEnabled boolean updates cleanly and rejects non-booleans
+    const enableSameDayCustom = validateConfigUpdate({ sameDayScheduleEnabled: true });
+    expect(enableSameDayCustom.ok).toBe(true);
+    if (enableSameDayCustom.ok) {
+      expect(enableSameDayCustom.config.sameDayScheduleEnabled).toBe(true);
+    }
+
+    const invalidSameDayScheduleFlag = validateConfigUpdate({ sameDayScheduleEnabled: "yes" });
+    expect(invalidSameDayScheduleFlag.ok).toBe(false);
+    if (!invalidSameDayScheduleFlag.ok) {
+      expect(invalidSameDayScheduleFlag.errors.sameDayScheduleEnabled).toBeTruthy();
+    }
   });
 
   it("[ERR-SCHED-02] recovers corrupted schedule fields independently without wiping valid Telegram credentials", async () => {
@@ -734,6 +749,18 @@ describe("Configuration Contracts, Storage Isolation & Seller Region Permissions
     expect(collisionRecovery.recoveredFields).toEqual(
       expect.arrayContaining(["sameDayEndTime", "sameDayStartTime"]),
     );
+
+    // Corrupted sameDayScheduleEnabled recovers cleanly to false
+    const corruptedSameDayToggle = parseConfigWithRecovery({
+      telegramEnabled: true,
+      telegramBotToken: validToken,
+      telegramChatId: validChatId,
+      sameDayScheduleEnabled: "invalid-bool",
+    });
+    expect(corruptedSameDayToggle.config.sameDayScheduleEnabled).toBe(false);
+    expect(corruptedSameDayToggle.recoveredFields).toEqual(["sameDayScheduleEnabled"]);
+    expect(corruptedSameDayToggle.config.telegramBotToken).toBe(validToken);
+    expect(corruptedSameDayToggle.config.telegramChatId).toBe(validChatId);
   });
 
   it("validates SameDayOrderEventSchema inside MonitoredEventSchema discriminated union", () => {

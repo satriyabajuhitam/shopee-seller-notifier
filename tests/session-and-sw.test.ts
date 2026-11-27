@@ -2074,6 +2074,7 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         [STORAGE_KEYS.config]: makeConfig({
           instantOrderEnabled: false,
           sameDayEnabled: true,
+          sameDayScheduleEnabled: true,
           sameDayScheduleDays: [0, 1, 2, 3, 4, 5, 6],
           sameDayStartTime: "13:30",
           sameDayEndTime: "14:00",
@@ -2251,6 +2252,7 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         [STORAGE_KEYS.config]: makeConfig({
           instantOrderEnabled: false,
           sameDayEnabled: true,
+          sameDayScheduleEnabled: true,
           sameDayScheduleDays: [0, 1, 2, 3, 4, 5, 6],
           sameDayStartTime: "13:30",
           sameDayEndTime: "14:00",
@@ -2280,6 +2282,7 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
       [STORAGE_KEYS.config]: makeConfig({
         instantOrderEnabled: false,
         sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
         sameDayScheduleDays: [0, 1, 2, 3, 4, 5, 6],
         sameDayStartTime: "13:45",
         sameDayEndTime: "14:15",
@@ -2295,5 +2298,80 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
     const health = HealthStatusSchema.parse(env.store.get(STORAGE_KEYS.healthStatus));
     expect(health.tierSchedules.sameDay.startTime).toBe("13:45");
     expect(health.tierSchedules.sameDay.active).toBe(false);
+  });
+
+  it("[HYB-04] keeps Orders refresh alarm active 24/7 and dispatches Same Day alerts outside 13:30-14:00 when sameDayScheduleEnabled is false", async () => {
+    const now = localTimeMs(2026, 11, 27, 9, 15);
+    const env = createFakeChromeEnvironment({
+      nowMs: () => now,
+      initialStorage: {
+        [STORAGE_KEYS.config]: makeConfig({
+          instantOrderEnabled: false,
+          sameDayEnabled: true,
+          sameDayScheduleEnabled: false,
+          sameDayStartTime: "13:30",
+          sameDayEndTime: "14:00",
+          telegramEnabled: false,
+        }),
+      },
+      initialTabs: [
+        {
+          id: 996,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          windowId: 1,
+          active: false,
+          autoDiscardable: true,
+        },
+      ],
+    });
+
+    const sw = initServiceWorker(env.deps);
+    handlesToDispose.push(sw);
+    await sw.ready;
+
+    expect(env.alarms.has("orders-refresh:996")).toBe(true);
+    expect(env.alarms.has(SCHEDULE_BOUNDARY_ALARM_NAME)).toBe(false);
+
+    const health = HealthStatusSchema.parse(env.store.get(STORAGE_KEYS.healthStatus));
+    expect(health.tierSchedules.instant.mode).toBe("disabled");
+    expect(health.tierSchedules.sameDay.mode).toBe("always-on");
+    expect(health.tierSchedules.sameDay.active).toBe(true);
+
+    await env.dispatchRuntimeMessage(
+      {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
+        payload: {
+          url: "https://seller.shopee.co.id/api/v3/order/get_order_list?type=toship&source=to_process",
+          pageUrl: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          status: 200,
+          detectedAtMs: now,
+          body: {
+            code: 0,
+            data: {
+              order_list: [
+                {
+                  order_sn: "261127SW247SD",
+                  status: "to_ship",
+                  source: "to_process",
+                  is_paid: true,
+                  shipping_service: "GoSend Same Day",
+                },
+              ],
+            },
+          },
+        },
+      },
+      {
+        tab: {
+          id: 996,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+        },
+      },
+    );
+
+    expect(env.createdNotifications).toHaveLength(1);
+    expect(env.createdNotifications[0]?.title).toContain("PESANAN SAME DAY");
   });
 });

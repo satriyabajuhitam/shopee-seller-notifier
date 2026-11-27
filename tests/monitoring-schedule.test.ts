@@ -28,6 +28,7 @@ function buildScheduleConfig(
     instantScheduleStartTime: "08:00",
     instantScheduleEndTime: "17:00",
     sameDayEnabled: true,
+    sameDayScheduleEnabled: false,
     sameDayScheduleDays: [0, 1, 2, 3, 4, 5, 6],
     sameDayStartTime: "13:30",
     sameDayEndTime: "14:00",
@@ -43,6 +44,7 @@ describe("Monitoring Schedule Engine", () => {
       instantScheduleStartTime: "08:00",
       instantScheduleEndTime: "17:00",
       sameDayEnabled: true,
+      sameDayScheduleEnabled: true,
       sameDayScheduleDays: [0, 1, 2, 3, 4, 5, 6],
       sameDayStartTime: "13:30",
       sameDayEndTime: "14:00",
@@ -126,36 +128,48 @@ describe("Monitoring Schedule Engine", () => {
     expect(isWithinScheduleWindow(localTs(2026, 11, 30, 0, 30), sunNight)).toBe(false);
   });
 
-  it("[EDGE-SCHED-01] treats instantScheduleEnabled: false as 24/7 active regardless of start and end timestamps", () => {
+  it("[EDGE-SCHED-01] treats instantScheduleEnabled: false and sameDayScheduleEnabled: false as 24/7 active regardless of start and end timestamps", () => {
     const config = buildScheduleConfig({
       instantOrderEnabled: true,
       instantScheduleEnabled: false,
       instantScheduleDays: [1], // Monday only if schedule were enabled
       instantScheduleStartTime: "08:00",
       instantScheduleEndTime: "17:00",
-      sameDayEnabled: false,
+      sameDayEnabled: true,
+      sameDayScheduleEnabled: false,
+      sameDayScheduleDays: [1], // Monday only if schedule were enabled
+      sameDayStartTime: "13:30",
+      sameDayEndTime: "14:00",
     });
 
-    // Sunday 03:00 local time
+    // Sunday 03:00 local time -> both tiers 24/7 active regardless of window timestamps
     const sun0300 = evaluateMonitoringSchedule(config, localTs(2026, 11, 29, 3, 0));
     expect(sun0300.instantActive).toBe(true);
+    expect(sun0300.sameDayActive).toBe(true);
     expect(sun0300.anyTierActive).toBe(true);
     expect(sun0300.instant.mode).toBe("always-on");
     expect(sun0300.instant.nextBoundaryMs).toBeNull();
+    expect(sun0300.sameDay.mode).toBe("always-on");
+    expect(sun0300.sameDay.nextBoundaryMs).toBeNull();
+    expect(sun0300.nextBoundaryMs).toBeNull();
 
-    // When instantOrderEnabled is false, tier is disabled even if instantScheduleEnabled is false
+    // When instantOrderEnabled or sameDayEnabled is false, tier is disabled even if *ScheduleEnabled is false
     const disabled = evaluateMonitoringSchedule(
-      { ...config, instantOrderEnabled: false },
+      { ...config, instantOrderEnabled: false, sameDayEnabled: false },
       localTs(2026, 11, 29, 3, 0),
     );
     expect(disabled.instantActive).toBe(false);
     expect(disabled.instant.mode).toBe("disabled");
+    expect(disabled.sameDayActive).toBe(false);
+    expect(disabled.sameDay.mode).toBe("disabled");
+    expect(disabled.anyTierActive).toBe(false);
   });
 
   it("[EDGE-SCHED-02] computes the exact next local schedule boundary wakeup timestamp across weekday gaps and next-week wraps", () => {
     const config = buildScheduleConfig({
       instantOrderEnabled: false,
       sameDayEnabled: true,
+      sameDayScheduleEnabled: true,
       sameDayScheduleDays: [1, 3, 5], // Mon, Wed, Fri
       sameDayStartTime: "13:30",
       sameDayEndTime: "14:00",
@@ -169,6 +183,7 @@ describe("Monitoring Schedule Engine", () => {
     const mondayOnly = buildScheduleConfig({
       instantOrderEnabled: false,
       sameDayEnabled: true,
+      sameDayScheduleEnabled: true,
       sameDayScheduleDays: [1],
       sameDayStartTime: "13:30",
       sameDayEndTime: "14:00",
@@ -185,6 +200,7 @@ describe("Monitoring Schedule Engine", () => {
       instantScheduleStartTime: "08:00",
       instantScheduleEndTime: "17:00",
       sameDayEnabled: true,
+      sameDayScheduleEnabled: true,
       sameDayScheduleDays: [0, 1, 2, 3, 4, 5, 6],
       sameDayStartTime: "13:30",
       sameDayEndTime: "14:00",
@@ -314,6 +330,7 @@ describe("Monitoring Schedule Engine", () => {
       instantScheduleStartTime: "08:00",
       instantScheduleEndTime: "17:00",
       sameDayEnabled: true,
+      sameDayScheduleEnabled: true,
       sameDayScheduleDays: [1],
       sameDayStartTime: "13:30",
       sameDayEndTime: "14:00",
@@ -327,6 +344,7 @@ describe("Monitoring Schedule Engine", () => {
       instantOrderEnabled: true,
       instantScheduleEnabled: false,
       sameDayEnabled: true,
+      sameDayScheduleEnabled: true,
       sameDayScheduleDays: [1],
       sameDayStartTime: "13:30",
       sameDayEndTime: "14:00",
@@ -335,5 +353,55 @@ describe("Monitoring Schedule Engine", () => {
       localTs(2026, 11, 30, 13, 30),
     );
     expect(computeNextScheduleBoundaryMs(alwaysOnPlusSameDay, Number.NaN)).toBeNull();
+
+    // Instant 24/7 + Same Day 24/7 -> null (no finite schedule boundary)
+    const bothAlwaysOn = buildScheduleConfig({
+      instantOrderEnabled: true,
+      instantScheduleEnabled: false,
+      sameDayEnabled: true,
+      sameDayScheduleEnabled: false,
+    });
+    expect(computeNextScheduleBoundaryMs(bothAlwaysOn, localTs(2026, 11, 30, 10, 15))).toBeNull();
+
+    // Instant scheduled (outside window) + Same Day 24/7 -> Instant's next boundary only, anyTierActive true
+    const instantScheduledSameDayAlwaysOn = buildScheduleConfig({
+      instantOrderEnabled: true,
+      instantScheduleEnabled: true,
+      instantScheduleDays: [1],
+      instantScheduleStartTime: "08:00",
+      instantScheduleEndTime: "17:00",
+      sameDayEnabled: true,
+      sameDayScheduleEnabled: false,
+      sameDayScheduleDays: [1],
+      sameDayStartTime: "13:30",
+      sameDayEndTime: "14:00",
+    });
+    const asymEval = evaluateMonitoringSchedule(
+      instantScheduledSameDayAlwaysOn,
+      localTs(2026, 11, 30, 18, 0),
+    );
+    expect(asymEval.instantActive).toBe(false);
+    expect(asymEval.sameDayActive).toBe(true);
+    expect(asymEval.anyTierActive).toBe(true);
+    expect(asymEval.sameDay.mode).toBe("always-on");
+    expect(asymEval.sameDay.nextBoundaryMs).toBeNull();
+    expect(asymEval.instant.nextBoundaryMs).toBe(localTs(2026, 12, 7, 8, 0));
+    expect(asymEval.nextBoundaryMs).toBe(localTs(2026, 12, 7, 8, 0));
+
+    // Instant disabled + Same Day 24/7 -> always-on Same Day, null boundary
+    const instantDisabledSameDayAlwaysOn = buildScheduleConfig({
+      instantOrderEnabled: false,
+      sameDayEnabled: true,
+      sameDayScheduleEnabled: false,
+    });
+    const sdOnlyEval = evaluateMonitoringSchedule(
+      instantDisabledSameDayAlwaysOn,
+      localTs(2026, 11, 30, 3, 0),
+    );
+    expect(sdOnlyEval.instant.mode).toBe("disabled");
+    expect(sdOnlyEval.sameDay.mode).toBe("always-on");
+    expect(sdOnlyEval.sameDayActive).toBe(true);
+    expect(sdOnlyEval.anyTierActive).toBe(true);
+    expect(sdOnlyEval.nextBoundaryMs).toBeNull();
   });
 });
