@@ -1,0 +1,8 @@
+# Local Markdown issue tracker & scratch workspace
+.scratch/
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
