@@ -1,6 +1,10 @@
 # Local Markdown issue tracker & scratch workspace
 .scratch/
 
+# Dependencies & build output
+node_modules/
+dist/
+
 # OS & editor artifacts
 .DS_Store
 Thumbs.db
