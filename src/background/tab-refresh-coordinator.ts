@@ -22,8 +22,11 @@ import {
   type ExtensionConfig,
   type HealthStatus,
 } from "../core/contracts.js";
+import { evaluateMonitoringSchedule } from "../core/monitoring-schedule.js";
 
 export const ORDERS_REFRESH_ALARM_PREFIX = "orders-refresh:" as const;
+export const SCHEDULE_BOUNDARY_ALARM_NAME =
+  "orders-refresh:schedule-boundary" as const;
 export const REFRESH_JITTER_MS = 5_000 as const;
 export const MIN_REFRESH_INTERVAL_SECONDS = CONFIG_BOUNDS.refreshIntervalSeconds.min;
 export const DEFAULT_QUICK_OPEN_ORDERS_URL =
@@ -37,11 +40,14 @@ const SESSION_EXPIRED_BADGE_COLOR = "#DC2626" as const;
 export interface TabRefreshEvaluation {
   monitoringEnabled: boolean;
   ordersTabOpen: boolean;
+  anyTierActive: boolean;
   protectedTabIds: number[];
   trackedOrdersTabIds: number[];
   scheduledAlarmName: string | null;
   scheduledTargetTabId: number | null;
   nextRefreshAtMs: number | null;
+  scheduledBoundaryAlarmName: string | null;
+  nextBoundaryWakeupAtMs: number | null;
   missingOrdersTabWarning: boolean;
   warningMessage: string | null;
   quickOpenOrdersUrl: string;
@@ -53,6 +59,8 @@ export type HandleRefreshAlarmResult =
   | { outcome: "ignored" }
   | { outcome: "monitoring-disabled"; evaluation: TabRefreshEvaluation }
   | { outcome: "paused-session-expired"; evaluation: TabRefreshEvaluation }
+  | { outcome: "paused-outside-schedule"; evaluation: TabRefreshEvaluation }
+  | { outcome: "missing-orders-tab"; evaluation: TabRefreshEvaluation }
   | { outcome: "reloaded"; tabId: number; evaluation: TabRefreshEvaluation }
   | {
       outcome: "deferred-idle-guard";
@@ -172,13 +180,22 @@ export function createTabRefreshCoordinator(
     await storage.set(STORAGE_KEYS.healthStatus, status);
   }
 
-  async function clearRefreshAlarms(): Promise<void> {
+  async function clearTabRefreshAlarms(): Promise<void> {
     const existing = await alarms.getAll();
     for (const alarm of existing) {
-      if (alarm.name.startsWith(ORDERS_REFRESH_ALARM_PREFIX)) {
+      if (parseAlarmTargetTabId(alarm.name) !== null) {
         await alarms.clear(alarm.name);
       }
     }
+  }
+
+  async function clearBoundaryAlarm(): Promise<void> {
+    await alarms.clear(SCHEDULE_BOUNDARY_ALARM_NAME);
+  }
+
+  async function clearAllCoordinatorAlarms(): Promise<void> {
+    await clearTabRefreshAlarms();
+    await clearBoundaryAlarm();
   }
 
   async function findActiveRefreshAlarm(): Promise<{
@@ -198,6 +215,20 @@ export function createTabRefreshCoordinator(
       }
     }
     return null;
+  }
+
+  async function findActiveBoundaryAlarm(): Promise<{
+    alarmName: string;
+    scheduledTime: number;
+  } | null> {
+    const existing = await alarms.get(SCHEDULE_BOUNDARY_ALARM_NAME);
+    if (!existing) {
+      return null;
+    }
+    return {
+      alarmName: existing.name,
+      scheduledTime: existing.scheduledTime,
+    };
   }
 
   function resolveQuickOpenUrl(config: ExtensionConfig): string {
@@ -269,6 +300,7 @@ export function createTabRefreshCoordinator(
   }): Promise<TabRefreshEvaluation> {
     const config = await loadValidatedConfig(storage);
     const currentNowMs = Math.max(0, Math.trunc(nowMs()));
+    const scheduleEvaluation = evaluateMonitoringSchedule(config, currentNowMs);
     const quickOpenOrdersUrl = resolveQuickOpenUrl(config);
     const currentHealth = await readHealthStatus(config.monitoringEnabled);
 
@@ -282,10 +314,59 @@ export function createTabRefreshCoordinator(
     let scheduledAlarmName: string | null = null;
     let scheduledTargetTabId: number | null = null;
     let nextRefreshAtMs: number | null = null;
+    let scheduledBoundaryAlarmName: string | null = null;
+    let nextBoundaryWakeupAtMs: number | null = null;
 
     if (!config.monitoringEnabled || sessionExpired || !ordersTabOpen) {
-      await clearRefreshAlarms();
+      await clearAllCoordinatorAlarms();
+    } else if (!scheduleEvaluation.anyTierActive) {
+      if (scheduleEvaluation.nextBoundaryMs === null) {
+        await clearAllCoordinatorAlarms();
+      } else if (options.scheduleIfNeeded) {
+        await clearTabRefreshAlarms();
+        const existingBoundary = options.forceReschedule
+          ? null
+          : await findActiveBoundaryAlarm();
+        if (
+          existingBoundary &&
+          existingBoundary.scheduledTime === scheduleEvaluation.nextBoundaryMs
+        ) {
+          scheduledBoundaryAlarmName = existingBoundary.alarmName;
+          nextBoundaryWakeupAtMs = existingBoundary.scheduledTime;
+        } else {
+          await clearBoundaryAlarm();
+          await alarms.scheduleOnceAt(
+            SCHEDULE_BOUNDARY_ALARM_NAME,
+            scheduleEvaluation.nextBoundaryMs,
+          );
+          scheduledBoundaryAlarmName = SCHEDULE_BOUNDARY_ALARM_NAME;
+          nextBoundaryWakeupAtMs = scheduleEvaluation.nextBoundaryMs;
+        }
+      } else {
+        const existingBoundary = await findActiveBoundaryAlarm();
+        if (
+          existingBoundary &&
+          existingBoundary.scheduledTime === scheduleEvaluation.nextBoundaryMs
+        ) {
+          await clearTabRefreshAlarms();
+          scheduledBoundaryAlarmName = existingBoundary.alarmName;
+          nextBoundaryWakeupAtMs = existingBoundary.scheduledTime;
+        } else {
+          // Preserve a pending refresh alarm during read-only health checks so its next tick
+          // transitions cleanly to paused-outside-schedule and arms the boundary wakeup.
+          const existingAlarm = await findActiveRefreshAlarm();
+          if (
+            existingAlarm &&
+            ordersTabs.some((tab) => tab.id === existingAlarm.targetTabId)
+          ) {
+            scheduledAlarmName = existingAlarm.alarmName;
+            scheduledTargetTabId = existingAlarm.targetTabId;
+            nextRefreshAtMs = existingAlarm.scheduledTime;
+          }
+        }
+      }
     } else if (options.scheduleIfNeeded) {
+      await clearBoundaryAlarm();
       const existingAlarm = options.forceReschedule
         ? null
         : await findActiveRefreshAlarm();
@@ -298,7 +379,7 @@ export function createTabRefreshCoordinator(
         scheduledTargetTabId = existingAlarm.targetTabId;
         nextRefreshAtMs = existingAlarm.scheduledTime;
       } else {
-        await clearRefreshAlarms();
+        await clearTabRefreshAlarms();
         const preferredTab =
           (options.overrideTargetTabId !== undefined
             ? ordersTabs.find((tab) => tab.id === options.overrideTargetTabId)
@@ -322,9 +403,17 @@ export function createTabRefreshCoordinator(
         existingAlarm &&
         ordersTabs.some((tab) => tab.id === existingAlarm.targetTabId)
       ) {
+        await clearBoundaryAlarm();
         scheduledAlarmName = existingAlarm.alarmName;
         scheduledTargetTabId = existingAlarm.targetTabId;
         nextRefreshAtMs = existingAlarm.scheduledTime;
+      } else {
+        // Preserve a pending boundary wakeup alarm until it fires if no refresh alarm exists yet.
+        const existingBoundary = await findActiveBoundaryAlarm();
+        if (existingBoundary) {
+          scheduledBoundaryAlarmName = existingBoundary.alarmName;
+          nextBoundaryWakeupAtMs = existingBoundary.scheduledTime;
+        }
       }
     }
 
@@ -361,22 +450,102 @@ export function createTabRefreshCoordinator(
           : currentNowMs,
       lastRefreshDeferredByIdleGuard:
         options.deferredByIdleGuard ?? currentHealth.lastRefreshDeferredByIdleGuard,
+      tierSchedules: {
+        instant: scheduleEvaluation.instant,
+        sameDay: scheduleEvaluation.sameDay,
+      },
     };
     await writeHealthStatus(updatedHealth);
 
     return {
       monitoringEnabled: config.monitoringEnabled,
       ordersTabOpen,
+      anyTierActive: scheduleEvaluation.anyTierActive,
       protectedTabIds,
       trackedOrdersTabIds: ordersTabs.map((tab) => tab.id),
       scheduledAlarmName,
       scheduledTargetTabId,
       nextRefreshAtMs,
+      scheduledBoundaryAlarmName,
+      nextBoundaryWakeupAtMs,
       missingOrdersTabWarning,
       warningMessage,
       quickOpenOrdersUrl,
       badgeText,
       healthStatus: updatedHealth,
+    };
+  }
+
+  async function getRemainingIdleGuardMs(
+    targetTab: TrackedTabInfo,
+    currentNowMs: number,
+    idleGuardSeconds: number,
+  ): Promise<number | null> {
+    const idleGuardWindowMs = idleGuardSeconds * 1_000;
+    const lastInteractionAtMs = lastInteractionByTabId.get(targetTab.id);
+    if (
+      idleGuardWindowMs <= 0 ||
+      !targetTab.active ||
+      lastInteractionAtMs === undefined
+    ) {
+      return null;
+    }
+
+    const windowInfo = await tabs.getWindow(targetTab.windowId);
+    if (!windowInfo?.focused) {
+      return null;
+    }
+
+    const elapsedMs = currentNowMs - lastInteractionAtMs;
+    if (elapsedMs >= 0 && elapsedMs < idleGuardWindowMs) {
+      return idleGuardWindowMs - elapsedMs;
+    }
+    return null;
+  }
+
+  async function executeReloadWithIdleGuard(
+    targetTab: TrackedTabInfo,
+    config: ExtensionConfig,
+    currentNowMs: number,
+  ): Promise<HandleRefreshAlarmResult> {
+    const remainingIdleGuardMs = await getRemainingIdleGuardMs(
+      targetTab,
+      currentNowMs,
+      config.idleGuardSeconds,
+    );
+    if (remainingIdleGuardMs !== null) {
+      const evaluation = await syncEvaluation({
+        scheduleIfNeeded: true,
+        forceReschedule: true,
+        deferredByIdleGuard: true,
+        overrideDelayMs: remainingIdleGuardMs,
+        overrideTargetTabId: targetTab.id,
+      });
+      return {
+        outcome: "deferred-idle-guard",
+        tabId: targetTab.id,
+        remainingIdleGuardMs,
+        nextCheckAtMs: currentNowMs + remainingIdleGuardMs,
+        evaluation,
+      };
+    }
+
+    try {
+      await tabs.reloadTab(targetTab.id);
+    } catch {
+      return handleClosedTargetTab(targetTab.id, true);
+    }
+
+    const evaluation = await syncEvaluation({
+      scheduleIfNeeded: true,
+      forceReschedule: true,
+      deferredByIdleGuard: false,
+      overrideTargetTabId: targetTab.id,
+    });
+    return {
+      outcome: "reloaded",
+      tabId: targetTab.id,
+      evaluation,
     };
   }
 
@@ -449,8 +618,9 @@ export function createTabRefreshCoordinator(
     },
 
     handleAlarm(alarmName: string): Promise<HandleRefreshAlarmResult> {
-      const targetTabId = parseAlarmTargetTabId(alarmName);
-      if (targetTabId === null) {
+      const isBoundaryAlarm = alarmName === SCHEDULE_BOUNDARY_ALARM_NAME;
+      const targetTabId = isBoundaryAlarm ? null : parseAlarmTargetTabId(alarmName);
+      if (!isBoundaryAlarm && targetTabId === null) {
         return Promise.resolve({ outcome: "ignored" });
       }
 
@@ -475,6 +645,34 @@ export function createTabRefreshCoordinator(
         }
 
         const currentNowMs = Math.max(0, Math.trunc(nowMs()));
+        const scheduleEvaluation = evaluateMonitoringSchedule(config, currentNowMs);
+        if (!scheduleEvaluation.anyTierActive) {
+          const evaluation = await syncEvaluation({
+            scheduleIfNeeded: true,
+            forceReschedule: true,
+            deferredByIdleGuard: false,
+          });
+          return { outcome: "paused-outside-schedule", evaluation };
+        }
+
+        if (isBoundaryAlarm) {
+          const { ordersTabs } = await scanAndProtectSellerTabs(config);
+          const targetTab = selectPreferredOrdersTab(ordersTabs);
+          if (!targetTab) {
+            const evaluation = await syncEvaluation({
+              scheduleIfNeeded: true,
+              forceReschedule: true,
+              deferredByIdleGuard: false,
+            });
+            return { outcome: "missing-orders-tab", evaluation };
+          }
+          return executeReloadWithIdleGuard(targetTab, config, currentNowMs);
+        }
+
+        if (targetTabId === null) {
+          return { outcome: "ignored" };
+        }
+
         const targetTab = await tabs.getTab(targetTabId);
 
         if (!targetTab) {
@@ -500,54 +698,7 @@ export function createTabRefreshCoordinator(
           };
         }
 
-        const windowInfo = await tabs.getWindow(targetTab.windowId);
-        const isActiveInFocusedWindow =
-          targetTab.active && Boolean(windowInfo?.focused);
-        const idleGuardWindowMs = config.idleGuardSeconds * 1_000;
-        const lastInteractionAtMs = lastInteractionByTabId.get(targetTabId);
-
-        if (
-          idleGuardWindowMs > 0 &&
-          isActiveInFocusedWindow &&
-          lastInteractionAtMs !== undefined
-        ) {
-          const elapsedMs = currentNowMs - lastInteractionAtMs;
-          if (elapsedMs >= 0 && elapsedMs < idleGuardWindowMs) {
-            const remainingIdleGuardMs = idleGuardWindowMs - elapsedMs;
-            const evaluation = await syncEvaluation({
-              scheduleIfNeeded: true,
-              forceReschedule: true,
-              deferredByIdleGuard: true,
-              overrideDelayMs: remainingIdleGuardMs,
-              overrideTargetTabId: targetTabId,
-            });
-            return {
-              outcome: "deferred-idle-guard",
-              tabId: targetTabId,
-              remainingIdleGuardMs,
-              nextCheckAtMs: currentNowMs + remainingIdleGuardMs,
-              evaluation,
-            };
-          }
-        }
-
-        try {
-          await tabs.reloadTab(targetTabId);
-        } catch {
-          return handleClosedTargetTab(targetTabId, true);
-        }
-
-        const evaluation = await syncEvaluation({
-          scheduleIfNeeded: true,
-          forceReschedule: true,
-          deferredByIdleGuard: false,
-          overrideTargetTabId: targetTabId,
-        });
-        return {
-          outcome: "reloaded",
-          tabId: targetTabId,
-          evaluation,
-        };
+        return executeReloadWithIdleGuard(targetTab, config, currentNowMs);
       });
     },
 
@@ -584,12 +735,18 @@ export function createTabRefreshCoordinator(
 
     pauseForSessionExpired(): Promise<void> {
       return enqueue(async () => {
-        await clearRefreshAlarms();
+        await clearAllCoordinatorAlarms();
         const config = await loadValidatedConfig(storage);
+        const currentNowMs = Math.max(0, Math.trunc(nowMs()));
+        const scheduleEvaluation = evaluateMonitoringSchedule(config, currentNowMs);
         const health = await readHealthStatus(config.monitoringEnabled);
         await writeHealthStatus({
           ...health,
           sessionState: "expired",
+          tierSchedules: {
+            instant: scheduleEvaluation.instant,
+            sameDay: scheduleEvaluation.sameDay,
+          },
         });
         await badge.setWarningBadge(
           SESSION_EXPIRED_BADGE_TEXT,
