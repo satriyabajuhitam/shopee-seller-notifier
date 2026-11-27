@@ -4,7 +4,7 @@ status: accepted
 
 # Use Window-Scoped Daily Deduplication Without Baseline Seeding for Same Day Orders
 
-Same Day orders often arrive earlier in the morning and remain in *To Ship → To Process* until the afternoon pickup cutoff. Applying the **Instant Order** **Baseline Snapshot** at the start of the **Same Day Window** (default `13:30–14:00` local time) would silently swallow pre-existing unprocessed Same Day orders, while alerting on every refresh cycle would cause notification spam. Therefore, inside the active **Same Day Window**, all unprocessed **Same Day Orders** bypass **Baseline Snapshot** suppression and are deduplicated at most once per `order_sn` per local calendar day (`YYYY-MM-DD`); outside the window, **Same Day Orders** emit zero alerts.
+Same Day orders often arrive earlier in the morning and remain in *To Ship → To Process* until the afternoon pickup cutoff. Applying the **Instant Order** **Baseline Snapshot** when a **Same Day Window** opens (such as the optional `13:30–14:00` custom schedule) would silently swallow pre-existing unprocessed Same Day orders, while alerting on every refresh cycle would cause notification spam. Therefore, whenever **Same Day Order** monitoring is active (either 24/7 when custom scheduling is off by default, or inside the configured **Same Day Window** when custom scheduling is enabled), all unprocessed **Same Day Orders** bypass **Baseline Snapshot** suppression and are deduplicated at most once per `order_sn` per local calendar day (`YYYY-MM-DD`); outside an enabled custom window, **Same Day Orders** emit zero alerts.
 
 ## Considered Options
 
