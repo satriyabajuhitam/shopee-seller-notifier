@@ -15,12 +15,12 @@ A confirmed, paid order in the *To Ship → To Process* (*Perlu Dikirim → Perl
 _Avoid_: Express order, instant order, next-day order, unpaid order, processed order
 
 **Same Day Window**:
-The recurring daily local-time interval (default `13:30–14:00`) during which unprocessed **Same Day Orders** are monitored and eligible to trigger seller alerts.
+The recurring daily local-time **Monitoring Schedule** (default `13:30–14:00` every day) during which unprocessed **Same Day Orders** are monitored and eligible to trigger seller alerts.
 _Avoid_: Cutoff cron, afternoon timer, batch hour
 
 **Monitoring Schedule**:
-An optional active-hours rule specifying which days of the week and local time window the extension actively refreshes and alerts; outside this schedule, automatic refreshes and all alerts pause without discarding deduplication state.
-_Avoid_: Quiet hours, sleep timer, business cron
+An independent active-hours rule configured separately for **Instant Orders** (optional, default 24/7) and **Same Day Orders** (default `13:30–14:00` daily), specifying active days of the week and a local time window; automatic tab refreshes run whenever at least one order tier is active and pause only when both are outside their schedules, without discarding deduplication state.
+_Avoid_: Quiet hours, sleep timer, business cron, global schedule lock
 
 **Monitored Event**:
 A qualified seller-center occurrence—either an **Instant Order** or, within the **Same Day Window**, a **Same Day Order**—that passes filtering and is eligible to trigger seller alerts.
