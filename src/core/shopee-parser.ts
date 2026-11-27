@@ -94,6 +94,17 @@ const QUALIFIED_SOURCE_VALUES = new Set([
   "awaiting_pickup_arrangement",
 ]);
 
+const QUALIFIED_ACTIVE_TAB_VALUES = new Set([
+  ...QUALIFIED_SOURCE_VALUES,
+  "perlu dikirim",
+  "perlu_dikirim",
+  "to ship",
+  "to_ship",
+  "toship",
+  "semua",
+  "all",
+]);
+
 const InterceptedEnvelopeSchema = z.object({
   url: z.string().optional(),
   pageUrl: z.string().optional(),
@@ -494,8 +505,19 @@ function isUrlDisqualifiedForToProcess(urls: ReadonlyArray<string | undefined>):
     }
     try {
       const parsed = new URL(candidateUrl, "https://seller.shopee.co.id");
+      const isApiPath = /\/api\//i.test(parsed.pathname);
       const source = parsed.searchParams.get("source");
       const type = parsed.searchParams.get("type");
+
+      if (isApiPath) {
+        if (source !== null && DISQUALIFIED_STATUS_VALUES.has(normalizeToken(source))) {
+          return true;
+        }
+        if (type !== null && DISQUALIFIED_STATUS_VALUES.has(normalizeToken(type))) {
+          return true;
+        }
+        continue;
+      }
 
       if (source !== null && !QUALIFIED_SOURCE_VALUES.has(normalizeToken(source))) {
         return true;
@@ -1127,7 +1149,11 @@ function extractDomServiceFromText(
       };
     }
     if (!hasStandardCourierSegment) {
-      const instantMatch = segment.match(INSTANT_SERVICE_PATTERN);
+      const instantMatch =
+        segment.match(INSTANT_SERVICE_PATTERN) ??
+        segment.match(
+          /(gosend\s+instant|go-send\s+instant|grab\s*express\s+instant|spx\s+instant|shopee\s+express\s+instant|instant\s+2\s*jam|instant\s+car)/i,
+        );
       if (instantMatch?.[0] && !SAME_DAY_SERVICE_PATTERN.test(segment)) {
         return {
           kind: "instant-order",
@@ -1202,10 +1228,10 @@ export function parseDomFallbackSnapshot(
   }
 
   if (typeof data.activeTab === "string") {
-    const normalizedTab = normalizeToken(data.activeTab);
+    const normalizedTab = normalizeToken(data.activeTab.replace(/\s*\(\d+\)\s*$/, ""));
     if (
       DISQUALIFIED_STATUS_VALUES.has(normalizedTab) ||
-      (normalizedTab.length > 0 && !QUALIFIED_SOURCE_VALUES.has(normalizedTab))
+      (normalizedTab.length > 0 && !QUALIFIED_ACTIVE_TAB_VALUES.has(normalizedTab))
     ) {
       diagnostics.push({
         level: "info",

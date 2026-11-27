@@ -1291,6 +1291,44 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
         },
       ],
     });
+
+    const fallbackRowsDoc = {
+      addEventListener() {},
+      removeEventListener() {},
+      querySelector(selector: string) {
+        if (selector.includes("aria-selected='true'")) {
+          return { textContent: "Perlu Dikirim (9)" };
+        }
+        return null;
+      },
+      querySelectorAll(selector: string) {
+        if (selector === "[role='row']") {
+          return [
+            {
+              textContent: "No. Pesanan 261127E6GKMQJBInstantSPX InstantPickup",
+              innerText: "No. Pesanan 261127E6GKMQJB\nInstant\nSPX Instant\nPickup",
+            },
+          ];
+        }
+        return [];
+      },
+    };
+    const fallbackSnapshot = collectDomFallbackSnapshot(
+      fallbackRowsDoc,
+      pageUrl,
+      BASE_NOW_MS,
+    );
+    expect(fallbackSnapshot).toEqual({
+      url: pageUrl,
+      pageUrl,
+      detectedAtMs: BASE_NOW_MS,
+      activeTab: "Perlu Dikirim (9)",
+      rows: [
+        {
+          text: "No. Pesanan 261127E6GKMQJB\nInstant\nSPX Instant\nPickup",
+        },
+      ],
+    });
   });
 
   it("[HYB-04] runs auto-refresh when at least one tier is enabled and active, pauses with boundary wakeup when both are off-schedule, and schedules zero wakeup alarms when both tiers are disabled", async () => {

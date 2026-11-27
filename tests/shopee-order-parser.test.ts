@@ -879,4 +879,49 @@ describe("Shopee Same Day Order Parser & DOM Fallback", () => {
       },
     ]);
   });
+
+  it("handles real Seller Center tabs with counts, numeric API query params, and concatenated SPX Instant DOM rows", () => {
+    const numericApiResult = parseInterceptedPayload({
+      url: "https://seller.shopee.co.id/api/v3/order/get_order_list?type=3&source=1",
+      pageUrl: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+      status: 200,
+      detectedAtMs: 1_732_680_200_000,
+      body: {
+        data: {
+          order_list: [
+            {
+              order_sn: "261127E6GKMQJB",
+              is_paid: true,
+              shipping_service: "SPX Instant",
+              pickup_sla: "Atur pickup dalam 12 jam 37 menit",
+            },
+          ],
+        },
+      },
+    });
+    expect(numericApiResult.events).toHaveLength(1);
+    expect(numericApiResult.events[0]?.orderSn).toBe("261127E6GKMQJB");
+
+    const realDomResult = parseDomFallbackSnapshot({
+      url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+      detectedAtMs: 1_732_680_200_000,
+      activeTab: "Perlu diproses (9)",
+      rows: [
+        {
+          text: "riani0121 | 03C1 | No. Pesanan 261127E6GKMQJB | Perlu Dikirim Atur pickup dalam 12 jam 37 menit | InstantSPX InstantPickup",
+        },
+      ],
+    });
+    expect(realDomResult.events).toHaveLength(1);
+    expect(realDomResult.events[0]?.orderSn).toBe("261127E6GKMQJB");
+    expect(realDomResult.events[0]?.shippingService).toBe("SPX Instant");
+
+    const processedTabResult = parseDomFallbackSnapshot({
+      url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+      detectedAtMs: 1_732_680_200_000,
+      activeTab: "Telah diproses (4)",
+      rows: [{ text: "No. Pesanan 261127PROC09 | SPX Instant" }],
+    });
+    expect(processedTabResult.events).toEqual([]);
+  });
 });
