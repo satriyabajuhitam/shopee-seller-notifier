@@ -363,15 +363,11 @@ function tabMatchesNotificationTarget(
   try {
     const parsed = new URL(tabUrl);
     const pathname = parsed.pathname.toLowerCase();
-    if (kind === "incoming-chat") {
-      return pathname.startsWith("/webchat");
-    }
     if (kind === "session-expired") {
       return (
         pathname.includes("/account/signin") ||
         pathname === "/portal/sale/order" ||
-        pathname === "/portal/sale/order/" ||
-        pathname.startsWith("/webchat")
+        pathname === "/portal/sale/order/"
       );
     }
     return pathname === "/portal/sale/order" || pathname === "/portal/sale/order/";
@@ -799,15 +795,9 @@ export function initServiceWorker(
       case PREVIEW_AUDIO_MESSAGE_TYPE: {
         const config = await loadValidatedConfig(storage, { nowMs });
         const volumePercent =
-          uiParsed.data.volumePercent ??
-          (uiParsed.data.cue === "instant-order"
-            ? config.instantOrderVolume
-            : config.incomingChatVolume);
+          uiParsed.data.volumePercent ?? config.instantOrderVolume;
         const repeatCount =
-          uiParsed.data.repeatCount ??
-          (uiParsed.data.cue === "instant-order"
-            ? config.instantOrderRepeats
-            : config.incomingChatRepeats);
+          uiParsed.data.repeatCount ?? config.instantOrderRepeats;
         const result = await audioController.playCue({
           cue: uiParsed.data.cue,
           volumePercent,

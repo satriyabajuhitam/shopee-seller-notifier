@@ -21,7 +21,6 @@ import {
   STORAGE_KEYS,
   type ExtensionConfig,
   type HealthStatus,
-  type SellerRegionId,
 } from "../core/contracts.js";
 
 export const ORDERS_REFRESH_ALARM_PREFIX = "orders-refresh:" as const;
@@ -38,10 +37,8 @@ const SESSION_EXPIRED_BADGE_COLOR = "#DC2626" as const;
 export interface TabRefreshEvaluation {
   monitoringEnabled: boolean;
   ordersTabOpen: boolean;
-  webchatTabOpen: boolean;
   protectedTabIds: number[];
   trackedOrdersTabIds: number[];
-  trackedWebchatTabIds: number[];
   scheduledAlarmName: string | null;
   scheduledTargetTabId: number | null;
   nextRefreshAtMs: number | null;
@@ -214,7 +211,6 @@ export function createTabRefreshCoordinator(
   ): Promise<{
     protectedTabIds: number[];
     ordersTabs: TrackedTabInfo[];
-    webchatTabs: TrackedTabInfo[];
   }> {
     const originPatterns = config.enabledRegions.map(
       (regionId) => SELLER_REGIONS[regionId].originPattern,
@@ -223,7 +219,6 @@ export function createTabRefreshCoordinator(
 
     const protectedTabIds: number[] = [];
     const ordersTabs: TrackedTabInfo[] = [];
-    const webchatTabs: TrackedTabInfo[] = [];
 
     for (const tab of matchingTabs) {
       if (excludeTabIds?.has(tab.id)) {
@@ -246,8 +241,6 @@ export function createTabRefreshCoordinator(
 
       if (classification.kind === "orders") {
         ordersTabs.push(tab);
-      } else if (classification.kind === "webchat") {
-        webchatTabs.push(tab);
       }
     }
 
@@ -256,7 +249,7 @@ export function createTabRefreshCoordinator(
       trackedOrdersTabIds.add(orderTab.id);
     }
 
-    return { protectedTabIds, ordersTabs, webchatTabs };
+    return { protectedTabIds, ordersTabs };
   }
 
   function selectPreferredOrdersTab(
@@ -279,11 +272,10 @@ export function createTabRefreshCoordinator(
     const quickOpenOrdersUrl = resolveQuickOpenUrl(config);
     const currentHealth = await readHealthStatus(config.monitoringEnabled);
 
-    const { protectedTabIds, ordersTabs, webchatTabs } =
+    const { protectedTabIds, ordersTabs } =
       await scanAndProtectSellerTabs(config, options.excludeTabIds);
 
     const ordersTabOpen = ordersTabs.length > 0;
-    const webchatTabOpen = webchatTabs.length > 0;
     const sessionExpired = currentHealth.sessionState === "expired";
     const missingOrdersTabWarning = config.monitoringEnabled && !ordersTabOpen;
 
@@ -363,7 +355,6 @@ export function createTabRefreshCoordinator(
       ...currentHealth,
       monitoringEnabled: config.monitoringEnabled,
       ordersTabOpen,
-      webchatTabOpen,
       lastCheckAtMs:
         options.updateCheckTimestamp === false
           ? currentHealth.lastCheckAtMs
@@ -376,10 +367,8 @@ export function createTabRefreshCoordinator(
     return {
       monitoringEnabled: config.monitoringEnabled,
       ordersTabOpen,
-      webchatTabOpen,
       protectedTabIds,
       trackedOrdersTabIds: ordersTabs.map((tab) => tab.id),
-      trackedWebchatTabIds: webchatTabs.map((tab) => tab.id),
       scheduledAlarmName,
       scheduledTargetTabId,
       nextRefreshAtMs,

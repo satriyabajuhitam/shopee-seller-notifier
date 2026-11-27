@@ -355,7 +355,6 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
     const healthStatus: HealthStatus = {
       monitoringEnabled: true,
       ordersTabOpen: true,
-      webchatTabOpen: false,
       sessionState: "authenticated",
       lastCheckAtMs: BASE_NOW_MS,
       lastRefreshDeferredByIdleGuard: false,
@@ -370,8 +369,7 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
     const env = createPopupEnv({
       initialConfig: {
         monitoringEnabled: true,
-        instantOrderEnabled: true,
-        incomingChatEnabled: false,
+        instantOrderEnabled: false,
       },
       sendMessageImpl: async (message) => {
         const type =
@@ -425,19 +423,16 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
       type: GET_HEALTH_STATUS_MESSAGE_TYPE,
     });
 
-    // 1. Verify Master On/Off, Instant Order, and Incoming Chat quick toggles reflect loaded config
+    // 1. Verify Master On/Off and Instant Order quick toggles reflect loaded config
     const masterToggle = env.fakeDom.byId("toggle-monitoring");
     const orderToggle = env.fakeDom.byId("toggle-instant-order");
-    const chatToggle = env.fakeDom.byId("toggle-incoming-chat");
 
     expect(masterToggle.checked).toBe(true);
-    expect(orderToggle.checked).toBe(true);
-    expect(chatToggle.checked).toBe(false);
+    expect(orderToggle.checked).toBe(false);
 
     // 2. Verify real-time Health Status fields
     expect(env.fakeDom.byId("health-status-section").getAttribute("data-health-mode")).toBe("live");
     expect(env.fakeDom.byId("status-orders-tab").textContent).toContain("Open");
-    expect(env.fakeDom.byId("status-webchat-tab").textContent).toContain("Missing");
     expect(env.fakeDom.byId("status-session-state").textContent?.toLowerCase()).toContain(
       "authenticated",
     );
@@ -502,12 +497,12 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
     });
 
     // 7. Verify toggling switches persists updated configuration to chrome.storage.local
-    chatToggle.toggle(true);
+    orderToggle.toggle(true);
     masterToggle.toggle(false);
     const storageAdapter = createChromeLocalStorageAdapter(env.fakeStorage.area);
     await vi.waitFor(async () => {
       const saved = await loadValidatedConfig(storageAdapter);
-      expect(saved.incomingChatEnabled).toBe(true);
+      expect(saved.instantOrderEnabled).toBe(true);
       expect(saved.monitoringEnabled).toBe(false);
     });
   });
@@ -526,7 +521,6 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
             healthStatus: {
               monitoringEnabled: true,
               ordersTabOpen: false,
-              webchatTabOpen: false,
               sessionState: "unknown",
               lastCheckAtMs: null,
               lastRefreshDeferredByIdleGuard: false,
@@ -586,7 +580,6 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
       initialConfig: {
         monitoringEnabled: true,
         instantOrderEnabled: false,
-        incomingChatEnabled: true,
       },
       sendMessageImpl: async (message) => {
         const type =
@@ -622,14 +615,11 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
     // Quick toggles remain preserved and interactive
     const masterToggle = env.fakeDom.byId("toggle-monitoring");
     const orderToggle = env.fakeDom.byId("toggle-instant-order");
-    const chatToggle = env.fakeDom.byId("toggle-incoming-chat");
 
     expect(masterToggle.disabled).toBe(false);
     expect(orderToggle.disabled).toBe(false);
-    expect(chatToggle.disabled).toBe(false);
     expect(masterToggle.checked).toBe(true);
     expect(orderToggle.checked).toBe(false);
-    expect(chatToggle.checked).toBe(true);
 
     orderToggle.toggle(true);
     const storageAdapter = createChromeLocalStorageAdapter(env.fakeStorage.area);
@@ -675,7 +665,6 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
             healthStatus: {
               monitoringEnabled: true,
               ordersTabOpen: true,
-              webchatTabOpen: true,
               sessionState: "expired",
               lastCheckAtMs: BASE_NOW_MS,
               lastRefreshDeferredByIdleGuard: true,
@@ -708,7 +697,7 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
       nowMs: () => BASE_NOW_MS,
     });
 
-    expect(env.fakeDom.byId("status-webchat-tab").textContent).toContain("Open");
+    expect(env.fakeDom.byId("status-orders-tab").textContent).toContain("Open");
     expect(env.fakeDom.byId("status-session-state").textContent?.toLowerCase()).toContain(
       "expired",
     );
@@ -752,7 +741,6 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
             healthStatus: {
               monitoringEnabled: true,
               ordersTabOpen: false,
-              webchatTabOpen: false,
               sessionState: "unknown",
               lastCheckAtMs: null,
               lastRefreshDeferredByIdleGuard: false,
@@ -871,7 +859,6 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
             healthStatus: {
               monitoringEnabled: true,
               ordersTabOpen: true,
-              webchatTabOpen: false,
               sessionState: "authenticated",
               lastCheckAtMs: BASE_NOW_MS,
               lastRefreshDeferredByIdleGuard: false,

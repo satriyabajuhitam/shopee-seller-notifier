@@ -21,7 +21,6 @@ import {
 import { loadDiagnosticLog } from "../src/core/config.js";
 import {
   DEFAULT_EXTENSION_CONFIG,
-  type IncomingChatEvent,
   type InstantOrderEvent,
   type SellerRegionId,
 } from "../src/core/contracts.js";
@@ -121,21 +120,6 @@ function buildInstantOrder(overrides: Partial<InstantOrderEvent> = {}): InstantO
   };
 }
 
-function buildIncomingChat(overrides: Partial<IncomingChatEvent> = {}): IncomingChatEvent {
-  return {
-    kind: "incoming-chat",
-    regionId: "seller.shopee.co.id",
-    conversationId: "conv-1001",
-    messageId: "msg-9001",
-    buyerName: "Budi",
-    unreadCount: 2,
-    unreadDelta: 1,
-    detectedAtMs: 1_700_000_001_000,
-    detectionSource: "network-intercept",
-    ...overrides,
-  };
-}
-
 function createFakeAudioFactory() {
   const plays: Array<{ src: string; volume: number }> = [];
 
@@ -183,18 +167,13 @@ describe("Desktop Notification Click Router & MV3 Offscreen Audio Player", () =>
       windowId: 42,
       regionId: "seller.shopee.co.id",
     };
-    const webchatTab: MonitoredTabTarget = {
-      tabId: 202,
-      windowId: 77,
-      regionId: "seller.shopee.co.id",
-    };
 
     const tabNavigator: NotificationTabNavigator = {
-      async findMatchingTab(kind, regionId) {
+      async findMatchingTab(_kind, regionId) {
         if (regionId !== "seller.shopee.co.id") {
           return null;
         }
-        return kind === "incoming-chat" ? webchatTab : ordersTab;
+        return ordersTab;
       },
       async focusTab(target) {
         focusedTargets.push(target);
@@ -211,7 +190,6 @@ describe("Desktop Notification Click Router & MV3 Offscreen Audio Player", () =>
     const unbind = router.bindListeners();
 
     const orderNotificationId = await router.notifyInstantOrder(buildInstantOrder());
-    const chatNotificationId = await router.notifyIncomingChat(buildIncomingChat());
 
     const orderPayload = fakeNotifications.created.get(orderNotificationId);
     expect(orderPayload).toBeDefined();
@@ -224,17 +202,18 @@ describe("Desktop Notification Click Router & MV3 Offscreen Audio Player", () =>
     expect(openedUrls).toEqual([]);
     expect(fakeNotifications.clearedIds).toContain(orderNotificationId);
 
-    fakeNotifications.emitClick(chatNotificationId);
+    const orderClickEventId = await router.notifyInstantOrder(buildInstantOrder({ orderSn: "261127CLICK2" }));
+    fakeNotifications.emitClick(orderClickEventId);
     await vi.waitFor(() => {
-      expect(fakeNotifications.clearedIds).toContain(chatNotificationId);
+      expect(fakeNotifications.clearedIds).toContain(orderClickEventId);
     });
-    expect(focusedTargets).toEqual([ordersTab, webchatTab]);
+    expect(focusedTargets).toEqual([ordersTab, ordersTab]);
     expect(openedUrls).toEqual([]);
 
     unbind();
   });
 
-  it("[NOTIF-02] opens active Seller Region default Orders or Webchat URL in focused window when no Monitored Tab remains", async () => {
+  it("[NOTIF-02] opens active Seller Region default Orders URL in focused window when no Monitored Tab remains", async () => {
     const fakeNotifications = createFakeNotificationsApi();
     const notificationsAdapter = createChromeNotificationsAdapter(fakeNotifications.api);
     const openedUrls: string[] = [];
@@ -260,19 +239,14 @@ describe("Desktop Notification Click Router & MV3 Offscreen Audio Player", () =>
     const orderNotificationId = await router.notifyInstantOrder(
       buildInstantOrder({ regionId: "seller.shopee.co.id" }),
     );
-    const chatNotificationId = await router.notifyIncomingChat(
-      buildIncomingChat({ regionId: "seller.shopee.co.id" }),
-    );
 
     await router.handleNotificationClick(orderNotificationId);
-    await router.handleNotificationClick(chatNotificationId);
 
     expect(focusedTargets).toEqual([]);
     expect(openedUrls).toEqual([
       "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
-      "https://seller.shopee.co.id/webchat/conversations",
     ]);
-    expect(fakeNotifications.clearedIds).toEqual([orderNotificationId, chatNotificationId]);
+    expect(fakeNotifications.clearedIds).toEqual([orderNotificationId]);
   });
 
   it("[ERR-NOTIF-01] falls back to opening default Seller Region URL and clears notification if tab activation rejects mid-click", async () => {
@@ -310,7 +284,7 @@ describe("Desktop Notification Click Router & MV3 Offscreen Audio Player", () =>
     expect(fakeNotifications.clearedIds).toEqual([notificationId]);
   });
 
-  it("[AUD-01] ensures a single AUDIO_PLAYBACK offscreen document and plays instant-order vs incoming-chat with configured volume and repeats", async () => {
+  it("[AUD-01] ensures a single AUDIO_PLAYBACK offscreen document and plays instant-order with configured volume and repeats", async () => {
     let documentExists = false;
     const createCalls: chrome.offscreen.CreateParameters[] = [];
     const sentCommands: unknown[] = [];
@@ -350,15 +324,11 @@ describe("Desktop Notification Click Router & MV3 Offscreen Audio Player", () =>
       audioAlertsEnabled: true,
       instantOrderVolume: 90,
       instantOrderRepeats: 2,
-      incomingChatVolume: 60,
-      incomingChatRepeats: 1,
     };
 
     const orderResult = await controller.playForEvent("instant-order", audioConfig);
-    const chatResult = await controller.playForEvent("incoming-chat", audioConfig);
 
     expect(orderResult).toEqual({ ok: true, played: true });
-    expect(chatResult).toEqual({ ok: true, played: true });
 
     expect(createCalls).toHaveLength(1);
     expect(createCalls[0]).toMatchObject({
@@ -374,27 +344,16 @@ describe("Desktop Notification Click Router & MV3 Offscreen Audio Player", () =>
         volume: 0.9,
         repeatCount: 2,
       },
-      {
-        type: OFFSCREEN_AUDIO_MESSAGE_TYPE,
-        cue: "incoming-chat",
-        volume: 0.6,
-        repeatCount: 1,
-      },
     ]);
 
     expect(plays).toEqual([
       { src: `chrome-extension://ext-id/${AUDIO_ASSET_PATHS["instant-order"]}`, volume: 0.9 },
       { src: `chrome-extension://ext-id/${AUDIO_ASSET_PATHS["instant-order"]}`, volume: 0.9 },
-      { src: `chrome-extension://ext-id/${AUDIO_ASSET_PATHS["incoming-chat"]}`, volume: 0.6 },
     ]);
 
     const instantWav = readFileSync(resolve(process.cwd(), "public/audio/instant-order.wav"));
-    const chatWav = readFileSync(resolve(process.cwd(), "public/audio/incoming-chat.wav"));
     expect(instantWav.subarray(0, 4).toString("ascii")).toBe("RIFF");
     expect(instantWav.subarray(8, 12).toString("ascii")).toBe("WAVE");
-    expect(chatWav.subarray(0, 4).toString("ascii")).toBe("RIFF");
-    expect(chatWav.subarray(8, 12).toString("ascii")).toBe("WAVE");
-    expect(Buffer.compare(instantWav, chatWav)).not.toBe(0);
   });
 
   it("[ERR-AUD-01] catches and records offscreen creation or playback rejections without blocking Desktop Notification or Telegram DM delivery", async () => {
@@ -528,13 +487,11 @@ describe("Desktop Notification Click Router & MV3 Offscreen Audio Player", () =>
       audioAlertsEnabled: true,
       instantOrderVolume: 90,
       instantOrderRepeats: 2,
-      incomingChatVolume: 60,
-      incomingChatRepeats: 1,
     };
 
     const [res1, res2] = await Promise.all([
       controller.playForEvent("instant-order", concurrentConfig),
-      controller.playForEvent("incoming-chat", concurrentConfig),
+      controller.playForEvent("instant-order", concurrentConfig),
     ]);
 
     expect(res1).toEqual({ ok: true, played: true });
@@ -575,10 +532,12 @@ describe("Desktop Notification Click Router & MV3 Offscreen Audio Player", () =>
       },
     });
 
-    const swRestartChatId = "ssn:incoming-chat:seller.shopee.com.my:1700000000000:9";
-    await freshRouterAfterRestart.handleNotificationClick(swRestartChatId);
-    expect(openedUrls).toEqual(["https://seller.shopee.com.my/webchat/conversations"]);
-    expect(fakeNotifications.clearedIds).toContain(swRestartChatId);
+    const swRestartOrderId = "ssn:instant-order:seller.shopee.com.my:1700000000000:9";
+    await freshRouterAfterRestart.handleNotificationClick(swRestartOrderId);
+    expect(openedUrls).toEqual([
+      "https://seller.shopee.com.my/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
+    ]);
+    expect(fakeNotifications.clearedIds).toContain(swRestartOrderId);
 
     const doubleFailRouter = createNotificationRouter({
       notifications: notificationsAdapter,
@@ -638,7 +597,7 @@ describe("Desktop Notification Click Router & MV3 Offscreen Audio Player", () =>
 
     const [failed1, failed2] = await Promise.all([
       controller.playCue({ cue: "instant-order", volumePercent: 80, repeatCount: 2 }),
-      controller.playCue({ cue: "incoming-chat", volumePercent: 60, repeatCount: 1 }),
+      controller.playCue({ cue: "instant-order", volumePercent: 60, repeatCount: 1 }),
     ]);
 
     expect(failed1.ok).toBe(false);
@@ -663,7 +622,7 @@ describe("Desktop Notification Click Router & MV3 Offscreen Audio Player", () =>
     ]);
 
     const subThresholdSilent = await controller.playCue({
-      cue: "incoming-chat",
+      cue: "instant-order",
       volumePercent: 0.001,
       repeatCount: 0,
     });
@@ -690,7 +649,7 @@ describe("Desktop Notification Click Router & MV3 Offscreen Audio Player", () =>
     });
 
     const viaGetContexts = await getContextsController.playCue({
-      cue: "incoming-chat",
+      cue: "instant-order",
       volumePercent: 50,
       repeatCount: 0,
     });
@@ -698,7 +657,7 @@ describe("Desktop Notification Click Router & MV3 Offscreen Audio Player", () =>
     expect(getContextsCreateCalls).toBe(0);
     expect(sentCommands[1]).toEqual({
       type: OFFSCREEN_AUDIO_MESSAGE_TYPE,
-      cue: "incoming-chat",
+      cue: "instant-order",
       volume: 0.5,
       repeatCount: 1,
     });
@@ -738,7 +697,7 @@ describe("Desktop Notification Click Router & MV3 Offscreen Audio Player", () =>
       }),
       player.handleMessage({
         type: OFFSCREEN_AUDIO_MESSAGE_TYPE,
-        cue: "incoming-chat",
+        cue: "instant-order",
         volume: 0.5,
         repeatCount: 1,
       }),
@@ -747,7 +706,7 @@ describe("Desktop Notification Click Router & MV3 Offscreen Audio Player", () =>
     expect(firstResult).toEqual({ ok: false, error: "Simulated decode failure" });
     expect(secondResult).toEqual({ ok: true });
     expect(plays).toEqual([
-      { src: `chrome-extension://ext-id/${AUDIO_ASSET_PATHS["incoming-chat"]}`, volume: 0.5 },
+      { src: `chrome-extension://ext-id/${AUDIO_ASSET_PATHS["instant-order"]}`, volume: 0.5 },
     ]);
   });
 });

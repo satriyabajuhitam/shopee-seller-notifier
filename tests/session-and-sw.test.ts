@@ -600,7 +600,6 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         [STORAGE_KEYS.healthStatus]: {
           monitoringEnabled: true,
           ordersTabOpen: true,
-          webchatTabOpen: false,
           sessionState: "authenticated",
           lastCheckAtMs: BASE_NOW_MS - 10_000,
           lastRefreshDeferredByIdleGuard: false,
@@ -725,7 +724,6 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         [STORAGE_KEYS.healthStatus]: {
           monitoringEnabled: true,
           ordersTabOpen: true,
-          webchatTabOpen: false,
           sessionState: "expired",
           lastCheckAtMs: BASE_NOW_MS - 30_000,
           lastRefreshDeferredByIdleGuard: false,
@@ -980,8 +978,6 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
           telegramEnabled: false,
           instantOrderVolume: 75,
           instantOrderRepeats: 2,
-          incomingChatVolume: 55,
-          incomingChatRepeats: 1,
           idleGuardSeconds: 30,
           refreshIntervalSeconds: 60,
         }),
@@ -1021,7 +1017,7 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
     // 2. Preview Audio command plays requested cue.
     const previewRes = await env.dispatchRuntimeMessage({
       type: PREVIEW_AUDIO_MESSAGE_TYPE,
-      cue: "incoming-chat",
+      cue: "instant-order",
       volumePercent: 60,
       repeatCount: 1,
     });
@@ -1029,7 +1025,7 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
     expect(env.offscreenCommands).toHaveLength(2);
     expect(env.offscreenCommands[1]).toEqual({
       type: OFFSCREEN_AUDIO_MESSAGE_TYPE,
-      cue: "incoming-chat",
+      cue: "instant-order",
       volume: 0.6,
       repeatCount: 1,
     });
@@ -1124,7 +1120,6 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         [STORAGE_KEYS.healthStatus]: {
           monitoringEnabled: true,
           ordersTabOpen: true,
-          webchatTabOpen: true,
           sessionState: "authenticated",
           lastCheckAtMs: BASE_NOW_MS - 5_000,
           lastRefreshDeferredByIdleGuard: false,
@@ -1239,7 +1234,6 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         [STORAGE_KEYS.healthStatus]: {
           monitoringEnabled: true,
           ordersTabOpen: true,
-          webchatTabOpen: false,
           sessionState: "expired",
           lastCheckAtMs: BASE_NOW_MS - 5_000,
           lastRefreshDeferredByIdleGuard: false,
@@ -1307,7 +1301,6 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         [STORAGE_KEYS.healthStatus]: {
           monitoringEnabled: true,
           ordersTabOpen: true,
-          webchatTabOpen: false,
           sessionState: "authenticated",
           lastCheckAtMs: BASE_NOW_MS - 5_000,
           lastRefreshDeferredByIdleGuard: false,
@@ -1364,7 +1357,6 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         [STORAGE_KEYS.healthStatus]: {
           monitoringEnabled: true,
           ordersTabOpen: true,
-          webchatTabOpen: false,
           sessionState: "authenticated",
           lastCheckAtMs: BASE_NOW_MS - 5_000,
           lastRefreshDeferredByIdleGuard: false,
@@ -1596,27 +1588,6 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         },
       },
     );
-    await env.dispatchRuntimeMessage(
-      {
-        source: BRIDGE_PROTOCOL_SOURCE,
-        protocolVersion: BRIDGE_PROTOCOL_VERSION,
-        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
-        payload: {
-          url: "https://seller.shopee.co.id/webchat/api/v1/conversations",
-          pageUrl: "https://seller.shopee.co.id/webchat/conversations",
-          status: 200,
-          detectedAtMs: now,
-          body: { code: 0, data: { unread_count: 1 } },
-        },
-      },
-      {
-        tab: {
-          id: 901,
-          url: "https://seller.shopee.co.id/webchat/conversations",
-        },
-      },
-    );
-
     expect(env.createdNotifications).toHaveLength(0);
     expect(env.fetchCalls).toHaveLength(0);
 
@@ -1646,7 +1617,7 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
       expect(health.success && health.data.monitoringEnabled === true).toBe(true);
     });
 
-    // 4. First observations after resume (orders & higher unread count that arrived while paused) must seed silently.
+    // 4. First observation after resume (orders that arrived while paused) must seed silently.
     await env.dispatchRuntimeMessage(
       {
         source: BRIDGE_PROTOCOL_SOURCE,
@@ -1687,31 +1658,11 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         },
       },
     );
-    await env.dispatchRuntimeMessage(
-      {
-        source: BRIDGE_PROTOCOL_SOURCE,
-        protocolVersion: BRIDGE_PROTOCOL_VERSION,
-        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
-        payload: {
-          url: "https://seller.shopee.co.id/webchat/api/v1/conversations",
-          pageUrl: "https://seller.shopee.co.id/webchat/conversations",
-          status: 200,
-          detectedAtMs: now,
-          body: { code: 0, data: { unread_count: 5 } },
-        },
-      },
-      {
-        tab: {
-          id: 901,
-          url: "https://seller.shopee.co.id/webchat/conversations",
-        },
-      },
-    );
 
     expect(env.createdNotifications).toHaveLength(0);
     expect(env.fetchCalls).toHaveLength(0);
 
-    // 5. Subsequent new order and unread count increase after resume alert normally.
+    // 5. Subsequent new order after resume alerts normally.
     now += 40_000;
     await env.dispatchRuntimeMessage(
       {
@@ -1753,38 +1704,9 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         },
       },
     );
-    await env.dispatchRuntimeMessage(
-      {
-        source: BRIDGE_PROTOCOL_SOURCE,
-        protocolVersion: BRIDGE_PROTOCOL_VERSION,
-        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
-        payload: {
-          url: "https://seller.shopee.co.id/webchat/api/v1/conversations",
-          pageUrl: "https://seller.shopee.co.id/webchat/conversations",
-          status: 200,
-          detectedAtMs: now,
-          body: {
-            code: 0,
-            data: {
-              conversation_id: "conv-resumed",
-              message_id: "msg-resumed-1",
-              sender_type: "buyer",
-              buyer_name: "sari_buyer",
-              unread_count: 6,
-            },
-          },
-        },
-      },
-      {
-        tab: {
-          id: 901,
-          url: "https://seller.shopee.co.id/webchat/conversations",
-        },
-      },
-    );
 
-    expect(env.createdNotifications).toHaveLength(2);
-    expect(env.fetchCalls).toHaveLength(2);
+    expect(env.createdNotifications).toHaveLength(1);
+    expect(env.fetchCalls).toHaveLength(1);
   });
 
   it("[SEC-01] rejects mismatched sender.id, unauthenticated bridge senders, and UI commands invoked from tab or non-extension origins", async () => {
@@ -1962,14 +1884,10 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         [`${STORAGE_KEYS.dedupState}:seller.shopee.sg`]: {
           ordersBaselineSeeded: true,
           seenOrders: [],
-          baselineUnreadCount: null,
-          lastChatAlertAtMs: null,
-          lastChatMessageId: null,
         },
         [STORAGE_KEYS.healthStatus]: {
           monitoringEnabled: true,
           ordersTabOpen: true,
-          webchatTabOpen: false,
           sessionState: "authenticated",
           lastCheckAtMs: BASE_NOW_MS - 5_000,
           lastRefreshDeferredByIdleGuard: false,

@@ -25,7 +25,6 @@ export const SellerRegionSchema = z.object({
   baseUrl: z.string().url(),
   originPattern: z.string().min(1),
   ordersUrl: z.string().url(),
-  webchatUrl: z.string().url(),
   isDefault: z.boolean(),
 });
 export type SellerRegion = z.infer<typeof SellerRegionSchema>;
@@ -42,7 +41,6 @@ function buildSellerRegion(
     baseUrl,
     originPattern: `${baseUrl}/*`,
     ordersUrl: `${baseUrl}/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc`,
-    webchatUrl: `${baseUrl}/webchat/conversations`,
     isDefault,
   };
 }
@@ -77,31 +75,16 @@ export const InstantOrderEventSchema = z.object({
 });
 export type InstantOrderEvent = z.infer<typeof InstantOrderEventSchema>;
 
-export const IncomingChatEventSchema = z.object({
-  kind: z.literal("incoming-chat"),
-  regionId: SellerRegionIdSchema,
-  conversationId: z.string().min(1).optional(),
-  messageId: z.string().min(1).optional(),
-  buyerName: z.string().min(1).optional(),
-  unreadCount: z.number().int().nonnegative(),
-  unreadDelta: z.number().int().positive(),
-  detectedAtMs: z.number().int().nonnegative(),
-  detectionSource: DetectionSourceSchema,
-});
-export type IncomingChatEvent = z.infer<typeof IncomingChatEventSchema>;
-
 export const MonitoredEventSchema = z.discriminatedUnion("kind", [
   InstantOrderEventSchema,
-  IncomingChatEventSchema,
 ]);
 export type MonitoredEvent = z.infer<typeof MonitoredEventSchema>;
 
 export const CONFIG_BOUNDS = {
   refreshIntervalSeconds: { min: 30, max: 600, default: 60 },
   idleGuardSeconds: { min: 0, max: 300, default: 30 },
-  chatCooldownSeconds: { min: 0, max: 300, default: 30 },
   volume: { min: 0, max: 100, default: 80 },
-  repeats: { min: 1, max: 5, defaultInstantOrder: 2, defaultIncomingChat: 1 },
+  repeats: { min: 1, max: 5, defaultInstantOrder: 2 },
 } as const;
 
 export const TELEGRAM_BOT_TOKEN_REGEX = /^\d+:[A-Za-z0-9_-]{10,}$/;
@@ -124,7 +107,6 @@ export const TelegramChatIdFieldSchema = z
 export const ExtensionConfigShape = {
   monitoringEnabled: z.boolean(),
   instantOrderEnabled: z.boolean(),
-  incomingChatEnabled: z.boolean(),
   enabledRegions: z
     .array(SellerRegionIdSchema)
     .min(1)
@@ -142,12 +124,6 @@ export const ExtensionConfigShape = {
     .int()
     .min(CONFIG_BOUNDS.idleGuardSeconds.min)
     .max(CONFIG_BOUNDS.idleGuardSeconds.max),
-  chatCooldownSeconds: z
-    .number()
-    .int()
-    .min(CONFIG_BOUNDS.chatCooldownSeconds.min)
-    .max(CONFIG_BOUNDS.chatCooldownSeconds.max),
-  notifyChatWhenTabActive: z.boolean(),
   desktopNotificationsEnabled: z.boolean(),
   audioAlertsEnabled: z.boolean(),
   instantOrderVolume: z
@@ -155,17 +131,7 @@ export const ExtensionConfigShape = {
     .int()
     .min(CONFIG_BOUNDS.volume.min)
     .max(CONFIG_BOUNDS.volume.max),
-  incomingChatVolume: z
-    .number()
-    .int()
-    .min(CONFIG_BOUNDS.volume.min)
-    .max(CONFIG_BOUNDS.volume.max),
   instantOrderRepeats: z
-    .number()
-    .int()
-    .min(CONFIG_BOUNDS.repeats.min)
-    .max(CONFIG_BOUNDS.repeats.max),
-  incomingChatRepeats: z
     .number()
     .int()
     .min(CONFIG_BOUNDS.repeats.min)
@@ -199,18 +165,13 @@ export type ExtensionConfig = z.infer<typeof ExtensionConfigSchema>;
 export const DEFAULT_EXTENSION_CONFIG: ExtensionConfig = {
   monitoringEnabled: true,
   instantOrderEnabled: true,
-  incomingChatEnabled: true,
   enabledRegions: [DEFAULT_SELLER_REGION_ID],
   refreshIntervalSeconds: CONFIG_BOUNDS.refreshIntervalSeconds.default,
   idleGuardSeconds: CONFIG_BOUNDS.idleGuardSeconds.default,
-  chatCooldownSeconds: CONFIG_BOUNDS.chatCooldownSeconds.default,
-  notifyChatWhenTabActive: false,
   desktopNotificationsEnabled: true,
   audioAlertsEnabled: true,
   instantOrderVolume: CONFIG_BOUNDS.volume.default,
-  incomingChatVolume: CONFIG_BOUNDS.volume.default,
   instantOrderRepeats: CONFIG_BOUNDS.repeats.defaultInstantOrder,
-  incomingChatRepeats: CONFIG_BOUNDS.repeats.defaultIncomingChat,
   telegramEnabled: false,
   telegramBotToken: "",
   telegramChatId: "",
@@ -257,7 +218,6 @@ export type TelegramDeliveryHealth = z.infer<typeof TelegramDeliveryHealthSchema
 export const HealthStatusSchema = z.object({
   monitoringEnabled: z.boolean(),
   ordersTabOpen: z.boolean(),
-  webchatTabOpen: z.boolean(),
   sessionState: ShopeeSessionStateSchema,
   lastCheckAtMs: z.number().int().nonnegative().nullable(),
   lastRefreshDeferredByIdleGuard: z.boolean(),
@@ -268,7 +228,6 @@ export type HealthStatus = z.infer<typeof HealthStatusSchema>;
 export const DEFAULT_HEALTH_STATUS: HealthStatus = {
   monitoringEnabled: true,
   ordersTabOpen: false,
-  webchatTabOpen: false,
   sessionState: "unknown",
   lastCheckAtMs: null,
   lastRefreshDeferredByIdleGuard: false,
@@ -300,7 +259,7 @@ export function createDefaultHealthStatus(monitoringEnabled = true): HealthStatu
   };
 }
 
-export type SellerTabKind = "orders" | "webchat" | "other";
+export type SellerTabKind = "orders" | "other";
 
 export function classifySellerCenterTabUrl(
   urlString: string,
@@ -327,9 +286,6 @@ export function classifySellerCenterTabUrl(
   const pathname = parsed.pathname.toLowerCase();
   if (pathname.startsWith("/account/signin")) {
     return { regionId: matchedRegion, kind: "other" };
-  }
-  if (pathname.startsWith("/webchat")) {
-    return { regionId: matchedRegion, kind: "webchat" };
   }
   if (pathname === "/portal/sale/order" || pathname === "/portal/sale/order/") {
     const typeParam = parsed.searchParams.get("type")?.toLowerCase();

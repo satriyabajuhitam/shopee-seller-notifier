@@ -38,7 +38,7 @@ export const TELEGRAM_RETRY_ALARM_PREFIX = "telegram-retry:";
 export const PendingTelegramJobSchema = z.object({
   id: z.string().min(1),
   alarmName: z.string().min(1),
-  eventKind: z.enum(["instant-order", "incoming-chat", "test"]),
+  eventKind: z.enum(["instant-order", "test"]),
   regionId: SellerRegionIdSchema.optional(),
   text: z.string().min(1),
   attempt: z.number().int().min(1).max(TELEGRAM_MAX_ATTEMPTS),
@@ -112,7 +112,7 @@ function isOrderArray(
 }
 
 function resolveBatchMetadata(batch: TelegramMessageBatch): {
-  eventKind: "instant-order" | "incoming-chat";
+  eventKind: "instant-order";
   regionId: SellerRegionId | undefined;
 } {
   if (isOrderArray(batch)) {
@@ -121,15 +121,9 @@ function resolveBatchMetadata(batch: TelegramMessageBatch): {
       regionId: batch[0]?.regionId,
     };
   }
-  if (batch.kind === "instant-order") {
-    return {
-      eventKind: "instant-order",
-      regionId: batch.orders[0]?.regionId,
-    };
-  }
   return {
-    eventKind: "incoming-chat",
-    regionId: batch.chats[0]?.regionId,
+    eventKind: "instant-order",
+    regionId: batch.orders[0]?.regionId,
   };
 }
 
@@ -253,7 +247,7 @@ export function createTelegramDispatcher(
   async function executeAttempt(params: {
     jobId: string;
     alarmName: string;
-    eventKind: "instant-order" | "incoming-chat" | "test";
+    eventKind: "instant-order" | "test";
     regionId?: SellerRegionId;
     text: string;
     attempt: number;
@@ -428,7 +422,7 @@ export function createTelegramDispatcher(
   }
 
   async function dispatchTextInternal(input: {
-    eventKind: "instant-order" | "incoming-chat" | "test";
+    eventKind: "instant-order" | "test";
     regionId?: SellerRegionId;
     text: string;
     requireEnabled: boolean;

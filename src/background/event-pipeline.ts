@@ -27,19 +27,16 @@ import {
   SELLER_REGIONS,
   SellerRegionIdSchema,
   STORAGE_KEYS,
-  type DetectionSource,
   type DiagnosticLogCategory,
   type DiagnosticLogEntry,
   type DiagnosticLogLevel,
   type ExtensionConfig,
   type HealthStatus,
-  type IncomingChatEvent,
   type InstantOrderEvent,
   type MonitoredEvent,
   type SellerRegionId,
 } from "../core/contracts.js";
 import {
-  evaluateChatObservation,
   evaluateOrdersBatch,
   parseDedupState,
   resetSessionBaseline,
@@ -49,7 +46,6 @@ import {
   extractSellerCenterRegion,
   parseDomFallbackSnapshot,
   parseInterceptedPayload,
-  type ChatUnreadState,
   type ParsePayloadResult,
 } from "../core/shopee-parser.js";
 import {
@@ -68,7 +64,6 @@ import {
 
 export interface EventPipelineNotificationChannel {
   notifyInstantOrderBatch(events: InstantOrderEvent[]): Promise<string | null>;
-  notifyIncomingChat(event: IncomingChatEvent): Promise<string>;
   notifySessionExpired?(regionId?: SellerRegionId): Promise<string>;
 }
 
@@ -116,9 +111,7 @@ export interface EventPipelineResult {
   outcome: EventPipelineOutcome;
   regionId: SellerRegionId;
   seededOrdersBaseline: boolean;
-  seededChatBaseline: boolean;
   alertedOrders: InstantOrderEvent[];
-  alertedChats: IncomingChatEvent[];
   errorMessage?: string;
 }
 
@@ -232,9 +225,6 @@ function resolveRegionIdFromInput(
 function dedupStatesEqual(left: DedupState, right: DedupState): boolean {
   if (
     left.ordersBaselineSeeded !== right.ordersBaselineSeeded ||
-    left.baselineUnreadCount !== right.baselineUnreadCount ||
-    left.lastChatAlertAtMs !== right.lastChatAlertAtMs ||
-    (left.lastChatMessageId ?? null) !== (right.lastChatMessageId ?? null) ||
     left.seenOrders.length !== right.seenOrders.length
   ) {
     return false;
@@ -267,7 +257,7 @@ function shouldEvaluateOrders(
     return false;
   }
   if (sourceKind === "intercepted") {
-    return parseResult.trackedUnreadCount === undefined;
+    return true;
   }
   if (!isPlainRecord(rawInput)) {
     return false;
@@ -310,9 +300,7 @@ function buildEmptyResult(
     outcome,
     regionId,
     seededOrdersBaseline: false,
-    seededChatBaseline: false,
     alertedOrders: [],
-    alertedChats: [],
     ...(errorMessage !== undefined ? { errorMessage } : {}),
   };
 }
@@ -632,9 +620,6 @@ export function createEventPipeline(
             nowMs: timestampMs,
           };
           if (candidate.windowFocused) {
-            if (classification.kind === "webchat" && classification.regionId === regionId) {
-              return candidate;
-            }
             if (!fallbackContext || !fallbackContext.windowFocused) {
               fallbackContext = candidate;
             }
@@ -680,7 +665,6 @@ export function createEventPipeline(
   function buildDesktopTasks(
     desktopPlans: ReturnType<typeof decideAlertDispatch>["desktop"],
     activeOrders: readonly InstantOrderEvent[],
-    activeChats: readonly IncomingChatEvent[],
     botToken: string,
   ): Array<Promise<void>> {
     if (!notifications) {
@@ -689,49 +673,19 @@ export function createEventPipeline(
 
     const tasks: Array<Promise<void>> = [];
     for (const desktopPlan of desktopPlans) {
-      if (desktopPlan.eventKind === "instant-order") {
-        const regionOrders = activeOrders.filter(
-          (order) => order.regionId === desktopPlan.regionId,
+      const regionOrders = activeOrders.filter(
+        (order) => order.regionId === desktopPlan.regionId,
+      );
+      if (regionOrders.length > 0) {
+        tasks.push(
+          runIsolatedChannelTask(
+            "system",
+            "Desktop notification failed for Instant Order",
+            botToken,
+            () => notifications.notifyInstantOrderBatch(regionOrders),
+          ),
         );
-        if (regionOrders.length > 0) {
-          tasks.push(
-            runIsolatedChannelTask(
-              "system",
-              "Desktop notification failed for Instant Order",
-              botToken,
-              () => notifications.notifyInstantOrderBatch(regionOrders),
-            ),
-          );
-        }
-        continue;
       }
-
-      const regionChats = activeChats.filter(
-        (chat) => chat.regionId === desktopPlan.regionId,
-      );
-      const firstChat = regionChats[0];
-      const lastChat = regionChats[regionChats.length - 1];
-      if (!firstChat || !lastChat) {
-        continue;
-      }
-      const combinedChat: IncomingChatEvent =
-        regionChats.length === 1
-          ? firstChat
-          : {
-              ...lastChat,
-              unreadDelta: regionChats.reduce(
-                (sum, chat) => sum + chat.unreadDelta,
-                0,
-              ),
-            };
-      tasks.push(
-        runIsolatedChannelTask(
-          "system",
-          "Desktop notification failed for Incoming Chat",
-          botToken,
-          () => notifications.notifyIncomingChat(combinedChat),
-        ),
-      );
     }
     return tasks;
   }
@@ -743,10 +697,9 @@ export function createEventPipeline(
     timestampMs: number,
   ): Promise<{
     alertedOrders: InstantOrderEvent[];
-    alertedChats: IncomingChatEvent[];
   }> {
     if (eligibleEvents.length === 0) {
-      return { alertedOrders: [], alertedChats: [] };
+      return { alertedOrders: [] };
     }
 
     const context = await resolveAlertContext(regionId, config, timestampMs);
@@ -766,28 +719,22 @@ export function createEventPipeline(
       plan.suppressed.map((entry) => entry.event),
     );
     const activeOrders: InstantOrderEvent[] = [];
-    const activeChats: IncomingChatEvent[] = [];
 
     for (const event of eligibleEvents) {
       if (suppressedSet.has(event)) {
         continue;
       }
-      if (event.kind === "instant-order") {
-        activeOrders.push(event);
-      } else {
-        activeChats.push(event);
-      }
+      activeOrders.push(event);
     }
 
-    if (activeOrders.length === 0 && activeChats.length === 0) {
-      return { alertedOrders: [], alertedChats: [] };
+    if (activeOrders.length === 0) {
+      return { alertedOrders: [] };
     }
 
     const channelTasks: Array<Promise<void>> = [
       ...buildDesktopTasks(
         plan.desktop,
         activeOrders,
-        activeChats,
         config.telegramBotToken,
       ),
       ...plan.audio.map((audioPlan) =>
@@ -820,7 +767,6 @@ export function createEventPipeline(
 
     return {
       alertedOrders: activeOrders,
-      alertedChats: activeChats,
     };
   }
 
@@ -880,16 +826,11 @@ export function createEventPipeline(
       );
     }
 
-    const chatUnreadState: ChatUnreadState = {
-      unreadCount: parsedDedup.state.baselineUnreadCount,
-      lastMessageId: parsedDedup.state.lastChatMessageId ?? null,
-    };
-
     const normalizedInput = attachFallbackRegionToInput(rawInput, regionId);
     const parseResult =
       sourceKind === "intercepted"
-        ? parseInterceptedPayload(normalizedInput, { nowMs, chatUnreadState })
-        : parseDomFallbackSnapshot(normalizedInput, { nowMs, chatUnreadState });
+        ? parseInterceptedPayload(normalizedInput, { nowMs })
+        : parseDomFallbackSnapshot(normalizedInput, { nowMs });
 
     if (parseResult.diagnostics.some((diag) => diag.code === "NON_SHOPEE_ORIGIN")) {
       return buildEmptyResult("ignored", regionId);
@@ -921,19 +862,12 @@ export function createEventPipeline(
     }
 
     const orderEvents: InstantOrderEvent[] = [];
-    const chatEvents: IncomingChatEvent[] = [];
     for (const event of parseResult.events) {
-      const aligned = alignEventRegion(event, regionId);
-      if (aligned.kind === "instant-order") {
-        orderEvents.push(aligned);
-      } else {
-        chatEvents.push(aligned);
-      }
+      orderEvents.push(alignEventRegion(event, regionId));
     }
 
     let workingState: DedupState = parsedDedup.state;
     let seededOrdersBaseline = false;
-    let seededChatBaseline = false;
     const eligibleEvents: MonitoredEvent[] = [];
 
     if (shouldEvaluateOrders(sourceKind, rawInput, parseResult, orderEvents)) {
@@ -941,61 +875,6 @@ export function createEventPipeline(
       workingState = ordersEval.nextState;
       seededOrdersBaseline = ordersEval.seededBaseline;
       eligibleEvents.push(...ordersEval.events);
-    }
-
-    const defaultDetectionSource: DetectionSource =
-      sourceKind === "intercepted" ? "network-intercept" : "dom-fallback";
-
-    if (workingState.baselineUnreadCount === null) {
-      if (
-        parseResult.trackedUnreadCount !== undefined &&
-        parseResult.trackedUnreadCount !== null
-      ) {
-        const seedChatEval = evaluateChatObservation(
-          workingState,
-          {
-            regionId,
-            unreadCount: parseResult.trackedUnreadCount,
-            messageId: chatEvents[0]?.messageId ?? chatUnreadState.lastMessageId ?? undefined,
-            detectionSource: chatEvents[0]?.detectionSource ?? defaultDetectionSource,
-            detectedAtMs: currentNowMs,
-          },
-          config,
-          currentNowMs,
-        );
-        workingState = seedChatEval.nextState;
-        seededChatBaseline = seedChatEval.seededBaseline;
-      }
-    } else if (chatEvents.length > 0) {
-      for (const chatEvent of chatEvents) {
-        const chatEval = evaluateChatObservation(
-          workingState,
-          chatEvent,
-          config,
-          currentNowMs,
-        );
-        workingState = chatEval.nextState;
-        if (chatEval.event) {
-          eligibleEvents.push(chatEval.event);
-        }
-      }
-    } else if (
-      parseResult.trackedUnreadCount !== undefined &&
-      parseResult.trackedUnreadCount !== null
-    ) {
-      const syncChatEval = evaluateChatObservation(
-        workingState,
-        {
-          regionId,
-          unreadCount: parseResult.trackedUnreadCount,
-          messageId: chatUnreadState.lastMessageId ?? undefined,
-          detectionSource: defaultDetectionSource,
-          detectedAtMs: currentNowMs,
-        },
-        config,
-        currentNowMs,
-      );
-      workingState = syncChatEval.nextState;
     }
 
     // Write-before-emit invariant: persist deduplication state BEFORE dispatching any alerts.
@@ -1014,7 +893,7 @@ export function createEventPipeline(
       }
     }
 
-    const { alertedOrders, alertedChats } = await dispatchAlerts(
+    const { alertedOrders } = await dispatchAlerts(
       eligibleEvents,
       regionId,
       config,
@@ -1027,9 +906,7 @@ export function createEventPipeline(
       outcome: "processed",
       regionId,
       seededOrdersBaseline,
-      seededChatBaseline,
       alertedOrders,
-      alertedChats,
     };
   }
 

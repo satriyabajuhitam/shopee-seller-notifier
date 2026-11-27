@@ -15,7 +15,10 @@ import {
   updateValidatedConfig,
 } from "../src/core/config.js";
 import {
+  classifySellerCenterTabUrl,
+  DEFAULT_HEALTH_STATUS,
   DEFAULT_SELLER_REGION_ID,
+  HealthStatusSchema,
   OPTIONAL_SELLER_REGION_IDS,
   SELLER_REGIONS,
   STORAGE_KEYS,
@@ -65,22 +68,24 @@ describe("Configuration Contracts, Storage Isolation & Seller Region Permissions
     expect(config).toEqual({
       monitoringEnabled: true,
       instantOrderEnabled: true,
-      incomingChatEnabled: true,
       enabledRegions: ["seller.shopee.co.id"],
       refreshIntervalSeconds: 60,
       idleGuardSeconds: 30,
-      chatCooldownSeconds: 30,
-      notifyChatWhenTabActive: false,
       desktopNotificationsEnabled: true,
       audioAlertsEnabled: true,
       instantOrderVolume: 80,
-      incomingChatVolume: 80,
       instantOrderRepeats: 2,
-      incomingChatRepeats: 1,
       telegramEnabled: false,
       telegramBotToken: "",
       telegramChatId: "",
     });
+    expect("webchatTabOpen" in DEFAULT_HEALTH_STATUS).toBe(false);
+    expect(
+      classifySellerCenterTabUrl(
+        "https://seller.shopee.co.id/webchat/conversations",
+        ["seller.shopee.co.id"],
+      ),
+    ).toEqual({ regionId: "seller.shopee.co.id", kind: "other" });
   });
 
   it("[ERR-CONF-01] rejects out-of-range storage fields, applies safe defaults, and records a schema-recovery diagnostic entry", async () => {
@@ -90,7 +95,6 @@ describe("Configuration Contracts, Storage Isolation & Seller Region Permissions
         instantOrderRepeats: 4,
         refreshIntervalSeconds: 5,
         instantOrderVolume: 150,
-        chatCooldownSeconds: -10,
       },
     });
     const storage = createChromeLocalStorageAdapter(fake.area);
@@ -99,7 +103,6 @@ describe("Configuration Contracts, Storage Isolation & Seller Region Permissions
 
     expect(config.refreshIntervalSeconds).toBe(60);
     expect(config.instantOrderVolume).toBe(80);
-    expect(config.chatCooldownSeconds).toBe(30);
     expect(config.monitoringEnabled).toBe(false);
     expect(config.instantOrderRepeats).toBe(4);
 
@@ -112,7 +115,6 @@ describe("Configuration Contracts, Storage Isolation & Seller Region Permissions
     });
     expect(diagnostics[0]?.message).toContain("refreshIntervalSeconds");
     expect(diagnostics[0]?.message).toContain("instantOrderVolume");
-    expect(diagnostics[0]?.message).toContain("chatCooldownSeconds");
   });
 
   it("[ERR-CONF-02] fails with explicit per-field errors without persisting or echoing raw Bot Token into diagnostic logs", async () => {
@@ -127,7 +129,6 @@ describe("Configuration Contracts, Storage Isolation & Seller Region Permissions
         telegramBotToken: badToken,
         telegramChatId: "abc invalid",
         instantOrderRepeats: 0,
-        incomingChatRepeats: 10,
       },
       { nowMs: () => 1_700_000_000_100 },
     );
@@ -137,7 +138,6 @@ describe("Configuration Contracts, Storage Isolation & Seller Region Permissions
       expect(result1.errors.telegramBotToken).toBeTruthy();
       expect(result1.errors.telegramChatId).toBeTruthy();
       expect(result1.errors.instantOrderRepeats).toBeTruthy();
-      expect(result1.errors.incomingChatRepeats).toBeTruthy();
     }
 
     // Also reject empty chat ID when telegramEnabled is true
@@ -384,7 +384,6 @@ describe("Configuration Contracts, Storage Isolation & Seller Region Permissions
         telegramChatId: "987654321",
         refreshIntervalSeconds: 5,
         instantOrderVolume: 150,
-        chatCooldownSeconds: -10,
       },
     });
     const storage = createChromeLocalStorageAdapter(fake.area);
@@ -393,7 +392,6 @@ describe("Configuration Contracts, Storage Isolation & Seller Region Permissions
 
     expect(config.refreshIntervalSeconds).toBe(60);
     expect(config.instantOrderVolume).toBe(80);
-    expect(config.chatCooldownSeconds).toBe(30);
     expect(config.idleGuardSeconds).toBe(45);
     expect(config.enabledRegions).toEqual(["seller.shopee.co.id", "seller.shopee.com.my"]);
     expect(config.telegramEnabled).toBe(true);
@@ -491,5 +489,36 @@ describe("Configuration Contracts, Storage Isolation & Seller Region Permissions
         }),
       ]),
     );
+  });
+
+  it("ignores legacy stored chat config and health fields cleanly without triggering recovery errors", async () => {
+    const fake = createFakeStorageArea({
+      [STORAGE_KEYS.config]: {
+        monitoringEnabled: true,
+        instantOrderEnabled: true,
+        incomingChatEnabled: false,
+        chatCooldownSeconds: 45,
+        notifyChatWhenTabActive: true,
+        incomingChatVolume: 65,
+        incomingChatRepeats: 3,
+      },
+    });
+    const storage = createChromeLocalStorageAdapter(fake.area);
+    const config = await loadValidatedConfig(storage, { nowMs: () => 1_700_000_000_500 });
+
+    expect(config.monitoringEnabled).toBe(true);
+    expect(config.instantOrderEnabled).toBe(true);
+    expect("incomingChatEnabled" in config).toBe(false);
+    expect("chatCooldownSeconds" in config).toBe(false);
+    expect(await loadDiagnosticLog(storage)).toEqual([]);
+
+    const healthParsed = HealthStatusSchema.safeParse({
+      ...DEFAULT_HEALTH_STATUS,
+      webchatTabOpen: true,
+    });
+    expect(healthParsed.success).toBe(true);
+    if (healthParsed.success) {
+      expect("webchatTabOpen" in healthParsed.data).toBe(false);
+    }
   });
 });

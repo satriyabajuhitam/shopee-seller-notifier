@@ -98,13 +98,6 @@ export function parseConfigWithRecovery(
       defaults.instantOrderEnabled,
       recoveredFields,
     ),
-    incomingChatEnabled: recoverField(
-      raw,
-      "incomingChatEnabled",
-      ExtensionConfigShape.incomingChatEnabled,
-      defaults.incomingChatEnabled,
-      recoveredFields,
-    ),
     enabledRegions: Array.from(
       new Set(
         recoverField(
@@ -130,20 +123,6 @@ export function parseConfigWithRecovery(
       defaults.idleGuardSeconds,
       recoveredFields,
     ),
-    chatCooldownSeconds: recoverField(
-      raw,
-      "chatCooldownSeconds",
-      ExtensionConfigShape.chatCooldownSeconds,
-      defaults.chatCooldownSeconds,
-      recoveredFields,
-    ),
-    notifyChatWhenTabActive: recoverField(
-      raw,
-      "notifyChatWhenTabActive",
-      ExtensionConfigShape.notifyChatWhenTabActive,
-      defaults.notifyChatWhenTabActive,
-      recoveredFields,
-    ),
     desktopNotificationsEnabled: recoverField(
       raw,
       "desktopNotificationsEnabled",
@@ -165,25 +144,11 @@ export function parseConfigWithRecovery(
       defaults.instantOrderVolume,
       recoveredFields,
     ),
-    incomingChatVolume: recoverField(
-      raw,
-      "incomingChatVolume",
-      ExtensionConfigShape.incomingChatVolume,
-      defaults.incomingChatVolume,
-      recoveredFields,
-    ),
     instantOrderRepeats: recoverField(
       raw,
       "instantOrderRepeats",
       ExtensionConfigShape.instantOrderRepeats,
       defaults.instantOrderRepeats,
-      recoveredFields,
-    ),
-    incomingChatRepeats: recoverField(
-      raw,
-      "incomingChatRepeats",
-      ExtensionConfigShape.incomingChatRepeats,
-      defaults.incomingChatRepeats,
       recoveredFields,
     ),
     telegramEnabled: recoverField(

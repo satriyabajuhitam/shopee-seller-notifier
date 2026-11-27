@@ -1,14 +1,7 @@
 import { z } from "zod";
 import {
-  DetectionSourceSchema,
-  IncomingChatEventSchema,
-  SellerRegionIdSchema,
-  type DetectionSource,
   type DiagnosticLogEntry,
-  type ExtensionConfig,
-  type IncomingChatEvent,
   type InstantOrderEvent,
-  type SellerRegionId,
 } from "./contracts.js";
 
 /** 7 days in milliseconds (`7 * 24 * 60 * 60 * 1000`). */
@@ -26,48 +19,13 @@ export type SeenOrderEntry = z.infer<typeof SeenOrderEntrySchema>;
 export const DedupStateSchema = z.object({
   ordersBaselineSeeded: z.boolean(),
   seenOrders: z.array(SeenOrderEntrySchema),
-  baselineUnreadCount: z.number().int().nonnegative().nullable(),
-  lastChatAlertAtMs: z.number().int().nonnegative().nullable(),
-  lastChatMessageId: z.string().min(1).nullable().optional(),
 });
 export type DedupState = z.infer<typeof DedupStateSchema>;
-
-export const ChatObservationSchema = z.object({
-  kind: z.literal("incoming-chat").optional(),
-  regionId: SellerRegionIdSchema,
-  conversationId: z.string().min(1).optional(),
-  messageId: z.string().min(1).optional(),
-  buyerName: z.string().min(1).optional(),
-  unreadCount: z.number().int().nonnegative(),
-  unreadDelta: z.number().int().positive().optional(),
-  detectedAtMs: z.number().int().nonnegative().optional(),
-  detectionSource: DetectionSourceSchema,
-});
-export interface ChatObservation {
-  kind?: "incoming-chat";
-  regionId: SellerRegionId;
-  conversationId?: string;
-  messageId?: string;
-  buyerName?: string;
-  unreadCount: number;
-  unreadDelta?: number;
-  detectedAtMs?: number;
-  detectionSource: DetectionSource;
-}
-
-export type ChatCooldownConfig = Pick<ExtensionConfig, "chatCooldownSeconds">;
 
 export interface OrdersBatchEvaluationResult {
   nextState: DedupState;
   events: InstantOrderEvent[];
   seededBaseline: boolean;
-}
-
-export interface ChatObservationEvaluationResult {
-  nextState: DedupState;
-  event: IncomingChatEvent | null;
-  seededBaseline: boolean;
-  suppressedByCooldown: boolean;
 }
 
 export interface ParseDedupStateResult {
@@ -130,9 +88,6 @@ export function createEmptyDedupState(): DedupState {
   return {
     ordersBaselineSeeded: false,
     seenOrders: [],
-    baselineUnreadCount: null,
-    lastChatAlertAtMs: null,
-    lastChatMessageId: null,
   };
 }
 
@@ -144,9 +99,6 @@ export function resetSessionBaseline(state: DedupState): DedupState {
   return {
     ordersBaselineSeeded: false,
     seenOrders: state.seenOrders.map((entry) => ({ ...entry })),
-    baselineUnreadCount: null,
-    lastChatAlertAtMs: state.lastChatAlertAtMs,
-    lastChatMessageId: null,
   };
 }
 
@@ -183,9 +135,6 @@ export function parseDedupState(
     state: {
       ordersBaselineSeeded: parsed.data.ordersBaselineSeeded,
       seenOrders: capSeenOrders(Array.from(normalizedSeen.values())),
-      baselineUnreadCount: parsed.data.baselineUnreadCount,
-      lastChatAlertAtMs: parsed.data.lastChatAlertAtMs,
-      lastChatMessageId: parsed.data.lastChatMessageId ?? null,
     },
     recovered: false,
     diagnosticEntry: null,
@@ -227,135 +176,8 @@ export function evaluateOrdersBatch(
     nextState: {
       ordersBaselineSeeded: true,
       seenOrders: prunedEntries,
-      baselineUnreadCount: state.baselineUnreadCount,
-      lastChatAlertAtMs: state.lastChatAlertAtMs,
-      lastChatMessageId: state.lastChatMessageId ?? null,
     },
     events: alertableEvents,
     seededBaseline: isBaselineSeed,
-  };
-}
-
-/**
- * Evaluates a Webchat observation against the tracked unread baseline and Alert Cooldown.
- * Seeds the first observation silently, tracks downward unread drops without alerting,
- * and collapses rapid bursts inside `[lastChatAlertAtMs, lastChatAlertAtMs + cooldownMs)`.
- */
-export function evaluateChatObservation(
-  state: DedupState,
-  chat: ChatObservation,
-  config: ChatCooldownConfig,
-  nowMs: number,
-): ChatObservationEvaluationResult {
-  const safeNowMs = toNonNegativeInt(nowMs);
-  const validatedChat = ChatObservationSchema.parse(chat);
-  const unreadCount = validatedChat.unreadCount;
-  const nextMessageId = validatedChat.messageId ?? state.lastChatMessageId ?? null;
-  const clonedOrders = state.seenOrders.map((entry) => ({ ...entry }));
-
-  if (state.baselineUnreadCount === null) {
-    return {
-      nextState: {
-        ordersBaselineSeeded: state.ordersBaselineSeeded,
-        seenOrders: clonedOrders,
-        baselineUnreadCount: unreadCount,
-        lastChatAlertAtMs: state.lastChatAlertAtMs,
-        lastChatMessageId: nextMessageId,
-      },
-      event: null,
-      seededBaseline: true,
-      suppressedByCooldown: false,
-    };
-  }
-
-  if (unreadCount < state.baselineUnreadCount) {
-    return {
-      nextState: {
-        ordersBaselineSeeded: state.ordersBaselineSeeded,
-        seenOrders: clonedOrders,
-        baselineUnreadCount: unreadCount,
-        lastChatAlertAtMs: state.lastChatAlertAtMs,
-        lastChatMessageId: nextMessageId,
-      },
-      event: null,
-      seededBaseline: false,
-      suppressedByCooldown: false,
-    };
-  }
-
-  const unreadIncrease = unreadCount - state.baselineUnreadCount;
-  const isNewMessageId =
-    validatedChat.messageId !== undefined &&
-    validatedChat.messageId !== state.lastChatMessageId &&
-    unreadCount > 0;
-
-  if (unreadIncrease <= 0 && !isNewMessageId) {
-    return {
-      nextState: {
-        ordersBaselineSeeded: state.ordersBaselineSeeded,
-        seenOrders: clonedOrders,
-        baselineUnreadCount: state.baselineUnreadCount,
-        lastChatAlertAtMs: state.lastChatAlertAtMs,
-        lastChatMessageId: nextMessageId,
-      },
-      event: null,
-      seededBaseline: false,
-      suppressedByCooldown: false,
-    };
-  }
-
-  const safeCooldownSeconds = Number.isFinite(config.chatCooldownSeconds)
-    ? Math.max(0, config.chatCooldownSeconds)
-    : 0;
-  const cooldownMs = safeCooldownSeconds * 1_000;
-  const inCooldown =
-    state.lastChatAlertAtMs !== null &&
-    safeNowMs >= state.lastChatAlertAtMs &&
-    safeNowMs - state.lastChatAlertAtMs < cooldownMs;
-
-  if (inCooldown) {
-    return {
-      nextState: {
-        ordersBaselineSeeded: state.ordersBaselineSeeded,
-        seenOrders: clonedOrders,
-        baselineUnreadCount: unreadCount,
-        lastChatAlertAtMs: state.lastChatAlertAtMs,
-        lastChatMessageId: nextMessageId,
-      },
-      event: null,
-      seededBaseline: false,
-      suppressedByCooldown: true,
-    };
-  }
-
-  const emittedEvent = IncomingChatEventSchema.parse({
-    kind: "incoming-chat",
-    regionId: validatedChat.regionId,
-    ...(validatedChat.conversationId !== undefined
-      ? { conversationId: validatedChat.conversationId }
-      : {}),
-    ...(validatedChat.messageId !== undefined
-      ? { messageId: validatedChat.messageId }
-      : {}),
-    ...(validatedChat.buyerName !== undefined
-      ? { buyerName: validatedChat.buyerName }
-      : {}),
-    unreadCount,
-    unreadDelta: unreadIncrease > 0 ? unreadIncrease : 1,
-    detectedAtMs: validatedChat.detectedAtMs ?? safeNowMs,
-    detectionSource: validatedChat.detectionSource,
-  });
-
-  return {
-    nextState: {
-      ordersBaselineSeeded: state.ordersBaselineSeeded,
-      seenOrders: clonedOrders,
-      baselineUnreadCount: unreadCount,
-      lastChatAlertAtMs: safeNowMs,
-      lastChatMessageId: nextMessageId,
-    },
-    event: emittedEvent,
-    seededBaseline: false,
-    suppressedByCooldown: false,
   };
 }

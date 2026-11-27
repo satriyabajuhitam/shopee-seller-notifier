@@ -14,7 +14,6 @@ import {
   HealthStatusSchema,
   STORAGE_KEYS,
   type ExtensionConfig,
-  type IncomingChatEvent,
   type InstantOrderEvent,
 } from "../src/core/contracts.js";
 import {
@@ -103,7 +102,6 @@ function makeTelegramConfig(
     ...DEFAULT_EXTENSION_CONFIG,
     monitoringEnabled: true,
     instantOrderEnabled: true,
-    incomingChatEnabled: true,
     telegramEnabled: true,
     telegramBotToken: TEST_BOT_TOKEN,
     telegramChatId: TEST_CHAT_ID,
@@ -127,25 +125,8 @@ function makeOrder(
   };
 }
 
-function makeChat(
-  overrides: Partial<IncomingChatEvent> = {},
-): IncomingChatEvent {
-  return {
-    kind: "incoming-chat",
-    regionId: "seller.shopee.co.id",
-    conversationId: "conv-901",
-    messageId: "msg-44",
-    buyerName: "budi_shopper",
-    unreadCount: 5,
-    unreadDelta: 2,
-    detectedAtMs: BASE_NOW_MS,
-    detectionSource: "network-intercept",
-    ...overrides,
-  };
-}
-
 describe("Telegram Direct Bot API Client, Retry Dispatcher & Fail-Fast Diagnostics", () => {
-  it("[TG-01] delivers actionable Instant Order and Incoming Chat Telegram DMs directly with zero buyer PII and updates Health Status healthy", async () => {
+  it("[TG-01] delivers actionable Instant Order Telegram DMs directly with zero buyer PII and updates Health Status healthy", async () => {
     const fakeStorage = createFakeStorageArea({
       [STORAGE_KEYS.config]: makeTelegramConfig(),
     });
@@ -203,25 +184,6 @@ describe("Telegram Direct Bot API Client, Retry Dispatcher & Fail-Fast Diagnosti
     );
     expect(orderPayload.text).not.toContain("+628123456789");
     expect(orderPayload.text).not.toContain("Jl. Sudirman No. 10");
-
-    currentMs += 5_000;
-    const chatResult = await dispatcher.dispatchBatch({
-      kind: "incoming-chat",
-      chats: [makeChat()],
-    });
-
-    expect(chatResult.outcome).toBe("sent");
-    expect(fetchCalls).toHaveLength(2);
-    const chatPayload = TelegramSendBodySchema.parse(
-      JSON.parse(fetchCalls[1]?.body ?? "{}"),
-    );
-    expect(chatPayload.chat_id).toBe(TEST_CHAT_ID);
-    expect(chatPayload.text).toContain("💬 CHAT PEMBELI BARU");
-    expect(chatPayload.text).toContain("+2 pesan baru");
-    expect(chatPayload.text).toContain("budi_shopper");
-    expect(chatPayload.text).toContain(
-      "https://seller.shopee.co.id/webchat/conversations",
-    );
 
     const health = HealthStatusSchema.parse(
       fakeStorage.store.get(STORAGE_KEYS.healthStatus),
@@ -794,16 +756,19 @@ describe("Telegram Direct Bot API Client, Retry Dispatcher & Fail-Fast Diagnosti
       nowMs: () => BASE_NOW_MS,
     });
 
-    const [resOrder, resChat] = await Promise.all([
+    const [resOrder, resSecondOrder] = await Promise.all([
       dispatcher.dispatchBatch({ kind: "instant-order", orders: [makeOrder()] }),
-      dispatcher.dispatchBatch({ kind: "incoming-chat", chats: [makeChat()] }),
+      dispatcher.dispatchBatch({
+        kind: "instant-order",
+        orders: [makeOrder({ orderSn: "261127SECOND01" })],
+      }),
     ]);
 
     expect(resOrder.outcome).toBe("retry-scheduled");
-    expect(resChat.outcome).toBe("retry-scheduled");
-    if (resOrder.outcome === "retry-scheduled" && resChat.outcome === "retry-scheduled") {
-      expect(resOrder.jobId).not.toBe(resChat.jobId);
-      expect(resOrder.alarmName).not.toBe(resChat.alarmName);
+    expect(resSecondOrder.outcome).toBe("retry-scheduled");
+    if (resOrder.outcome === "retry-scheduled" && resSecondOrder.outcome === "retry-scheduled") {
+      expect(resOrder.jobId).not.toBe(resSecondOrder.jobId);
+      expect(resOrder.alarmName).not.toBe(resSecondOrder.alarmName);
 
       const jobs = await dispatcher.getPendingJobs();
       expect(jobs).toHaveLength(2);
@@ -824,14 +789,14 @@ describe("Telegram Direct Bot API Client, Retry Dispatcher & Fail-Fast Diagnosti
       expect(firstAlarmOutcome?.outcome).toBe("sent");
       expect(fetchCount).toBe(3);
 
-      // Only the chat job remains pending
+      // Only the second job remains pending
       const remaining = await dispatcher.getPendingJobs();
       expect(remaining).toHaveLength(1);
-      expect(remaining[0]?.id).toBe(resChat.jobId);
+      expect(remaining[0]?.id).toBe(resSecondOrder.jobId);
 
       // Complete the second job
-      const chatAlarmOutcome = await dispatcher.handleAlarm(resChat.alarmName);
-      expect(chatAlarmOutcome?.outcome).toBe("sent");
+      const secondAlarmOutcome = await dispatcher.handleAlarm(resSecondOrder.alarmName);
+      expect(secondAlarmOutcome?.outcome).toBe("sent");
       expect(await dispatcher.getPendingJobs()).toEqual([]);
     }
 
@@ -876,8 +841,8 @@ describe("Telegram Direct Bot API Client, Retry Dispatcher & Fail-Fast Diagnosti
     });
 
     const specialResult = await dispatcher.dispatchBatch({
-      kind: "incoming-chat",
-      chats: [makeChat({ buyerName: "Budi <VIP> & *Promo*_2026" })],
+      kind: "instant-order",
+      orders: [makeOrder({ itemSummary: "Produk <VIP> & *Promo*_2026" })],
     });
     expect(specialResult.outcome).toBe("sent");
 
@@ -885,7 +850,7 @@ describe("Telegram Direct Bot API Client, Retry Dispatcher & Fail-Fast Diagnosti
       JSON.parse(capturedBodies[0] ?? "{}"),
     );
     expect(parsedSpecial.parse_mode).toBeUndefined();
-    expect(parsedSpecial.text).toContain("Budi <VIP> & *Promo*_2026");
+    expect(parsedSpecial.text).toContain("Produk <VIP> & *Promo*_2026");
 
     const longText = "A".repeat(TELEGRAM_MAX_MESSAGE_LENGTH + 250);
     const longResult = await sendTelegramMessage(

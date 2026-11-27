@@ -428,7 +428,7 @@ function buildTelegramCard(doc: OptionsDocument) {
   const telegramEnabledRow = buildSwitchRow(doc, {
     id: "telegram-enabled",
     label: "Enable Telegram alerts",
-    hint: "Send instant-order and incoming-chat alerts to your Telegram chat.",
+    hint: "Send instant-order alerts to your Telegram chat.",
   });
 
   const tokenGroup = doc.createElement("div");
@@ -545,22 +545,10 @@ function buildTimingCard(doc: OptionsDocument) {
     label: "Instant Order alerts",
     hint: "Alert on paid To-Process Instant Courier orders.",
   });
-  const incomingChatEnabledRow = buildSwitchRow(doc, {
-    id: "incoming-chat-enabled",
-    label: "Incoming Chat alerts",
-    hint: "Alert when buyer unread chat counts increase.",
-  });
-  const notifyChatActiveRow = buildSwitchRow(doc, {
-    id: "notify-chat-when-tab-active",
-    label: "Always notify chat when tab is active",
-    hint: "Override suppression when the Shopee Seller tab is currently focused.",
-  });
   doc.append(
     monitoringToggleList,
     monitoringEnabledRow.row,
     instantOrderEnabledRow.row,
-    incomingChatEnabledRow.row,
-    notifyChatActiveRow.row,
   );
 
   const timingGrid = doc.createElement("div");
@@ -580,25 +568,15 @@ function buildTimingCard(doc: OptionsDocument) {
     min: CONFIG_BOUNDS.idleGuardSeconds.min,
     max: CONFIG_BOUNDS.idleGuardSeconds.max,
   });
-  const chatCooldownField = buildNumberField(doc, {
-    id: "chat-cooldown-seconds",
-    label: "Alert Cooldown for chat (seconds)",
-    hint: `Allowed range: ${CONFIG_BOUNDS.chatCooldownSeconds.min}–${CONFIG_BOUNDS.chatCooldownSeconds.max}s.`,
-    min: CONFIG_BOUNDS.chatCooldownSeconds.min,
-    max: CONFIG_BOUNDS.chatCooldownSeconds.max,
-  });
-  doc.append(timingGrid, refreshField.group, idleGuardField.group, chatCooldownField.group);
+  doc.append(timingGrid, refreshField.group, idleGuardField.group);
   doc.append(card, heading, monitoringToggleList, timingGrid);
 
   return {
     card,
     monitoringEnabledInput: monitoringEnabledRow.input,
     instantOrderEnabledInput: instantOrderEnabledRow.input,
-    incomingChatEnabledInput: incomingChatEnabledRow.input,
-    notifyChatActiveInput: notifyChatActiveRow.input,
     refreshField,
     idleGuardField,
-    chatCooldownField,
   };
 }
 
@@ -693,23 +671,13 @@ function buildAudioCard(doc: OptionsDocument) {
     feedbackId: "preview-instant-order-audio-feedback",
   });
 
-  const chatAudio = buildAudioSubcard(doc, {
-    title: "Incoming Chat Audio",
-    volumeId: "incoming-chat-volume",
-    repeatsId: "incoming-chat-repeats",
-    previewButtonId: "preview-incoming-chat-audio-btn",
-    previewButtonLabel: "Preview Incoming Chat Audio",
-    feedbackId: "preview-incoming-chat-audio-feedback",
-  });
-
-  doc.append(card, heading, alertChannelsList, orderAudio.box, chatAudio.box);
+  doc.append(card, heading, alertChannelsList, orderAudio.box);
 
   return {
     card,
     desktopNotificationsInput: desktopNotificationsRow.input,
     audioAlertsInput: audioAlertsRow.input,
     orderAudio,
-    chatAudio,
   };
 }
 
@@ -913,14 +881,14 @@ function bindTokenVisibilityToggle(
 }
 
 function bindAudioPreviewHandler(options: {
-  cue: "instant-order" | "incoming-chat";
+  cue: "instant-order";
   button: OptionsButtonElement;
   feedbackEl: OptionsDomElement;
   volumeInput: OptionsInputElement;
   volumeErrorEl: OptionsDomElement;
   repeatsInput: OptionsInputElement;
   repeatsErrorEl: OptionsDomElement;
-  inFlightAudioPreviews: Set<"instant-order" | "incoming-chat">;
+  inFlightAudioPreviews: Set<"instant-order">;
   runtime: OptionsRuntimeApi;
   getBotToken: () => string;
 }): void {
@@ -1340,7 +1308,7 @@ export async function initOptionsController(
   let diagnosticRefreshSeq = 0;
   const dirtyFields = new Set<keyof ExtensionConfig>();
   const inFlightRegionRequests = new Set<SellerRegionId>();
-  const inFlightAudioPreviews = new Set<"instant-order" | "incoming-chat">();
+  const inFlightAudioPreviews = new Set<"instant-order">();
 
   const fieldErrorEntries: Array<
     readonly [
@@ -1359,10 +1327,6 @@ export async function initOptionsController(
       { input: timing.idleGuardField.input, errorEl: timing.idleGuardField.errorEl },
     ],
     [
-      "chatCooldownSeconds",
-      { input: timing.chatCooldownField.input, errorEl: timing.chatCooldownField.errorEl },
-    ],
-    [
       "instantOrderVolume",
       {
         input: audio.orderAudio.volumeField.input,
@@ -1374,20 +1338,6 @@ export async function initOptionsController(
       {
         input: audio.orderAudio.repeatsField.input,
         errorEl: audio.orderAudio.repeatsField.errorEl,
-      },
-    ],
-    [
-      "incomingChatVolume",
-      {
-        input: audio.chatAudio.volumeField.input,
-        errorEl: audio.chatAudio.volumeField.errorEl,
-      },
-    ],
-    [
-      "incomingChatRepeats",
-      {
-        input: audio.chatAudio.repeatsField.input,
-        errorEl: audio.chatAudio.repeatsField.errorEl,
       },
     ],
   ];
@@ -1455,22 +1405,6 @@ export async function initOptionsController(
       },
     },
     {
-      key: "incomingChatEnabled",
-      input: timing.incomingChatEnabledInput,
-      eventType: "change",
-      applyToInput: (config) => {
-        timing.incomingChatEnabledInput.checked = config.incomingChatEnabled;
-      },
-    },
-    {
-      key: "notifyChatWhenTabActive",
-      input: timing.notifyChatActiveInput,
-      eventType: "change",
-      applyToInput: (config) => {
-        timing.notifyChatActiveInput.checked = config.notifyChatWhenTabActive;
-      },
-    },
-    {
       key: "refreshIntervalSeconds",
       input: timing.refreshField.input,
       eventType: "input",
@@ -1484,14 +1418,6 @@ export async function initOptionsController(
       eventType: "input",
       applyToInput: (config) => {
         timing.idleGuardField.input.value = String(config.idleGuardSeconds);
-      },
-    },
-    {
-      key: "chatCooldownSeconds",
-      input: timing.chatCooldownField.input,
-      eventType: "input",
-      applyToInput: (config) => {
-        timing.chatCooldownField.input.value = String(config.chatCooldownSeconds);
       },
     },
     {
@@ -1526,22 +1452,6 @@ export async function initOptionsController(
         audio.orderAudio.repeatsField.input.value = String(config.instantOrderRepeats);
       },
     },
-    {
-      key: "incomingChatVolume",
-      input: audio.chatAudio.volumeField.input,
-      eventType: "input",
-      applyToInput: (config) => {
-        audio.chatAudio.volumeField.input.value = String(config.incomingChatVolume);
-      },
-    },
-    {
-      key: "incomingChatRepeats",
-      input: audio.chatAudio.repeatsField.input,
-      eventType: "input",
-      applyToInput: (config) => {
-        audio.chatAudio.repeatsField.input.value = String(config.incomingChatRepeats);
-      },
-    },
   ];
 
   function syncFormFromConfig(
@@ -1568,17 +1478,12 @@ export async function initOptionsController(
     return {
       monitoringEnabled: timing.monitoringEnabledInput.checked,
       instantOrderEnabled: timing.instantOrderEnabledInput.checked,
-      incomingChatEnabled: timing.incomingChatEnabledInput.checked,
       refreshIntervalSeconds: parseIntegerInputValue(timing.refreshField.input.value),
       idleGuardSeconds: parseIntegerInputValue(timing.idleGuardField.input.value),
-      chatCooldownSeconds: parseIntegerInputValue(timing.chatCooldownField.input.value),
-      notifyChatWhenTabActive: timing.notifyChatActiveInput.checked,
       desktopNotificationsEnabled: audio.desktopNotificationsInput.checked,
       audioAlertsEnabled: audio.audioAlertsInput.checked,
       instantOrderVolume: parseIntegerInputValue(audio.orderAudio.volumeField.input.value),
-      incomingChatVolume: parseIntegerInputValue(audio.chatAudio.volumeField.input.value),
       instantOrderRepeats: parseIntegerInputValue(audio.orderAudio.repeatsField.input.value),
-      incomingChatRepeats: parseIntegerInputValue(audio.chatAudio.repeatsField.input.value),
       telegramEnabled: telegram.telegramEnabledInput.checked,
       telegramBotToken: telegram.tokenInput.value.trim(),
       telegramChatId: telegram.chatIdInput.value.trim(),
@@ -1636,19 +1541,6 @@ export async function initOptionsController(
     volumeErrorEl: audio.orderAudio.volumeField.errorEl,
     repeatsInput: audio.orderAudio.repeatsField.input,
     repeatsErrorEl: audio.orderAudio.repeatsField.errorEl,
-    inFlightAudioPreviews,
-    runtime,
-    getBotToken: () => currentConfig.telegramBotToken,
-  });
-
-  bindAudioPreviewHandler({
-    cue: "incoming-chat",
-    button: audio.chatAudio.previewBtn,
-    feedbackEl: audio.chatAudio.feedbackEl,
-    volumeInput: audio.chatAudio.volumeField.input,
-    volumeErrorEl: audio.chatAudio.volumeField.errorEl,
-    repeatsInput: audio.chatAudio.repeatsField.input,
-    repeatsErrorEl: audio.chatAudio.repeatsField.errorEl,
     inFlightAudioPreviews,
     runtime,
     getBotToken: () => currentConfig.telegramBotToken,

@@ -297,4 +297,30 @@ describe("Shopee Instant Order Parser & DOM Fallback", () => {
     expect(serialized).not.toContain("buyer_phone");
     expect(serialized).not.toContain("shipping_address");
   });
+
+  it("ignores Webchat payloads and chat unread DOM fields in orders-only mode", () => {
+    const webchatIntercept = parseInterceptedPayload({
+      url: "https://seller.shopee.co.id/webchat/api/v1.2/conversations",
+      status: 200,
+      detectedAtMs: 1_732_680_050_000,
+      body: {
+        conversations: [
+          {
+            conversation_id: "conv-1",
+            unread_count: 3,
+            sender_type: "buyer",
+          },
+        ],
+      },
+    });
+    expect(webchatIntercept.events).toEqual([]);
+    expect(webchatIntercept.sessionExpired).toBe(false);
+
+    const domWithChatBadge = parseDomFallbackSnapshot({
+      url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+      detectedAtMs: 1_732_680_050_000,
+      chatUnreadCount: 4,
+    });
+    expect(domWithChatBadge.events).toEqual([]);
+  });
 });

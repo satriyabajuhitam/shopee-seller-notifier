@@ -9,15 +9,13 @@ import {
   type EventPipelineTelegramChannel,
 } from "../src/background/event-pipeline.js";
 import type { TelegramDispatchResult } from "../src/background/telegram-dispatcher.js";
-import type { AlertDispatchContext, TelegramDispatchPlan } from "../src/core/alert-policy.js";
+import type { TelegramDispatchPlan } from "../src/core/alert-policy.js";
 import { loadDiagnosticLog } from "../src/core/config.js";
 import {
   DEFAULT_EXTENSION_CONFIG,
   DIAGNOSTIC_LOG_MAX_ENTRIES,
-  HealthStatusSchema,
   STORAGE_KEYS,
   type ExtensionConfig,
-  type IncomingChatEvent,
   type InstantOrderEvent,
   type SellerRegionId,
 } from "../src/core/contracts.js";
@@ -101,7 +99,6 @@ function createFakeStorage(
 
 function createFakeChannels(onCall?: (channel: string) => void) {
   const desktopOrderBatches: InstantOrderEvent[][] = [];
-  const desktopChats: IncomingChatEvent[] = [];
   const audioRequests: AudioPlayCueRequest[] = [];
   const telegramPlans: TelegramDispatchPlan[] = [];
 
@@ -110,11 +107,6 @@ function createFakeChannels(onCall?: (channel: string) => void) {
       onCall?.("desktop");
       desktopOrderBatches.push(events);
       return `notif-order-${desktopOrderBatches.length}`;
-    },
-    async notifyIncomingChat(event: IncomingChatEvent): Promise<string> {
-      onCall?.("desktop");
-      desktopChats.push(event);
-      return `notif-chat-${desktopChats.length}`;
     },
   };
 
@@ -148,7 +140,6 @@ function createFakeChannels(onCall?: (channel: string) => void) {
     audio,
     telegram,
     desktopOrderBatches,
-    desktopChats,
     audioRequests,
     telegramPlans,
   };
@@ -200,39 +191,6 @@ function makeOrderEnvelope(
   };
 }
 
-function makeChatEnvelope(
-  unreadCount: number,
-  options: {
-    detectedAtMs?: number;
-    regionId?: SellerRegionId;
-    buyerName?: string;
-    messageId?: string;
-  } = {},
-) {
-  const regionId = options.regionId ?? "seller.shopee.co.id";
-  return {
-    url: `https://${regionId}/webchat/api/v1/conversations`,
-    pageUrl: `https://${regionId}/webchat/conversations`,
-    status: 200,
-    regionId,
-    detectedAtMs: options.detectedAtMs ?? BASE_NOW_MS,
-    body: {
-      code: 0,
-      data: {
-        conversations: [
-          {
-            conversation_id: "conv-101",
-            message_id: options.messageId,
-            buyer_name: options.buyerName ?? "Andi",
-            unread_count: unreadCount,
-            sender_type: "buyer",
-          },
-        ],
-      },
-    },
-  };
-}
-
 describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", () => {
   it("[EDGE-HYB-02] serializes concurrent multi-tab messages per Seller Region so a duplicate order alerts only once", async () => {
     const fakeStorage = createFakeStorage(
@@ -241,9 +199,6 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
         [STORAGE_KEYS.dedupState]: {
           ordersBaselineSeeded: true,
           seenOrders: [{ orderSn: "261127OLD0001", recordedAtMs: BASE_NOW_MS - 60_000 }],
-          baselineUnreadCount: null,
-          lastChatAlertAtMs: null,
-          lastChatMessageId: null,
         },
       },
       { delayMs: 10 },
@@ -455,9 +410,6 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
         [STORAGE_KEYS.dedupState]: {
           ordersBaselineSeeded: true,
           seenOrders: [],
-          baselineUnreadCount: null,
-          lastChatAlertAtMs: null,
-          lastChatMessageId: null,
         },
       },
       {
@@ -484,7 +436,6 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
     expect(result.errorMessage).toContain("QUOTA_BYTES quota exceeded");
 
     expect(channels.desktopOrderBatches).toHaveLength(0);
-    expect(channels.desktopChats).toHaveLength(0);
     expect(channels.audioRequests).toHaveLength(0);
     expect(channels.telegramPlans).toHaveLength(0);
 
@@ -534,69 +485,6 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
     ).toBe(true);
   });
 
-  it("coordinates Incoming Chat baseline seeding, Alert Cooldown, active-tab suppression, and Health Status updates", async () => {
-    const fakeStorage = createFakeStorage({
-      [STORAGE_KEYS.config]: makeConfig({ chatCooldownSeconds: 30 }),
-    });
-    const channels = createFakeChannels();
-    let now = BASE_NOW_MS;
-    let context: AlertDispatchContext = {
-      windowFocused: false,
-      activeTabKind: "none",
-    };
-
-    const pipeline = createEventPipeline({
-      storage: fakeStorage.adapter,
-      notifications: channels.notifications,
-      audio: channels.audio,
-      telegram: channels.telegram,
-      nowMs: () => now,
-      getAlertContext: () => context,
-    });
-
-    // Initial unread count 5 seeds baseline silently.
-    const seedResult = await pipeline.ingestInterceptedPayload(
-      makeChatEnvelope(5, { detectedAtMs: now }),
-    );
-    expect(seedResult.seededChatBaseline).toBe(true);
-    expect(seedResult.alertedChats).toHaveLength(0);
-
-    // Increase to 6 while unfocused -> alerts.
-    now += 10_000;
-    const alertResult = await pipeline.ingestInterceptedPayload(
-      makeChatEnvelope(6, { detectedAtMs: now }),
-    );
-    expect(alertResult.alertedChats).toHaveLength(1);
-    expect(channels.desktopChats).toHaveLength(1);
-    expect(channels.audioRequests).toHaveLength(1);
-    expect(channels.telegramPlans).toHaveLength(1);
-
-    // Increase to 7 within 30s cooldown -> suppressed by Alert Cooldown.
-    now += 10_000;
-    const cooldownResult = await pipeline.ingestInterceptedPayload(
-      makeChatEnvelope(7, { detectedAtMs: now }),
-    );
-    expect(cooldownResult.alertedChats).toHaveLength(0);
-    expect(channels.desktopChats).toHaveLength(1);
-
-    // Increase to 8 outside cooldown while Webchat tab is active & focused -> suppressed by active-tab policy.
-    now += 35_000;
-    context = {
-      windowFocused: true,
-      activeTabKind: "webchat",
-      activeTabRegionId: "seller.shopee.co.id",
-    };
-    const activeTabResult = await pipeline.ingestInterceptedPayload(
-      makeChatEnvelope(8, { detectedAtMs: now }),
-    );
-    expect(activeTabResult.alertedChats).toHaveLength(0);
-    expect(channels.desktopChats).toHaveLength(1);
-
-    const health = HealthStatusSchema.parse(fakeStorage.store.get(STORAGE_KEYS.healthStatus));
-    expect(health.lastCheckAtMs).toBe(now);
-    expect(health.monitoringEnabled).toBe(true);
-  });
-
   it("ingests DOM fallback snapshots and runtime bridge messages while bounding diagnostic log to 20 entries", async () => {
     const existingLogs = Array.from({ length: 22 }, (_v, idx) => ({
       id: `seed-${idx}`,
@@ -616,9 +504,6 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
       [STORAGE_KEYS.dedupState]: {
         ordersBaselineSeeded: true,
         seenOrders: [],
-        baselineUnreadCount: null,
-        lastChatAlertAtMs: null,
-        lastChatMessageId: null,
       },
     });
     const channels = createFakeChannels();
@@ -678,9 +563,6 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
       [STORAGE_KEYS.dedupState]: {
         ordersBaselineSeeded: true,
         seenOrders: [],
-        baselineUnreadCount: null,
-        lastChatAlertAtMs: null,
-        lastChatMessageId: null,
       },
     });
     const channels = createFakeChannels();
@@ -783,9 +665,6 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
       [`${STORAGE_KEYS.dedupState}:seller.shopee.com.my`]: {
         ordersBaselineSeeded: true,
         seenOrders: [],
-        baselineUnreadCount: null,
-        lastChatAlertAtMs: null,
-        lastChatMessageId: null,
       },
     });
     const channels = createFakeChannels();
@@ -842,62 +721,6 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
     expect(channels.desktopOrderBatches).toHaveLength(1);
   });
 
-  it("suppresses Incoming Chat via deps.tabs when a focused second window has an active Webchat tab", async () => {
-    const fakeStorage = createFakeStorage({
-      [STORAGE_KEYS.config]: makeConfig({ notifyChatWhenTabActive: false }),
-      [STORAGE_KEYS.dedupState]: {
-        ordersBaselineSeeded: true,
-        seenOrders: [],
-        baselineUnreadCount: 2,
-        lastChatAlertAtMs: null,
-        lastChatMessageId: null,
-      },
-    });
-    const channels = createFakeChannels();
-
-    const pipeline = createEventPipeline({
-      storage: fakeStorage.adapter,
-      notifications: channels.notifications,
-      audio: channels.audio,
-      telegram: channels.telegram,
-      nowMs: () => BASE_NOW_MS,
-      tabs: {
-        async queryTabs() {
-          return [
-            {
-              id: 1,
-              windowId: 10,
-              active: true,
-              url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
-            },
-            {
-              id: 2,
-              windowId: 20,
-              active: true,
-              url: "https://seller.shopee.co.id/webchat/conversations",
-            },
-          ];
-        },
-        async getWindow(windowId: number) {
-          return {
-            id: windowId,
-            focused: windowId === 20,
-          };
-        },
-      },
-    });
-
-    const result = await pipeline.ingestInterceptedPayload(
-      makeChatEnvelope(3, { detectedAtMs: BASE_NOW_MS }),
-    );
-
-    expect(result.outcome).toBe("processed");
-    expect(result.alertedChats).toEqual([]);
-    expect(channels.desktopChats).toHaveLength(0);
-    expect(channels.audioRequests).toHaveLength(0);
-    expect(channels.telegramPlans).toHaveLength(0);
-  });
-
   it("isolates storage read failures cleanly without breaking subsequent region queue execution", async () => {
     let failNextGet = true;
     const base = createFakeStorage({
@@ -905,9 +728,6 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
       [STORAGE_KEYS.dedupState]: {
         ordersBaselineSeeded: true,
         seenOrders: [],
-        baselineUnreadCount: null,
-        lastChatAlertAtMs: null,
-        lastChatMessageId: null,
       },
     });
     const flakyStorage = {

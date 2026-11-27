@@ -458,16 +458,10 @@ describe("Frameworkless Options Configuration Page & Redacted Diagnostic Log", (
     requireElement(root, "telegram-chat-id").setInputValue(VALID_CHAT_ID);
     requireElement(root, "refresh-interval-seconds").setInputValue("90");
     requireElement(root, "idle-guard-seconds").setInputValue("45");
-    requireElement(root, "chat-cooldown-seconds").setInputValue("120");
-    requireElement(root, "notify-chat-when-tab-active").toggle(true);
     requireElement(root, "instant-order-volume").setInputValue("65");
     requireElement(root, "instant-order-repeats").setInputValue("3");
-    requireElement(root, "incoming-chat-volume").setInputValue("50");
-    requireElement(root, "incoming-chat-repeats").setInputValue("2");
 
     requireElement(root, "preview-instant-order-audio-btn").click();
-    await flushMicrotasks();
-    requireElement(root, "preview-incoming-chat-audio-btn").click();
     await flushMicrotasks();
 
     expect(runtimeMessages).toContainEqual({
@@ -476,14 +470,7 @@ describe("Frameworkless Options Configuration Page & Redacted Diagnostic Log", (
       volumePercent: 65,
       repeatCount: 3,
     });
-    expect(runtimeMessages).toContainEqual({
-      type: PREVIEW_AUDIO_MESSAGE_TYPE,
-      cue: "incoming-chat",
-      volumePercent: 50,
-      repeatCount: 2,
-    });
     expect(requireElement(root, "preview-instant-order-audio-feedback").getAttribute("data-status")).toBe("pass");
-    expect(requireElement(root, "preview-incoming-chat-audio-feedback").getAttribute("data-status")).toBe("pass");
 
     const form = requireElement(root, "options-form");
     const submitResult = form.submit();
@@ -503,12 +490,8 @@ describe("Frameworkless Options Configuration Page & Redacted Diagnostic Log", (
       telegramChatId: VALID_CHAT_ID,
       refreshIntervalSeconds: 90,
       idleGuardSeconds: 45,
-      chatCooldownSeconds: 120,
-      notifyChatWhenTabActive: true,
       instantOrderVolume: 65,
       instantOrderRepeats: 3,
-      incomingChatVolume: 50,
-      incomingChatRepeats: 2,
     });
     expect(store.get(STORAGE_KEYS.config)).toEqual(persisted);
 
@@ -848,19 +831,13 @@ describe("Frameworkless Options Configuration Page & Redacted Diagnostic Log", (
       "test-telegram-feedback",
       "monitoring-enabled",
       "instant-order-enabled",
-      "incoming-chat-enabled",
-      "notify-chat-when-tab-active",
       "refresh-interval-seconds",
       "idle-guard-seconds",
-      "chat-cooldown-seconds",
       "desktop-notifications-enabled",
       "audio-alerts-enabled",
       "instant-order-volume",
       "instant-order-repeats",
       "preview-instant-order-audio-btn",
-      "incoming-chat-volume",
-      "incoming-chat-repeats",
-      "preview-incoming-chat-audio-btn",
       "save-settings-btn",
       "save-feedback",
       "region-feedback",
@@ -910,11 +887,8 @@ describe("Frameworkless Options Configuration Page & Redacted Diagnostic Log", (
     // Decimal, empty, and out-of-bounds numeric fields block save
     requireElement(root, "refresh-interval-seconds").setInputValue("60.5");
     requireElement(root, "idle-guard-seconds").setInputValue("");
-    requireElement(root, "chat-cooldown-seconds").setInputValue("301");
     requireElement(root, "instant-order-volume").setInputValue("-1");
     requireElement(root, "instant-order-repeats").setInputValue("6");
-    requireElement(root, "incoming-chat-volume").setInputValue("101");
-    requireElement(root, "incoming-chat-repeats").setInputValue("0");
     requireElement(root, "telegram-enabled").toggle(true);
 
     requireElement(root, "options-form").submit();
@@ -923,11 +897,8 @@ describe("Frameworkless Options Configuration Page & Redacted Diagnostic Log", (
     for (const invalidId of [
       "refresh-interval-seconds",
       "idle-guard-seconds",
-      "chat-cooldown-seconds",
       "instant-order-volume",
       "instant-order-repeats",
-      "incoming-chat-volume",
-      "incoming-chat-repeats",
       "telegram-bot-token",
       "telegram-chat-id",
     ]) {
@@ -945,24 +916,24 @@ describe("Frameworkless Options Configuration Page & Redacted Diagnostic Log", (
     expect(sendMessageSpy).not.toHaveBeenCalled();
     expect(requireElement(root, "test-telegram-feedback").getAttribute("data-status")).toBe("fail");
 
-    // Out-of-bounds repeat count blocks Incoming Chat audio preview
-    requireElement(root, "incoming-chat-volume").setInputValue("0");
-    requireElement(root, "incoming-chat-repeats").setInputValue("6");
-    requireElement(root, "preview-incoming-chat-audio-btn").click();
+    // Out-of-bounds repeat count blocks Instant Order audio preview
+    requireElement(root, "instant-order-volume").setInputValue("0");
+    requireElement(root, "instant-order-repeats").setInputValue("6");
+    requireElement(root, "preview-instant-order-audio-btn").click();
     await flushMicrotasks();
     expect(sendMessageSpy).not.toHaveBeenCalled();
 
     // Valid 0% volume with valid repeat count triggers muted audio preview feedback
-    requireElement(root, "incoming-chat-repeats").setInputValue("1");
-    requireElement(root, "preview-incoming-chat-audio-btn").click();
+    requireElement(root, "instant-order-repeats").setInputValue("1");
+    requireElement(root, "preview-instant-order-audio-btn").click();
     await flushMicrotasks();
     expect(sendMessageSpy).toHaveBeenCalledWith({
       type: PREVIEW_AUDIO_MESSAGE_TYPE,
-      cue: "incoming-chat",
+      cue: "instant-order",
       volumePercent: 0,
       repeatCount: 1,
     });
-    const mutedFeedback = requireElement(root, "preview-incoming-chat-audio-feedback");
+    const mutedFeedback = requireElement(root, "preview-instant-order-audio-feedback");
     expect(mutedFeedback.getAttribute("data-status")).toBe("pass");
     expect(mutedFeedback.textContent ?? "").toMatch(/muted/i);
 

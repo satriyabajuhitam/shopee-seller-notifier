@@ -6,13 +6,12 @@ import {
   TELEGRAM_CHAT_ID_REGEX,
   type DiagnosticLogEntry,
   type ExtensionConfig,
-  type IncomingChatEvent,
   type InstantOrderEvent,
   type MonitoredEvent,
   type SellerRegionId,
 } from "./contracts.js";
 
-export type ActiveTabKind = "orders" | "webchat" | "other" | "none";
+export type ActiveTabKind = "orders" | "other" | "none";
 
 export interface AlertDispatchContext {
   windowFocused: boolean;
@@ -22,7 +21,7 @@ export interface AlertDispatchContext {
 }
 
 export interface DesktopNotificationPlan {
-  eventKind: "instant-order" | "incoming-chat";
+  eventKind: "instant-order";
   regionId: SellerRegionId;
   title: string;
   message: string;
@@ -31,15 +30,15 @@ export interface DesktopNotificationPlan {
 }
 
 export interface AudioAlertPlan {
-  eventKind: "instant-order" | "incoming-chat";
-  asset: "instant-order" | "incoming-chat";
+  eventKind: "instant-order";
+  asset: "instant-order";
   volumePercent: number;
   volume: number;
   repeatCount: number;
 }
 
 export interface TelegramDispatchPlan {
-  eventKind: "instant-order" | "incoming-chat";
+  eventKind: "instant-order";
   regionId: SellerRegionId;
   text: string;
   orderSns: string[];
@@ -48,10 +47,7 @@ export interface TelegramDispatchPlan {
 
 export interface SuppressedEventRecord {
   event: MonitoredEvent;
-  reason:
-    | "monitoring-disabled"
-    | "event-type-disabled"
-    | "active-webchat-tab-focused";
+  reason: "monitoring-disabled" | "event-type-disabled";
 }
 
 export interface AlertDispatchPlan {
@@ -65,12 +61,10 @@ export interface AlertDispatchPlan {
 
 export type TelegramMessageBatch =
   | { kind: "instant-order"; orders: readonly InstantOrderEvent[] }
-  | { kind: "incoming-chat"; chats: readonly IncomingChatEvent[] }
   | readonly InstantOrderEvent[];
 
 const ORDERS_DEEP_LINK_PATH =
   "/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc";
-const WEBCHAT_DEEP_LINK_PATH = "/webchat/conversations";
 
 function scrubTextPii(value: string): string {
   return scrubPiiText(value, { replacement: "[REDACTED]" });
@@ -162,39 +156,6 @@ function formatInstantOrdersTelegram(
   return lines.join("\n");
 }
 
-function formatIncomingChatsTelegram(
-  chats: readonly IncomingChatEvent[],
-  regionBaseUrl?: string,
-): string {
-  const firstChat = chats[0];
-  if (!firstChat) {
-    return "";
-  }
-  const baseUrl = normalizeBaseUrl(regionBaseUrl, firstChat.regionId);
-  const deepLink = `${baseUrl}${WEBCHAT_DEEP_LINK_PATH}`;
-  const totalDelta = chats.reduce((sum, chat) => sum + chat.unreadDelta, 0);
-
-  const lines: string[] = ["💬 CHAT PEMBELI BARU"];
-  for (const chat of chats) {
-    const scrubbedBuyer = chat.buyerName ? scrubTextPii(chat.buyerName) : "";
-    const buyerPart = scrubbedBuyer.length > 0 ? ` dari ${scrubbedBuyer}` : "";
-    lines.push(
-      `• +${chat.unreadDelta} pesan baru${buyerPart} (total belum dibaca: ${chat.unreadCount})`,
-    );
-  }
-  if (chats.length > 1) {
-    lines.push(`Total pesan baru: +${totalDelta}`);
-  }
-
-  const latestDetectedMs = chats.reduce(
-    (max, chat) => (chat.detectedAtMs > max ? chat.detectedAtMs : max),
-    firstChat.detectedAtMs,
-  );
-  lines.push(`Waktu: ${formatTimestamp(latestDetectedMs)}`);
-  lines.push(`Buka Chat: ${deepLink}`);
-  return lines.join("\n");
-}
-
 function isOrderArray(
   batch: TelegramMessageBatch,
 ): batch is readonly InstantOrderEvent[] {
@@ -208,10 +169,7 @@ export function formatTelegramMessage(
   if (isOrderArray(batch)) {
     return formatInstantOrdersTelegram(batch, regionBaseUrl);
   }
-  if (batch.kind === "instant-order") {
-    return formatInstantOrdersTelegram(batch.orders, regionBaseUrl);
-  }
-  return formatIncomingChatsTelegram(batch.chats, regionBaseUrl);
+  return formatInstantOrdersTelegram(batch.orders, regionBaseUrl);
 }
 
 function hasValidTelegramCredentials(config: ExtensionConfig): boolean {
@@ -260,52 +218,6 @@ function buildInstantOrdersDesktopPlan(
   };
 }
 
-function buildIncomingChatsDesktopPlan(
-  regionId: SellerRegionId,
-  chats: readonly IncomingChatEvent[],
-): DesktopNotificationPlan | null {
-  const firstChat = chats[0];
-  if (!firstChat) {
-    return null;
-  }
-  const totalDelta = chats.reduce((sum, chat) => sum + chat.unreadDelta, 0);
-  const buyerNames = Array.from(
-    new Set(
-      chats
-        .map((chat) => (chat.buyerName ? scrubTextPii(chat.buyerName) : ""))
-        .filter((name) => name.length > 0),
-    ),
-  );
-  const buyerLabel = buyerNames.length > 0 ? ` (${buyerNames.join(", ")})` : "";
-  const latestUnread = chats[chats.length - 1]?.unreadCount ?? firstChat.unreadCount;
-
-  return {
-    eventKind: "incoming-chat",
-    regionId,
-    title: "💬 CHAT PEMBELI BARU",
-    message: `+${totalDelta} pesan baru${buyerLabel} — ${latestUnread} belum dibaca`,
-    targetUrl: SELLER_REGIONS[regionId].webchatUrl,
-    orderSns: [],
-  };
-}
-
-function shouldSuppressChatForActiveTab(
-  event: IncomingChatEvent,
-  context: AlertDispatchContext,
-  config: ExtensionConfig,
-): boolean {
-  if (config.notifyChatWhenTabActive) {
-    return false;
-  }
-  if (!context.windowFocused || context.activeTabKind !== "webchat") {
-    return false;
-  }
-  if (context.activeTabRegionId !== undefined) {
-    return context.activeTabRegionId === event.regionId;
-  }
-  return true;
-}
-
 function appendToRegionGroup<T>(
   groups: Map<SellerRegionId, T[]>,
   regionId: SellerRegionId,
@@ -321,15 +233,12 @@ function appendToRegionGroup<T>(
 
 function partitionEligibleEvents(
   events: readonly MonitoredEvent[],
-  context: AlertDispatchContext,
   config: ExtensionConfig,
 ): {
   ordersByRegion: Map<SellerRegionId, InstantOrderEvent[]>;
-  chatsByRegion: Map<SellerRegionId, IncomingChatEvent[]>;
   suppressed: SuppressedEventRecord[];
 } {
   const ordersByRegion = new Map<SellerRegionId, InstantOrderEvent[]>();
-  const chatsByRegion = new Map<SellerRegionId, IncomingChatEvent[]>();
   const suppressed: SuppressedEventRecord[] = [];
 
   for (const event of events) {
@@ -338,29 +247,15 @@ function partitionEligibleEvents(
       continue;
     }
 
-    if (event.kind === "instant-order") {
-      if (!config.instantOrderEnabled) {
-        suppressed.push({ event, reason: "event-type-disabled" });
-        continue;
-      }
-      appendToRegionGroup(ordersByRegion, event.regionId, event);
-      continue;
-    }
-
-    if (!config.incomingChatEnabled) {
+    if (!config.instantOrderEnabled) {
       suppressed.push({ event, reason: "event-type-disabled" });
       continue;
     }
 
-    if (shouldSuppressChatForActiveTab(event, context, config)) {
-      suppressed.push({ event, reason: "active-webchat-tab-focused" });
-      continue;
-    }
-
-    appendToRegionGroup(chatsByRegion, event.regionId, event);
+    appendToRegionGroup(ordersByRegion, event.regionId, event);
   }
 
-  return { ordersByRegion, chatsByRegion, suppressed };
+  return { ordersByRegion, suppressed };
 }
 
 function resolveDiagnosticTimestampMs(
@@ -384,9 +279,8 @@ export function decideAlertDispatch(
   const telegram: TelegramDispatchPlan[] = [];
   const diagnostics: DiagnosticLogEntry[] = [];
 
-  const { ordersByRegion, chatsByRegion, suppressed } = partitionEligibleEvents(
+  const { ordersByRegion, suppressed } = partitionEligibleEvents(
     events,
-    context,
     config,
   );
   const telegramValid = hasValidTelegramCredentials(config);
@@ -418,32 +312,6 @@ export function decideAlertDispatch(
     }
   }
 
-  let hasEligibleChats = false;
-  for (const [regionId, chats] of chatsByRegion) {
-    if (chats.length === 0) {
-      continue;
-    }
-    hasEligibleChats = true;
-    const region = SELLER_REGIONS[regionId];
-
-    if (config.desktopNotificationsEnabled) {
-      const desktopPlan = buildIncomingChatsDesktopPlan(regionId, chats);
-      if (desktopPlan) {
-        desktop.push(desktopPlan);
-      }
-    }
-
-    if (config.telegramEnabled && telegramValid) {
-      telegram.push({
-        eventKind: "incoming-chat",
-        regionId,
-        text: formatTelegramMessage({ kind: "incoming-chat", chats }, region.baseUrl),
-        orderSns: [],
-        deepLinkUrl: region.webchatUrl,
-      });
-    }
-  }
-
   if (hasEligibleOrders && config.audioAlertsEnabled) {
     audio.push({
       eventKind: "instant-order",
@@ -454,20 +322,10 @@ export function decideAlertDispatch(
     });
   }
 
-  if (hasEligibleChats && config.audioAlertsEnabled) {
-    audio.push({
-      eventKind: "incoming-chat",
-      asset: "incoming-chat",
-      volumePercent: config.incomingChatVolume,
-      volume: config.incomingChatVolume / 100,
-      repeatCount: config.incomingChatRepeats,
-    });
-  }
-
   let telegramSkippedReason: "disabled" | "missing-credentials" | null = null;
   if (!config.telegramEnabled) {
     telegramSkippedReason = "disabled";
-  } else if ((hasEligibleOrders || hasEligibleChats) && !telegramValid) {
+  } else if (hasEligibleOrders && !telegramValid) {
     telegramSkippedReason = "missing-credentials";
     const timestampMs = resolveDiagnosticTimestampMs(context, events);
     diagnostics.push({

@@ -5,12 +5,11 @@ import {
   DEFAULT_SELLER_REGION_ID,
   SELLER_REGIONS,
   SellerRegionIdSchema,
-  type IncomingChatEvent,
   type InstantOrderEvent,
   type SellerRegionId,
 } from "../core/contracts.js";
 
-export type NotificationTargetKind = "instant-order" | "incoming-chat" | "session-expired";
+export type NotificationTargetKind = "instant-order" | "session-expired";
 
 export interface MonitoredTabTarget {
   tabId: number;
@@ -39,7 +38,6 @@ export interface NotificationRouterDeps {
 export interface NotificationRouter {
   notifyInstantOrder(event: InstantOrderEvent): Promise<string>;
   notifyInstantOrderBatch(events: InstantOrderEvent[]): Promise<string | null>;
-  notifyIncomingChat(event: IncomingChatEvent): Promise<string>;
   notifySessionExpired(regionId?: SellerRegionId): Promise<string>;
   notifyTest(regionId?: SellerRegionId): Promise<string>;
   handleNotificationClick(notificationId: string): Promise<void>;
@@ -55,13 +53,12 @@ interface NotificationRoute {
 const NOTIFICATION_ID_PREFIX = "ssn";
 const MAX_TRACKED_ROUTES = 200;
 
-function resolveFallbackUrl(kind: NotificationTargetKind, regionId: SellerRegionId): string {
-  const region = SELLER_REGIONS[regionId];
-  return kind === "incoming-chat" ? region.webchatUrl : region.ordersUrl;
+function resolveFallbackUrl(regionId: SellerRegionId): string {
+  return SELLER_REGIONS[regionId].ordersUrl;
 }
 
 function isTargetKind(value: string): value is NotificationTargetKind {
-  return value === "instant-order" || value === "incoming-chat" || value === "session-expired";
+  return value === "instant-order" || value === "session-expired";
 }
 
 function encodeNotificationId(
@@ -90,7 +87,7 @@ function decodeNotificationRoute(notificationId: string): NotificationRoute | nu
   return {
     kind: rawKind,
     regionId: parsedRegion.data,
-    fallbackUrl: resolveFallbackUrl(rawKind, parsedRegion.data),
+    fallbackUrl: resolveFallbackUrl(parsedRegion.data),
   };
 }
 
@@ -103,15 +100,6 @@ function formatInstantOrderMessage(event: InstantOrderEvent): string {
     segments.push(event.itemSummary);
   }
   return segments.join(" • ");
-}
-
-function formatIncomingChatMessage(event: IncomingChatEvent): string {
-  const unreadLabel =
-    event.unreadDelta === 1 ? "1 pesan baru" : `${event.unreadDelta} pesan baru`;
-  if (event.buyerName) {
-    return `${event.buyerName}: ${unreadLabel}`;
-  }
-  return unreadLabel;
 }
 
 export function createNotificationRouter(deps: NotificationRouterDeps): NotificationRouter {
@@ -171,7 +159,7 @@ export function createNotificationRouter(deps: NotificationRouterDeps): Notifica
     const route: NotificationRoute = {
       kind,
       regionId,
-      fallbackUrl: resolveFallbackUrl(kind, regionId),
+      fallbackUrl: resolveFallbackUrl(regionId),
     };
     trackRoute(notificationId, route);
 
@@ -263,14 +251,6 @@ export function createNotificationRouter(deps: NotificationRouterDeps): Notifica
         message: `Orders: ${orderSns}${remainder}`,
         priority: 2,
         requireInteraction: true,
-      });
-    },
-
-    async notifyIncomingChat(event: IncomingChatEvent): Promise<string> {
-      return emitNotification("incoming-chat", event.regionId, {
-        title: "Chat Pembeli Baru",
-        message: formatIncomingChatMessage(event),
-        priority: 1,
       });
     },
 

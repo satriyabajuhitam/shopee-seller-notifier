@@ -698,7 +698,6 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
 
     expect(evaluation.protectedTabIds).toEqual([101, 102]);
     expect(evaluation.trackedOrdersTabIds).toEqual([101]);
-    expect(evaluation.trackedWebchatTabIds).toEqual([102]);
     expect(evaluation.scheduledTargetTabId).toBe(101);
     expect(evaluation.missingOrdersTabWarning).toBe(false);
 
@@ -715,7 +714,6 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
       fakeStorage.store.get(STORAGE_KEYS.healthStatus),
     );
     expect(storedHealth.ordersTabOpen).toBe(true);
-    expect(storedHealth.webchatTabOpen).toBe(true);
     expect(storedHealth.monitoringEnabled).toBe(true);
   });
 
@@ -843,7 +841,6 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
 
     expect(fakeChrome.createCalls).toHaveLength(0);
     expect(evaluation.ordersTabOpen).toBe(false);
-    expect(evaluation.webchatTabOpen).toBe(true);
     expect(evaluation.missingOrdersTabWarning).toBe(true);
     expect(evaluation.quickOpenOrdersUrl).toBe(
       "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
@@ -860,7 +857,6 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
     );
     expect(storedHealth.monitoringEnabled).toBe(true);
     expect(storedHealth.ordersTabOpen).toBe(false);
-    expect(storedHealth.webchatTabOpen).toBe(true);
 
     // Also evaluate via registerAndSchedule tick: still never calls chrome.tabs.create
     const tickEvaluation = await coordinator.registerAndSchedule();
@@ -1103,18 +1099,18 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
   it("attaches DOM MutationObserver after DOMContentLoaded at document_start and throttles Idle Guard interaction forwarding", () => {
     let currentNowMs = BASE_NOW_MS;
     const env = createFakeContentEnvironment(
-      "https://seller.shopee.co.id/webchat/conversations",
+      "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
     );
     let observedTarget: unknown = null;
     let triggerMutation: (() => void) | null = null;
-    const unreadBadge = { textContent: "4" };
+    const instantBanner = { textContent: "Pesanan Instant perlu diproses" };
 
     const docWithDeferredBody = {
       ...env.fakeDocument,
       body: null as unknown,
       querySelector(selector: string) {
-        if (selector.includes("chat-unread")) {
-          return unreadBadge;
+        if (selector.includes("instant-banner")) {
+          return instantBanner;
         }
         return null;
       },
@@ -1147,7 +1143,7 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
     expect(env.runtimeMessages).toHaveLength(1);
     expect(env.runtimeMessages[0]).toMatchObject({
       type: "dom-fallback",
-      payload: { chatUnreadCount: 4 },
+      payload: { bannerText: "Pesanan Instant perlu diproses" },
     });
     expect(triggerMutation).not.toBeNull();
 

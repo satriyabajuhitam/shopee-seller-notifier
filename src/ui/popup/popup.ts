@@ -369,16 +369,9 @@ export async function initPopupController(
     hint: "Alert on new Shopee Instant orders",
     ariaLabel: "Instant Order Alerts",
   });
-  const incomingChatToggle = buildToggleRow(doc, {
-    inputId: "toggle-incoming-chat",
-    label: "Incoming Chat",
-    hint: "Alert on new unread buyer messages",
-    ariaLabel: "Incoming Chat Alerts",
-  });
 
   masterToggle.input.checked = currentConfig.monitoringEnabled;
   instantOrderToggle.input.checked = currentConfig.instantOrderEnabled;
-  incomingChatToggle.input.checked = currentConfig.incomingChatEnabled;
 
   const toggleFeedback = doc.createElement("div");
   toggleFeedback.id = "toggle-feedback";
@@ -389,7 +382,6 @@ export async function initPopupController(
     toggleList,
     masterToggle.row,
     instantOrderToggle.row,
-    incomingChatToggle.row,
   );
   doc.append(togglesCard, togglesHeading, toggleList, toggleFeedback);
 
@@ -415,7 +407,6 @@ export async function initPopupController(
   healthGrid.className = "health-grid";
 
   const ordersRow = buildHealthRow(doc, "Orders Monitored Tab", "status-orders-tab");
-  const webchatRow = buildHealthRow(doc, "Webchat Monitored Tab", "status-webchat-tab");
   const sessionRow = buildHealthRow(doc, "Login Session", "status-session-state");
   const lastCheckRow = buildHealthRow(doc, "Last Check", "status-last-check");
   const telegramRow = buildHealthRow(doc, "Last Telegram Status", "status-telegram");
@@ -423,7 +414,6 @@ export async function initPopupController(
   doc.append(
     healthGrid,
     ordersRow.row,
-    webchatRow.row,
     sessionRow.row,
     lastCheckRow.row,
     telegramRow.row,
@@ -494,7 +484,6 @@ export async function initPopupController(
     healthSection.setAttribute("data-health-mode", "degraded");
     degradedBanner.hidden = false;
     setStatusPill(ordersRow.valueEl, "Unavailable", "degraded");
-    setStatusPill(webchatRow.valueEl, "Unavailable", "degraded");
     setStatusPill(sessionRow.valueEl, "Unavailable", "degraded");
     lastCheckRow.valueEl.className = "health-value";
     lastCheckRow.valueEl.textContent = "Unavailable";
@@ -511,11 +500,6 @@ export async function initPopupController(
       ordersRow.valueEl,
       status.ordersTabOpen ? "Open" : "Missing",
       status.ordersTabOpen ? "ok" : "warn",
-    );
-    setStatusPill(
-      webchatRow.valueEl,
-      status.webchatTabOpen ? "Open" : "Missing",
-      status.webchatTabOpen ? "ok" : "muted",
     );
 
     const sessionFormatted = formatSessionState(status.sessionState);
@@ -577,7 +561,7 @@ export async function initPopupController(
 
   function bindConfigToggle(
     input: PopupInputElement,
-    field: "monitoringEnabled" | "instantOrderEnabled" | "incomingChatEnabled",
+    field: "monitoringEnabled" | "instantOrderEnabled",
   ): void {
     input.addEventListener("change", () => {
       const nextValue = input.checked;
@@ -620,7 +604,6 @@ export async function initPopupController(
 
   bindConfigToggle(masterToggle.input, "monitoringEnabled");
   bindConfigToggle(instantOrderToggle.input, "instantOrderEnabled");
-  bindConfigToggle(incomingChatToggle.input, "incomingChatEnabled");
 
   openOrdersBtn.addEventListener("click", (event) => {
     event.preventDefault();

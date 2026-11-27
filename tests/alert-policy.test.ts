@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_EXTENSION_CONFIG,
   type ExtensionConfig,
-  type IncomingChatEvent,
   type InstantOrderEvent,
 } from "../src/core/contracts.js";
 import {
@@ -30,23 +29,6 @@ function makeOrder(
   };
 }
 
-function makeChat(
-  overrides: Partial<IncomingChatEvent> = {},
-): IncomingChatEvent {
-  return {
-    kind: "incoming-chat",
-    regionId: "seller.shopee.co.id",
-    conversationId: "conv-901",
-    messageId: "msg-44",
-    buyerName: "budi_shopper",
-    unreadCount: 2,
-    unreadDelta: 1,
-    detectedAtMs: BASE_TIME_MS,
-    detectionSource: "network-intercept",
-    ...overrides,
-  };
-}
-
 function makeEnabledConfig(
   overrides: Partial<ExtensionConfig> = {},
 ): ExtensionConfig {
@@ -54,7 +36,6 @@ function makeEnabledConfig(
     ...DEFAULT_EXTENSION_CONFIG,
     monitoringEnabled: true,
     instantOrderEnabled: true,
-    incomingChatEnabled: true,
     desktopNotificationsEnabled: true,
     audioAlertsEnabled: true,
     telegramEnabled: true,
@@ -105,63 +86,6 @@ describe("Alert Policy & Message Formatter", () => {
     expect(plan.telegram[0]?.text).toContain("GoSend Instant");
     expect(plan.telegram[0]?.text).toContain(
       "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
-    );
-  });
-
-  it("[POL-02] suppresses Incoming Chat across Desktop, Audio, and Telegram while Webchat Monitored Tab is active and focused", () => {
-    const config = makeEnabledConfig({ notifyChatWhenTabActive: false });
-    const context: AlertDispatchContext = {
-      windowFocused: true,
-      activeTabKind: "webchat",
-      activeTabRegionId: "seller.shopee.co.id",
-      nowMs: BASE_TIME_MS,
-    };
-    const chat = makeChat();
-
-    const plan = decideAlertDispatch([chat], context, config);
-
-    expect(plan.desktop).toEqual([]);
-    expect(plan.audio).toEqual([]);
-    expect(plan.telegram).toEqual([]);
-    expect(plan.suppressed).toEqual([
-      { event: chat, reason: "active-webchat-tab-focused" },
-    ]);
-  });
-
-  it("[POL-03] routes Incoming Chat to all enabled Alert Channels when notifyChatWhenTabActive override is enabled", () => {
-    const config = makeEnabledConfig({ notifyChatWhenTabActive: true });
-    const context: AlertDispatchContext = {
-      windowFocused: true,
-      activeTabKind: "webchat",
-      activeTabRegionId: "seller.shopee.co.id",
-      nowMs: BASE_TIME_MS,
-    };
-    const chat = makeChat();
-
-    const plan = decideAlertDispatch([chat], context, config);
-
-    expect(plan.suppressed).toEqual([]);
-    expect(plan.desktop).toHaveLength(1);
-    expect(plan.desktop[0]?.eventKind).toBe("incoming-chat");
-    expect(plan.desktop[0]?.targetUrl).toBe(
-      "https://seller.shopee.co.id/webchat/conversations",
-    );
-
-    expect(plan.audio).toHaveLength(1);
-    expect(plan.audio[0]).toEqual({
-      eventKind: "incoming-chat",
-      asset: "incoming-chat",
-      volumePercent: 80,
-      volume: 0.8,
-      repeatCount: 1,
-    });
-
-    expect(plan.telegram).toHaveLength(1);
-    expect(plan.telegram[0]?.eventKind).toBe("incoming-chat");
-    expect(plan.telegram[0]?.text).toContain("💬 CHAT PEMBELI BARU");
-    expect(plan.telegram[0]?.text).toContain("budi_shopper");
-    expect(plan.telegram[0]?.text).toContain(
-      "https://seller.shopee.co.id/webchat/conversations",
     );
   });
 
@@ -234,35 +158,29 @@ describe("Alert Policy & Message Formatter", () => {
       nowMs: BASE_TIME_MS,
     };
     const order = makeOrder("261127EDGE01");
-    const chat = makeChat();
 
-    const chatOffPlan = decideAlertDispatch(
-      [order, chat],
+    const orderOffPlan = decideAlertDispatch(
+      [order],
       context,
       makeEnabledConfig({
         monitoringEnabled: true,
-        instantOrderEnabled: true,
-        incomingChatEnabled: false,
+        instantOrderEnabled: false,
       }),
     );
 
-    expect(chatOffPlan.desktop).toHaveLength(1);
-    expect(chatOffPlan.desktop[0]?.eventKind).toBe("instant-order");
-    expect(chatOffPlan.audio).toHaveLength(1);
-    expect(chatOffPlan.audio[0]?.eventKind).toBe("instant-order");
-    expect(chatOffPlan.telegram).toHaveLength(1);
-    expect(chatOffPlan.telegram[0]?.eventKind).toBe("instant-order");
-    expect(chatOffPlan.suppressed).toEqual([
-      { event: chat, reason: "event-type-disabled" },
+    expect(orderOffPlan.desktop).toEqual([]);
+    expect(orderOffPlan.audio).toEqual([]);
+    expect(orderOffPlan.telegram).toEqual([]);
+    expect(orderOffPlan.suppressed).toEqual([
+      { event: order, reason: "event-type-disabled" },
     ]);
 
     const masterOffPlan = decideAlertDispatch(
-      [order, chat],
+      [order],
       context,
       makeEnabledConfig({
         monitoringEnabled: false,
         instantOrderEnabled: true,
-        incomingChatEnabled: true,
       }),
     );
 
@@ -271,29 +189,7 @@ describe("Alert Policy & Message Formatter", () => {
     expect(masterOffPlan.telegram).toEqual([]);
     expect(masterOffPlan.suppressed).toEqual([
       { event: order, reason: "monitoring-disabled" },
-      { event: chat, reason: "monitoring-disabled" },
     ]);
-  });
-
-  it("[EDGE-POL-02] delivers Incoming Chat alerts when Webchat tab is active inside an unfocused Chrome window", () => {
-    const config = makeEnabledConfig({ notifyChatWhenTabActive: false });
-    const context: AlertDispatchContext = {
-      windowFocused: false,
-      activeTabKind: "webchat",
-      activeTabRegionId: "seller.shopee.co.id",
-      nowMs: BASE_TIME_MS,
-    };
-    const chat = makeChat();
-
-    const plan = decideAlertDispatch([chat], context, config);
-
-    expect(plan.suppressed).toEqual([]);
-    expect(plan.desktop).toHaveLength(1);
-    expect(plan.desktop[0]?.eventKind).toBe("incoming-chat");
-    expect(plan.audio).toHaveLength(1);
-    expect(plan.audio[0]?.eventKind).toBe("incoming-chat");
-    expect(plan.telegram).toHaveLength(1);
-    expect(plan.telegram[0]?.eventKind).toBe("incoming-chat");
   });
 
   it("[ERR-POL-01] skips Telegram cleanly with a diagnostic warning when enabled without valid credentials while preserving Desktop and Audio", () => {
@@ -373,11 +269,11 @@ describe("Alert Policy & Message Formatter", () => {
     expect(groupChatPlan.diagnostics).toEqual([]);
   });
 
-  it("handles multi-region mixed batches, non-default SellerRegionId deep links, and cross-region active-tab chat suppression", () => {
-    const config = makeEnabledConfig({ notifyChatWhenTabActive: false });
+  it("handles multi-region mixed batches and non-default SellerRegionId deep links", () => {
+    const config = makeEnabledConfig();
     const context: AlertDispatchContext = {
       windowFocused: true,
-      activeTabKind: "webchat",
+      activeTabKind: "orders",
       activeTabRegionId: "seller.shopee.co.id",
       nowMs: BASE_TIME_MS,
     };
@@ -388,29 +284,16 @@ describe("Alert Policy & Message Formatter", () => {
       regionId: "seller.shopee.com.my",
       shippingService: "SPX Instant",
     });
-    const idChat = makeChat({
-      regionId: "seller.shopee.co.id",
-      conversationId: "conv-id",
-    });
-    const sgChat = makeChat({
-      regionId: "seller.shopee.sg",
-      conversationId: "conv-sg",
-      buyerName: "sg_buyer",
-      unreadCount: 4,
-      unreadDelta: 2,
-    });
 
     const plan = decideAlertDispatch(
-      [idOrder1, idOrder2, myOrder, idChat, sgChat],
+      [idOrder1, idOrder2, myOrder],
       context,
       config,
     );
 
-    expect(plan.suppressed).toEqual([
-      { event: idChat, reason: "active-webchat-tab-focused" },
-    ]);
+    expect(plan.suppressed).toEqual([]);
 
-    expect(plan.desktop).toHaveLength(3);
+    expect(plan.desktop).toHaveLength(2);
     expect(plan.desktop.map((d) => [d.regionId, d.eventKind, d.targetUrl])).toEqual([
       [
         "seller.shopee.co.id",
@@ -422,26 +305,15 @@ describe("Alert Policy & Message Formatter", () => {
         "instant-order",
         "https://seller.shopee.com.my/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
       ],
-      [
-        "seller.shopee.sg",
-        "incoming-chat",
-        "https://seller.shopee.sg/webchat/conversations",
-      ],
     ]);
 
-    expect(plan.audio).toHaveLength(2);
-    expect(plan.audio.map((a) => a.eventKind)).toEqual([
-      "instant-order",
-      "incoming-chat",
-    ]);
+    expect(plan.audio).toHaveLength(1);
+    expect(plan.audio.map((a) => a.eventKind)).toEqual(["instant-order"]);
 
-    expect(plan.telegram).toHaveLength(3);
+    expect(plan.telegram).toHaveLength(2);
     expect(plan.telegram[0]?.orderSns).toEqual(["261127ID001", "261127ID002"]);
     expect(plan.telegram[1]?.deepLinkUrl).toBe(
       "https://seller.shopee.com.my/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
-    );
-    expect(plan.telegram[2]?.deepLinkUrl).toBe(
-      "https://seller.shopee.sg/webchat/conversations",
     );
 
     const trailingSlashFormatted = formatTelegramMessage(
@@ -450,14 +322,6 @@ describe("Alert Policy & Message Formatter", () => {
     );
     expect(trailingSlashFormatted).toContain(
       "Buka Pesanan: https://seller.shopee.com.my/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
-    );
-
-    const fallbackRegionFormatted = formatTelegramMessage(
-      { kind: "incoming-chat", chats: [sgChat] },
-      "   ",
-    );
-    expect(fallbackRegionFormatted).toContain(
-      "Buka Chat: https://seller.shopee.sg/webchat/conversations",
     );
   });
 
@@ -469,10 +333,6 @@ describe("Alert Policy & Message Formatter", () => {
       itemSummary:
         "Matcha\n• No. Pesanan: SPOOF\tAddress: 123 Orchard Road | Komplek Melati Blok B2",
     });
-    const chat = makeChat({
-      regionId: "seller.shopee.com.my",
-      buyerName: "buyer_my +60 12-345 6789",
-    });
 
     const orderText = formatTelegramMessage([order]);
     expect(orderText).not.toContain("+65 9123 4567");
@@ -481,10 +341,6 @@ describe("Alert Policy & Message Formatter", () => {
     expect(orderText).not.toContain("SPOOF\n");
     expect(orderText).toContain("Batas Pickup: Pickup before 14:00 [REDACTED]");
     expect(orderText).not.toContain("\n• No. Pesanan: SPOOF");
-
-    const chatText = formatTelegramMessage({ kind: "incoming-chat", chats: [chat] });
-    expect(chatText).not.toContain("+60 12-345 6789");
-    expect(chatText).toContain("buyer_my [REDACTED]");
 
     const whitespaceOptionalOrder = makeOrder("261127WS01", {
       pickupSla: "   ",
@@ -511,7 +367,7 @@ describe("Alert Policy & Message Formatter", () => {
     expect(emptyPlan.diagnostics).toEqual([]);
     expect(emptyPlan.telegramSkippedReason).toBeNull();
     expect(formatTelegramMessage([])).toBe("");
-    expect(formatTelegramMessage({ kind: "incoming-chat", chats: [] })).toBe("");
+    expect(formatTelegramMessage({ kind: "instant-order", orders: [] })).toBe("");
 
     const dupA = makeOrder("261127DUP01", {
       pickupSla: undefined,
@@ -534,14 +390,12 @@ describe("Alert Policy & Message Formatter", () => {
 
   it("respects individual channel toggles and does not emit missing-credentials warnings when all events are suppressed", () => {
     const order = makeOrder("261127TOG01");
-    const chat = makeChat();
 
     const orderOffPlan = decideAlertDispatch(
-      [order, chat],
+      [order],
       { windowFocused: true, activeTabKind: "orders", nowMs: BASE_TIME_MS },
       makeEnabledConfig({
         instantOrderEnabled: false,
-        incomingChatEnabled: true,
         desktopNotificationsEnabled: false,
         audioAlertsEnabled: true,
         telegramEnabled: false,
@@ -552,16 +406,15 @@ describe("Alert Policy & Message Formatter", () => {
       { event: order, reason: "event-type-disabled" },
     ]);
     expect(orderOffPlan.desktop).toEqual([]);
-    expect(orderOffPlan.audio).toHaveLength(1);
-    expect(orderOffPlan.audio[0]?.eventKind).toBe("incoming-chat");
+    expect(orderOffPlan.audio).toEqual([]);
     expect(orderOffPlan.telegram).toEqual([]);
     expect(orderOffPlan.telegramSkippedReason).toBe("disabled");
 
     const suppressedWithBadCredsPlan = decideAlertDispatch(
-      [chat],
-      { windowFocused: true, activeTabKind: "webchat", nowMs: BASE_TIME_MS },
+      [order],
+      { windowFocused: false, activeTabKind: "none", nowMs: BASE_TIME_MS },
       makeEnabledConfig({
-        notifyChatWhenTabActive: false,
+        instantOrderEnabled: false,
         telegramEnabled: true,
         telegramBotToken: "",
         telegramChatId: "",
@@ -569,7 +422,7 @@ describe("Alert Policy & Message Formatter", () => {
     );
 
     expect(suppressedWithBadCredsPlan.suppressed).toEqual([
-      { event: chat, reason: "active-webchat-tab-focused" },
+      { event: order, reason: "event-type-disabled" },
     ]);
     expect(suppressedWithBadCredsPlan.diagnostics).toEqual([]);
     expect(suppressedWithBadCredsPlan.telegramSkippedReason).toBeNull();

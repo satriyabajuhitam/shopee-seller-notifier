@@ -39,7 +39,6 @@ export interface DomFallbackSnapshot {
   detectedAtMs: number;
   bannerText?: string;
   activeTab?: string;
-  chatUnreadCount?: number;
   rows?: Array<{
     orderSn?: string;
     shippingService?: string;
@@ -146,13 +145,6 @@ const BANNER_SELECTORS = [
   "[role='alert']",
 ];
 
-const CHAT_BADGE_SELECTORS = [
-  "[data-testid*='chat-unread']",
-  "[data-testid*='unread-chat']",
-  "[class*='chat'] [class*='badge']",
-  "[class*='webchat'] [class*='unread']",
-];
-
 const ACTIVE_TAB_SELECTORS = [
   "[role='tab'][aria-selected='true']",
   ".eds-tabs__nav-tab.active",
@@ -204,18 +196,6 @@ function readFirstMatchingText(
   return undefined;
 }
 
-function parseBadgeInteger(text: string | undefined): number | undefined {
-  if (!text) {
-    return undefined;
-  }
-  const match = /\b(\d+)\b/.exec(text);
-  if (!match || !match[1]) {
-    return undefined;
-  }
-  const parsed = Number.parseInt(match[1], 10);
-  return Number.isInteger(parsed) && parsed >= 0 ? parsed : undefined;
-}
-
 export function collectDomFallbackSnapshot(
   doc: BridgeDocumentTarget,
   pageUrl: string,
@@ -223,8 +203,6 @@ export function collectDomFallbackSnapshot(
 ): DomFallbackSnapshot | null {
   const bannerText = readFirstMatchingText(doc, BANNER_SELECTORS);
   const activeTab = readFirstMatchingText(doc, ACTIVE_TAB_SELECTORS);
-  const chatBadgeText = readFirstMatchingText(doc, CHAT_BADGE_SELECTORS);
-  const chatUnreadCount = parseBadgeInteger(chatBadgeText);
 
   const rows: Array<{ text: string }> = [];
   if (typeof doc.querySelectorAll === "function") {
@@ -253,7 +231,6 @@ export function collectDomFallbackSnapshot(
     !isSigninRoute &&
     bannerText === undefined &&
     activeTab === undefined &&
-    chatUnreadCount === undefined &&
     rows.length === 0
   ) {
     return null;
@@ -265,7 +242,6 @@ export function collectDomFallbackSnapshot(
     detectedAtMs,
     ...(bannerText !== undefined ? { bannerText } : {}),
     ...(activeTab !== undefined ? { activeTab } : {}),
-    ...(chatUnreadCount !== undefined ? { chatUnreadCount } : {}),
     ...(rows.length > 0 ? { rows } : {}),
   };
 }
@@ -478,7 +454,6 @@ export function installIsolatedBridge(
     const signature = JSON.stringify({
       pageUrl: snapshot.pageUrl,
       activeTab: snapshot.activeTab,
-      chatUnreadCount: snapshot.chatUnreadCount,
       rows: snapshot.rows,
     });
     if (signature === lastSnapshotSignature) {
