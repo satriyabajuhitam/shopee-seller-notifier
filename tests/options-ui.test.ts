@@ -469,6 +469,15 @@ describe("Frameworkless Options Configuration Page & Redacted Diagnostic Log", (
     requireElement(root, "instant-order-repeats").setInputValue("3");
 
     // Independent Same Day Order schedule & audio controls
+    const sameDayScheduleToggle = requireElement(root, "same-day-schedule-enabled");
+    expect(sameDayScheduleToggle.checked).toBe(false);
+    expect(requireElement(root, "same-day-schedule-mode-hint").getAttribute("data-schedule-active")).toBe(
+      "false",
+    );
+    sameDayScheduleToggle.toggle(true);
+    expect(requireElement(root, "same-day-schedule-mode-hint").getAttribute("data-schedule-active")).toBe(
+      "true",
+    );
     requireElement(root, "same-day-enabled").toggle(false);
     requireElement(root, "same-day-enabled").toggle(true);
     requireElement(root, "same-day-schedule-day-0").toggle(false);
@@ -535,6 +544,7 @@ describe("Frameworkless Options Configuration Page & Redacted Diagnostic Log", (
       instantScheduleStartTime: "09:00",
       instantScheduleEndTime: "18:00",
       sameDayEnabled: true,
+      sameDayScheduleEnabled: true,
       sameDayScheduleDays: [1, 2, 3, 4, 5, 6],
       sameDayStartTime: "13:15",
       sameDayEndTime: "14:15",
@@ -885,9 +895,12 @@ describe("Frameworkless Options Configuration Page & Redacted Diagnostic Log", (
       "refresh-interval-seconds",
       "idle-guard-seconds",
       "instant-schedule-enabled",
+      "instant-schedule-mode-hint",
       "instant-schedule-days",
       "instant-schedule-start-time",
       "instant-schedule-end-time",
+      "same-day-schedule-enabled",
+      "same-day-schedule-mode-hint",
       "same-day-schedule-days",
       "same-day-start-time",
       "same-day-end-time",
@@ -1238,6 +1251,105 @@ describe("Frameworkless Options Configuration Page & Redacted Diagnostic Log", (
     requireElement(root, "instant-schedule-enabled").toggle(true);
     expect(hintEl.getAttribute("data-schedule-active")).toBe("true");
     expect(hintEl.textContent).toContain("Terjadwal");
+
+    controller.dispose();
+  });
+
+  it("[UI-02][ERR-UI-01] renders and persists Same Day custom schedule switch, mode hint, dimming state, and enforces schedule validation", async () => {
+    const { root, document } = createFakeOptionsDocument();
+    const { store, setCalls, storageLocal } = createFakeStorage({
+      [STORAGE_KEYS.config]: { ...DEFAULT_EXTENSION_CONFIG },
+    });
+    const { permissions, scripting } = createFakePermissions();
+
+    const storageListeners: Array<
+      (changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, areaName: string) => void
+    > = [];
+
+    const controller = await initOptionsController({
+      document,
+      root,
+      storageLocal,
+      storageOnChanged: {
+        addListener(listener) {
+          storageListeners.push(listener);
+        },
+        removeListener(listener) {
+          const idx = storageListeners.indexOf(listener);
+          if (idx >= 0) {
+            storageListeners.splice(idx, 1);
+          }
+        },
+      },
+      permissions,
+      scripting,
+      runtime: { sendMessage: async () => ({ ok: true }) },
+      nowMs: () => BASE_NOW_MS,
+    });
+
+    const switchEl = requireElement(root, "same-day-schedule-enabled");
+    const hintEl = requireElement(root, "same-day-schedule-mode-hint");
+    const windowFieldGroups = root.findAllByClass("schedule-window-fields");
+    expect(windowFieldGroups).toHaveLength(2);
+    const sameDayWindowFields = windowFieldGroups[1]!;
+
+    // Default state: OFF -> 24/7 hint + visual dimming on Same Day weekdays and time inputs
+    expect(switchEl.checked).toBe(false);
+    expect(hintEl.getAttribute("data-schedule-active")).toBe("false");
+    expect(hintEl.textContent).toBe(
+      "Mode: Aktif 24/7 — aktifkan switch di atas agar hari & jam di bawah diberlakukan.",
+    );
+    expect(sameDayWindowFields.getAttribute("data-schedule-active")).toBe("false");
+
+    // Toggle ON -> scheduled hint + active field state
+    switchEl.toggle(true);
+    expect(switchEl.checked).toBe(true);
+    expect(hintEl.getAttribute("data-schedule-active")).toBe("true");
+    expect(hintEl.textContent).toBe(
+      "Mode: Terjadwal — hanya aktif pada hari dan rentang jam yang dipilih.",
+    );
+    expect(sameDayWindowFields.getAttribute("data-schedule-active")).toBe("true");
+
+    // Validation still rejects malformed/equal bounds and empty weekdays while editing custom schedule
+    requireElement(root, "same-day-start-time").setInputValue("14:00");
+    requireElement(root, "same-day-end-time").setInputValue("14:00");
+    for (let day = 0; day <= 6; day += 1) {
+      requireElement(root, `same-day-schedule-day-${day}`).toggle(false);
+    }
+    requireElement(root, "options-form").submit();
+    await flushMicrotasks();
+
+    expect(requireElement(root, "same-day-schedule-days").getAttribute("aria-invalid")).toBe("true");
+    expect(requireElement(root, "same-day-end-time").getAttribute("aria-invalid")).toBe("true");
+    expect(requireElement(root, "save-feedback").getAttribute("data-status")).toBe("fail");
+    expect(setCalls).toHaveLength(0);
+
+    // Fix invalid inputs and save -> persists sameDayScheduleEnabled: true
+    requireElement(root, "same-day-schedule-day-1").toggle(true);
+    requireElement(root, "same-day-start-time").setInputValue("13:30");
+    requireElement(root, "same-day-end-time").setInputValue("14:00");
+    requireElement(root, "options-form").submit();
+    await flushMicrotasks();
+
+    expect(requireElement(root, "save-feedback").getAttribute("data-status")).toBe("pass");
+    const saved = await loadValidatedConfig(createChromeLocalStorageAdapter(storageLocal));
+    expect(saved.sameDayScheduleEnabled).toBe(true);
+    expect(controller.getCurrentConfig().sameDayScheduleEnabled).toBe(true);
+
+    // External storage change back to false updates switch, hint, and dimming cleanly when not dirty
+    const revertedConfig: ExtensionConfig = {
+      ...saved,
+      sameDayScheduleEnabled: false,
+    };
+    store.set(STORAGE_KEYS.config, revertedConfig);
+    for (const listener of storageListeners) {
+      listener({ [STORAGE_KEYS.config]: { newValue: revertedConfig } }, "local");
+    }
+    await flushMicrotasks();
+
+    expect(switchEl.checked).toBe(false);
+    expect(hintEl.getAttribute("data-schedule-active")).toBe("false");
+    expect(sameDayWindowFields.getAttribute("data-schedule-active")).toBe("false");
 
     controller.dispose();
   });

@@ -216,7 +216,7 @@ function formatTierScheduleStatus(tier: TierScheduleStatus): {
       return { text: `Aktif (${tier.startTime}–${tier.endTime})`, tone: "ok" };
     case "outside-window":
       return {
-        text: `Di luar jadwal (Menunggu ${tier.startTime}–${tier.endTime})`,
+        text: `Di luar jadwal (${tier.startTime}–${tier.endTime})`,
         tone: "muted",
       };
   }

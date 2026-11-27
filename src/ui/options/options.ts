@@ -672,10 +672,18 @@ function buildScheduleCard(doc: OptionsDocument) {
     endPlaceholder: CONFIG_BOUNDS.instantSchedule.endTime,
   });
 
+  const sameDayScheduleEnabledRow = buildSwitchRow(doc, {
+    id: "same-day-schedule-enabled",
+    label: "Use custom schedule for Same Day Orders",
+    hint: "When off, Same Day Orders run 24/7; when on, alerts run only during the selected days and hours.",
+  });
+
   const sameDay = buildTierScheduleSubcard(doc, {
     title: "Same Day Order Monitoring Schedule (Same Day Window)",
     description:
-      "Recurring local-time window during which unprocessed Same Day Orders are monitored and eligible to trigger alerts.",
+      "Optional schedule for Same Day Courier orders. Leave custom schedule disabled to monitor Same Day Orders 24/7.",
+    extraTopRow: sameDayScheduleEnabledRow.row,
+    modeHintId: "same-day-schedule-mode-hint",
     daysGroupId: "same-day-schedule-days",
     daysCheckboxPrefix: "same-day-schedule-day",
     daysLabel: "Same Day Order active weekdays",
@@ -691,6 +699,7 @@ function buildScheduleCard(doc: OptionsDocument) {
   return {
     card,
     instantScheduleEnabledInput: instantScheduleEnabledRow.input,
+    sameDayScheduleEnabledInput: sameDayScheduleEnabledRow.input,
     instant,
     sameDay,
   };
@@ -1737,6 +1746,7 @@ export async function initOptionsController(
   }
 
   const instantScheduleEnabledInput = schedule.instantScheduleEnabledInput;
+  const sameDayScheduleEnabledInput = schedule.sameDayScheduleEnabledInput;
 
   const formFieldBindings: Array<{
     key: keyof ExtensionConfig;
@@ -1833,6 +1843,14 @@ export async function initOptionsController(
       },
     },
     {
+      key: "sameDayScheduleEnabled",
+      input: sameDayScheduleEnabledInput,
+      eventType: "change",
+      applyToInput: (config) => {
+        sameDayScheduleEnabledInput.checked = config.sameDayScheduleEnabled;
+      },
+    },
+    {
       key: "sameDayStartTime",
       input: schedule.sameDay.startField.input,
       eventType: "input",
@@ -1915,16 +1933,35 @@ export async function initOptionsController(
     },
   ];
 
-  function syncInstantScheduleModeIndicator(): void {
-    const customActive = instantScheduleEnabledInput.checked;
+  function syncTierScheduleModeIndicator(
+    subcard: TierScheduleSubcardElements,
+    customActive: boolean,
+    scheduledHint: string,
+  ): void {
     const stateAttr = customActive ? "true" : "false";
-    schedule.instant.windowFields.setAttribute("data-schedule-active", stateAttr);
-    if (schedule.instant.modeHintEl) {
-      schedule.instant.modeHintEl.setAttribute("data-schedule-active", stateAttr);
-      schedule.instant.modeHintEl.textContent = customActive
-        ? "Mode: Terjadwal — Instant Order hanya dipantau pada hari & jam di bawah."
+    subcard.windowFields.setAttribute("data-schedule-active", stateAttr);
+    if (subcard.modeHintEl) {
+      subcard.modeHintEl.setAttribute("data-schedule-active", stateAttr);
+      subcard.modeHintEl.textContent = customActive
+        ? scheduledHint
         : "Mode: Aktif 24/7 — aktifkan switch di atas agar hari & jam di bawah diberlakukan.";
     }
+  }
+
+  function syncInstantScheduleModeIndicator(): void {
+    syncTierScheduleModeIndicator(
+      schedule.instant,
+      instantScheduleEnabledInput.checked,
+      "Mode: Terjadwal — Instant Order hanya dipantau pada hari & jam di bawah.",
+    );
+  }
+
+  function syncSameDayScheduleModeIndicator(): void {
+    syncTierScheduleModeIndicator(
+      schedule.sameDay,
+      sameDayScheduleEnabledInput.checked,
+      "Mode: Terjadwal — hanya aktif pada hari dan rentang jam yang dipilih.",
+    );
   }
 
   function syncFormFromConfig(
@@ -1940,6 +1977,7 @@ export async function initOptionsController(
     }
 
     syncInstantScheduleModeIndicator();
+    syncSameDayScheduleModeIndicator();
 
     for (const dayGroup of dayChecklistBindings) {
       if (respectDirty && dirtyFields.has(dayGroup.key)) {
@@ -1968,6 +2006,7 @@ export async function initOptionsController(
       instantScheduleStartTime: schedule.instant.startField.input.value.trim(),
       instantScheduleEndTime: schedule.instant.endField.input.value.trim(),
       sameDayEnabled: timing.sameDayEnabledInput.checked,
+      sameDayScheduleEnabled: sameDayScheduleEnabledInput.checked,
       sameDayScheduleDays: readSelectedWeekdays(schedule.sameDay.daysField.dayCheckboxes),
       sameDayStartTime: schedule.sameDay.startField.input.value.trim(),
       sameDayEndTime: schedule.sameDay.endField.input.value.trim(),
@@ -2091,6 +2130,8 @@ export async function initOptionsController(
       dirtyFields.add(binding.key);
       if (binding.key === "instantScheduleEnabled") {
         syncInstantScheduleModeIndicator();
+      } else if (binding.key === "sameDayScheduleEnabled") {
+        syncSameDayScheduleModeIndicator();
       }
     });
   }

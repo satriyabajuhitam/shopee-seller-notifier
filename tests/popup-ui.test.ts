@@ -389,6 +389,7 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
         monitoringEnabled: true,
         instantOrderEnabled: false,
         sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
       },
       sendMessageImpl: async (message) => {
         const type =
@@ -466,8 +467,8 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
     expect(instantScheduleEl.textContent).toContain("24/7");
     expect(instantScheduleEl.getAttribute("data-schedule-mode")).toBe("always-on");
     const sameDayScheduleEl = env.fakeDom.byId("status-same-day-schedule");
-    expect(sameDayScheduleEl.textContent).toContain("Di luar jadwal");
-    expect(sameDayScheduleEl.textContent).toContain("13:30–14:00");
+    expect(sameDayScheduleEl.textContent).toBe("Di luar jadwal (13:30–14:00)");
+    expect(sameDayScheduleEl.textContent).not.toContain("Menunggu");
     expect(sameDayScheduleEl.getAttribute("data-schedule-mode")).toBe("outside-window");
     expect(env.fakeDom.byId("status-last-check").textContent).not.toBe("Never");
     expect(env.fakeDom.byId("status-telegram").textContent?.toLowerCase()).toContain("healthy");
@@ -1028,6 +1029,7 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
         instantScheduleStartTime: "08:00",
         instantScheduleEndTime: "17:00",
         sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
         sameDayStartTime: "13:30",
         sameDayEndTime: "14:00",
       },
@@ -1112,10 +1114,10 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
     };
     await controller.refreshHealthStatus();
 
-    expect(env.fakeDom.byId("status-instant-schedule").textContent).toContain("Di luar jadwal");
-    expect(env.fakeDom.byId("status-instant-schedule").textContent).toContain("08:00–17:00");
-    expect(env.fakeDom.byId("status-same-day-schedule").textContent).toContain("Di luar jadwal");
-    expect(env.fakeDom.byId("status-same-day-schedule").textContent).toContain("13:30–14:00");
+    expect(env.fakeDom.byId("status-instant-schedule").textContent).toBe("Di luar jadwal (08:00–17:00)");
+    expect(env.fakeDom.byId("status-instant-schedule").textContent).not.toContain("Menunggu");
+    expect(env.fakeDom.byId("status-same-day-schedule").textContent).toBe("Di luar jadwal (13:30–14:00)");
+    expect(env.fakeDom.byId("status-same-day-schedule").textContent).not.toContain("Menunggu");
 
     const desktopBtn = env.fakeDom.byId("test-desktop-audio-btn");
     const telegramBtn = env.fakeDom.byId("test-telegram-btn");

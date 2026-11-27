@@ -247,6 +247,10 @@ body {
   font-weight: 600;
 }
 
+.status-pill[data-schedule-mode] {
+  white-space: nowrap;
+}
+
 .status-ok {
   background: var(--ok-bg);
   color: var(--ok-text);
