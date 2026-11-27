@@ -1,5 +1,9 @@
-export const BRIDGE_PROTOCOL_SOURCE = "shopee-seller-notifier" as const;
-export const BRIDGE_PROTOCOL_VERSION = 1 as const;
+import {
+  BRIDGE_PROTOCOL_SOURCE,
+  BRIDGE_PROTOCOL_VERSION,
+} from "../core/contracts.js";
+
+export { BRIDGE_PROTOCOL_SOURCE, BRIDGE_PROTOCOL_VERSION };
 
 export interface InterceptedNetworkPayload {
   url: string;

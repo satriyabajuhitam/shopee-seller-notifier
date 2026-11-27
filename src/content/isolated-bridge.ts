@@ -1,10 +1,11 @@
 import { z } from "zod";
-import { SellerRegionIdSchema, type SellerRegionId } from "../core/contracts.js";
-import { extractSellerCenterRegion } from "../core/shopee-parser.js";
 import {
   BRIDGE_PROTOCOL_SOURCE,
   BRIDGE_PROTOCOL_VERSION,
-} from "./main-intercept.js";
+  SellerRegionIdSchema,
+  type SellerRegionId,
+} from "../core/contracts.js";
+import { extractSellerCenterRegion } from "../core/shopee-parser.js";
 
 export const INTERCEPTED_PAYLOAD_RUNTIME_TYPE = "intercepted-payload" as const;
 export const DOM_FALLBACK_RUNTIME_TYPE = "dom-fallback" as const;
