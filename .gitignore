@@ -3,7 +3,7 @@
 
 # Dependencies & build output
 node_modules/
-dist/
+dist
 
 # OS & editor artifacts
 .DS_Store
