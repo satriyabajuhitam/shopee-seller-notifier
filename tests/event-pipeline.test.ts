@@ -14,9 +14,11 @@ import { loadDiagnosticLog } from "../src/core/config.js";
 import {
   DEFAULT_EXTENSION_CONFIG,
   DIAGNOSTIC_LOG_MAX_ENTRIES,
+  HealthStatusSchema,
   STORAGE_KEYS,
   type ExtensionConfig,
   type InstantOrderEvent,
+  type SameDayOrderEvent,
   type SellerRegionId,
 } from "../src/core/contracts.js";
 import { DedupStateSchema } from "../src/core/dedup-engine.js";
@@ -97,8 +99,20 @@ function createFakeStorage(
   };
 }
 
+function localTimeMs(
+  year: number,
+  month1Based: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second = 0,
+): number {
+  return new Date(year, month1Based - 1, day, hour, minute, second, 0).getTime();
+}
+
 function createFakeChannels(onCall?: (channel: string) => void) {
   const desktopOrderBatches: InstantOrderEvent[][] = [];
+  const desktopSameDayOrderBatches: SameDayOrderEvent[][] = [];
   const audioRequests: AudioPlayCueRequest[] = [];
   const telegramPlans: TelegramDispatchPlan[] = [];
 
@@ -107,6 +121,11 @@ function createFakeChannels(onCall?: (channel: string) => void) {
       onCall?.("desktop");
       desktopOrderBatches.push(events);
       return `notif-order-${desktopOrderBatches.length}`;
+    },
+    async notifySameDayOrderBatch(events: SameDayOrderEvent[]): Promise<string | null> {
+      onCall?.("desktop");
+      desktopSameDayOrderBatches.push(events);
+      return `notif-sameday-${desktopSameDayOrderBatches.length}`;
     },
   };
 
@@ -140,6 +159,7 @@ function createFakeChannels(onCall?: (channel: string) => void) {
     audio,
     telegram,
     desktopOrderBatches,
+    desktopSameDayOrderBatches,
     audioRequests,
     telegramPlans,
   };
@@ -831,5 +851,738 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
     );
     expect(postResumeAlert.alertedOrders.map((o) => o.orderSn)).toEqual(["261127LIVE03"]);
     expect(channels.desktopOrderBatches).toHaveLength(1);
+  });
+
+  it("[SCHED-02] suppresses Instant Orders off-hours without resetting ordersBaselineSeeded or recording seenOrders, and alerts un-alerted orders on schedule resume", async () => {
+    let now = localTimeMs(2026, 11, 27, 18, 10);
+    const fakeStorage = createFakeStorage({
+      [STORAGE_KEYS.config]: makeConfig({
+        instantOrderEnabled: true,
+        instantScheduleEnabled: true,
+        instantScheduleDays: [0, 1, 2, 3, 4, 5, 6],
+        instantScheduleStartTime: "08:00",
+        instantScheduleEndTime: "17:00",
+        sameDayEnabled: false,
+      }),
+      [STORAGE_KEYS.dedupState]: {
+        ordersBaselineSeeded: true,
+        seenOrders: [{ orderSn: "261127ALERTED1", recordedAtMs: localTimeMs(2026, 11, 27, 10, 0) }],
+        seenSameDayOrders: [],
+      },
+    });
+    const channels = createFakeChannels();
+
+    const pipeline = createEventPipeline({
+      storage: fakeStorage.adapter,
+      notifications: channels.notifications,
+      audio: channels.audio,
+      telegram: channels.telegram,
+      nowMs: () => now,
+    });
+
+    const offHoursResult = await pipeline.ingestInterceptedPayload(
+      makeOrderEnvelope(
+        [{ order_sn: "261127ALERTED1" }, { order_sn: "261127OFFHOUR1" }],
+        { detectedAtMs: now },
+      ),
+    );
+
+    expect(offHoursResult.outcome).toBe("processed");
+    expect(offHoursResult.seededOrdersBaseline).toBe(false);
+    expect(offHoursResult.alertedOrders).toEqual([]);
+    expect(channels.desktopOrderBatches).toHaveLength(0);
+    expect(channels.audioRequests).toHaveLength(0);
+    expect(channels.telegramPlans).toHaveLength(0);
+
+    const dedupAfterOffHours = DedupStateSchema.parse(
+      fakeStorage.store.get(STORAGE_KEYS.dedupState),
+    );
+    expect(dedupAfterOffHours.ordersBaselineSeeded).toBe(true);
+    expect(dedupAfterOffHours.seenOrders.map((e) => e.orderSn)).toEqual(["261127ALERTED1"]);
+
+    // Next morning at 08:00 when Instant schedule resumes: un-alerted order alerts once, previously alerted stays suppressed.
+    now = localTimeMs(2026, 11, 28, 8, 0);
+    const resumeResult = await pipeline.ingestInterceptedPayload(
+      makeOrderEnvelope(
+        [{ order_sn: "261127ALERTED1" }, { order_sn: "261127OFFHOUR1" }],
+        { detectedAtMs: now },
+      ),
+    );
+
+    expect(resumeResult.outcome).toBe("processed");
+    expect(resumeResult.seededOrdersBaseline).toBe(false);
+    expect(resumeResult.alertedOrders.map((o) => o.orderSn)).toEqual(["261127OFFHOUR1"]);
+    expect(channels.desktopOrderBatches).toHaveLength(1);
+    expect(channels.desktopOrderBatches[0]?.map((o) => o.orderSn)).toEqual(["261127OFFHOUR1"]);
+    expect(channels.audioRequests).toHaveLength(1);
+    expect(channels.telegramPlans).toHaveLength(1);
+    expect(channels.telegramPlans[0]?.orderSns).toEqual(["261127OFFHOUR1"]);
+
+    const dedupAfterResume = DedupStateSchema.parse(
+      fakeStorage.store.get(STORAGE_KEYS.dedupState),
+    );
+    expect(dedupAfterResume.seenOrders.map((e) => e.orderSn)).toEqual([
+      "261127ALERTED1",
+      "261127OFFHOUR1",
+    ]);
+  });
+
+  it("[SD-DEDUP-01] suppresses Same Day Orders before window start without recording them and surfaces morning + newly arrived orders once at 13:30", async () => {
+    let now = localTimeMs(2026, 11, 27, 10, 0);
+    const fakeStorage = createFakeStorage({
+      [STORAGE_KEYS.config]: makeConfig({
+        instantOrderEnabled: false,
+        sameDayEnabled: true,
+        sameDayScheduleDays: [0, 1, 2, 3, 4, 5, 6],
+        sameDayStartTime: "13:30",
+        sameDayEndTime: "14:00",
+        sameDayOrderVolume: 70,
+        sameDayOrderRepeats: 1,
+      }),
+      [STORAGE_KEYS.dedupState]: {
+        ordersBaselineSeeded: true,
+        seenOrders: [],
+        seenSameDayOrders: [],
+      },
+    });
+    const channels = createFakeChannels();
+
+    const pipeline = createEventPipeline({
+      storage: fakeStorage.adapter,
+      notifications: channels.notifications,
+      audio: channels.audio,
+      telegram: channels.telegram,
+      nowMs: () => now,
+    });
+
+    const morningResult = await pipeline.ingestInterceptedPayload(
+      makeOrderEnvelope(
+        [
+          { order_sn: "261127AM001", shipping_service: "SPX Same Day" },
+          { order_sn: "261127AM002", shipping_service: "GoSend Same Day" },
+        ],
+        { detectedAtMs: now },
+      ),
+    );
+
+    expect(morningResult.outcome).toBe("processed");
+    expect(morningResult.alertedOrders).toEqual([]);
+    expect(channels.desktopSameDayOrderBatches).toHaveLength(0);
+    expect(channels.audioRequests).toHaveLength(0);
+    expect(channels.telegramPlans).toHaveLength(0);
+
+    const dedupAtMorning = DedupStateSchema.parse(
+      fakeStorage.store.get(STORAGE_KEYS.dedupState),
+    );
+    expect(dedupAtMorning.seenSameDayOrders).toEqual([]);
+
+    // Same Day Window opens at 13:30 -> all morning + new unprocessed Same Day orders alert once.
+    now = localTimeMs(2026, 11, 27, 13, 30);
+    const windowOpenResult = await pipeline.ingestInterceptedPayload(
+      makeOrderEnvelope(
+        [
+          { order_sn: "261127AM001", shipping_service: "SPX Same Day" },
+          { order_sn: "261127AM002", shipping_service: "GoSend Same Day" },
+          { order_sn: "261127PM003", shipping_service: "GrabExpress Same Day" },
+        ],
+        { detectedAtMs: now },
+      ),
+    );
+
+    expect(windowOpenResult.outcome).toBe("processed");
+    expect(windowOpenResult.alertedOrders.map((o) => o.orderSn)).toEqual([
+      "261127AM001",
+      "261127AM002",
+      "261127PM003",
+    ]);
+    expect(channels.desktopSameDayOrderBatches).toHaveLength(1);
+    expect(channels.desktopSameDayOrderBatches[0]?.map((o) => o.orderSn)).toEqual([
+      "261127AM001",
+      "261127AM002",
+      "261127PM003",
+    ]);
+    expect(channels.audioRequests).toEqual([
+      { cue: "same-day-order", volumePercent: 70, repeatCount: 1 },
+    ]);
+    expect(channels.telegramPlans).toHaveLength(1);
+    expect(channels.telegramPlans[0]?.eventKind).toBe("same-day-order");
+    expect(channels.telegramPlans[0]?.text).toContain("📦 PESANAN SAME DAY");
+    expect(channels.telegramPlans[0]?.orderSns).toEqual([
+      "261127AM001",
+      "261127AM002",
+      "261127PM003",
+    ]);
+
+    const dedupAtWindow = DedupStateSchema.parse(
+      fakeStorage.store.get(STORAGE_KEYS.dedupState),
+    );
+    expect(dedupAtWindow.seenSameDayOrders).toEqual([
+      { orderSn: "261127AM001", dateKey: "2026-11-27" },
+      { orderSn: "261127AM002", dateKey: "2026-11-27" },
+      { orderSn: "261127PM003", dateKey: "2026-11-27" },
+    ]);
+  });
+
+  it("[SD-DEDUP-02] deduplicates Same Day Orders across MV3 Service Worker restarts within the same local calendar day with write-before-emit ordering", async () => {
+    const timeline: string[] = [];
+    let now = localTimeMs(2026, 11, 27, 13, 35);
+    const fakeStorage = createFakeStorage(
+      {
+        [STORAGE_KEYS.config]: makeConfig({
+          instantOrderEnabled: false,
+          sameDayEnabled: true,
+          sameDayStartTime: "13:30",
+          sameDayEndTime: "14:00",
+        }),
+        [STORAGE_KEYS.dedupState]: {
+          ordersBaselineSeeded: true,
+          seenOrders: [],
+          seenSameDayOrders: [{ orderSn: "261127SD001", dateKey: "2026-11-27" }],
+        },
+      },
+      {
+        onWrite(record) {
+          if (record.key === STORAGE_KEYS.dedupState) {
+            const parsed = DedupStateSchema.safeParse(record.value);
+            if (parsed.success) {
+              timeline.push(
+                `storage:${parsed.data.seenSameDayOrders.map((e) => e.orderSn).join(",")}`,
+              );
+            }
+          }
+        },
+      },
+    );
+
+    const channelsAfterRestart = createFakeChannels((ch) => timeline.push(`emit:${ch}`));
+    now = localTimeMs(2026, 11, 27, 13, 42);
+    const restartedPipeline = createEventPipeline({
+      storage: fakeStorage.adapter,
+      notifications: channelsAfterRestart.notifications,
+      audio: channelsAfterRestart.audio,
+      telegram: channelsAfterRestart.telegram,
+      nowMs: () => now,
+    });
+
+    const result = await restartedPipeline.ingestInterceptedPayload(
+      makeOrderEnvelope(
+        [
+          { order_sn: "261127SD001", shipping_service: "SPX Same Day" },
+          { order_sn: "261127SD002", shipping_service: "GoSend Same Day" },
+        ],
+        { detectedAtMs: now },
+      ),
+    );
+
+    expect(result.outcome).toBe("processed");
+    expect(result.alertedOrders.map((o) => o.orderSn)).toEqual(["261127SD002"]);
+    expect(channelsAfterRestart.desktopSameDayOrderBatches).toHaveLength(1);
+    expect(channelsAfterRestart.desktopSameDayOrderBatches[0]?.map((o) => o.orderSn)).toEqual([
+      "261127SD002",
+    ]);
+    expect(channelsAfterRestart.telegramPlans).toHaveLength(1);
+    expect(channelsAfterRestart.telegramPlans[0]?.orderSns).toEqual(["261127SD002"]);
+
+    const storageIdx = timeline.findIndex(
+      (entry) => entry.startsWith("storage:") && entry.includes("261127SD002"),
+    );
+    const firstEmitIdx = timeline.findIndex((entry) => entry.startsWith("emit:"));
+    expect(storageIdx).toBeGreaterThanOrEqual(0);
+    expect(firstEmitIdx).toBeGreaterThan(storageIdx);
+  });
+
+  it("[EDGE-SD-DEDUP-02] isolates Same Day daily dedup from Instant Baseline Snapshot seeding inside the Same Day Window", async () => {
+    const now = localTimeMs(2026, 11, 27, 13, 35);
+    const fakeStorage = createFakeStorage({
+      [STORAGE_KEYS.config]: makeConfig({
+        instantOrderEnabled: true,
+        instantScheduleEnabled: false,
+        sameDayEnabled: true,
+        sameDayStartTime: "13:30",
+        sameDayEndTime: "14:00",
+      }),
+    });
+    const channels = createFakeChannels();
+
+    const pipeline = createEventPipeline({
+      storage: fakeStorage.adapter,
+      notifications: channels.notifications,
+      audio: channels.audio,
+      telegram: channels.telegram,
+      nowMs: () => now,
+    });
+
+    const result = await pipeline.ingestInterceptedPayload(
+      makeOrderEnvelope(
+        [
+          { order_sn: "261127INS1", shipping_service: "GoSend Instant" },
+          { order_sn: "261127INS2", shipping_service: "SPX Instant" },
+          { order_sn: "261127SD99", shipping_service: "SPX Same Day" },
+        ],
+        { detectedAtMs: now },
+      ),
+    );
+
+    expect(result.outcome).toBe("processed");
+    expect(result.seededOrdersBaseline).toBe(true);
+    expect(result.alertedOrders.map((o) => o.orderSn)).toEqual(["261127SD99"]);
+    expect(channels.desktopOrderBatches).toHaveLength(0);
+    expect(channels.desktopSameDayOrderBatches).toHaveLength(1);
+    expect(channels.desktopSameDayOrderBatches[0]?.map((o) => o.orderSn)).toEqual([
+      "261127SD99",
+    ]);
+    expect(channels.audioRequests).toHaveLength(1);
+    expect(channels.audioRequests[0]?.cue).toBe("same-day-order");
+    expect(channels.telegramPlans).toHaveLength(1);
+    expect(channels.telegramPlans[0]?.eventKind).toBe("same-day-order");
+    expect(channels.telegramPlans[0]?.orderSns).toEqual(["261127SD99"]);
+
+    const persisted = DedupStateSchema.parse(
+      fakeStorage.store.get(STORAGE_KEYS.dedupState),
+    );
+    expect(persisted.ordersBaselineSeeded).toBe(true);
+    expect(persisted.seenOrders.map((e) => e.orderSn)).toEqual([
+      "261127INS1",
+      "261127INS2",
+    ]);
+    expect(persisted.seenSameDayOrders).toEqual([
+      { orderSn: "261127SD99", dateKey: "2026-11-27" },
+    ]);
+  });
+
+  it("[EDGE-SD-DEDUP-03] serializes concurrent Same Day Order arrivals across multiple open Monitored Tabs per Seller Region", async () => {
+    const now = localTimeMs(2026, 11, 27, 13, 35);
+    const fakeStorage = createFakeStorage(
+      {
+        [STORAGE_KEYS.config]: makeConfig({
+          instantOrderEnabled: false,
+          sameDayEnabled: true,
+          sameDayStartTime: "13:30",
+          sameDayEndTime: "14:00",
+        }),
+        [STORAGE_KEYS.dedupState]: {
+          ordersBaselineSeeded: true,
+          seenOrders: [],
+          seenSameDayOrders: [],
+        },
+      },
+      { delayMs: 10 },
+    );
+    const channels = createFakeChannels();
+
+    const pipeline = createEventPipeline({
+      storage: fakeStorage.adapter,
+      notifications: channels.notifications,
+      audio: channels.audio,
+      telegram: channels.telegram,
+      nowMs: () => now,
+    });
+
+    const [firstResult, secondResult] = await Promise.all([
+      pipeline.ingestInterceptedPayload(
+        makeOrderEnvelope([{ order_sn: "261127SDRACE", shipping_service: "SPX Same Day" }], {
+          detectedAtMs: now,
+        }),
+      ),
+      pipeline.ingestInterceptedPayload(
+        makeOrderEnvelope([{ order_sn: "261127SDRACE", shipping_service: "SPX Same Day" }], {
+          detectedAtMs: now + 50,
+        }),
+      ),
+    ]);
+
+    expect(firstResult.outcome).toBe("processed");
+    expect(firstResult.alertedOrders.map((o) => o.orderSn)).toEqual(["261127SDRACE"]);
+    expect(secondResult.outcome).toBe("processed");
+    expect(secondResult.alertedOrders).toEqual([]);
+
+    expect(channels.desktopSameDayOrderBatches).toHaveLength(1);
+    expect(channels.audioRequests).toHaveLength(1);
+    expect(channels.telegramPlans).toHaveLength(1);
+  });
+
+  it("[EDGE-SD-DEDUP-04] handles local calendar day rollover at 00:00 during a cross-midnight Same Day Window (23:30-00:30)", async () => {
+    let now = localTimeMs(2026, 11, 27, 23, 45);
+    const fakeStorage = createFakeStorage({
+      [STORAGE_KEYS.config]: makeConfig({
+        instantOrderEnabled: false,
+        sameDayEnabled: true,
+        sameDayScheduleDays: [0, 1, 2, 3, 4, 5, 6],
+        sameDayStartTime: "23:30",
+        sameDayEndTime: "00:30",
+      }),
+    });
+    const channels = createFakeChannels();
+
+    const pipeline = createEventPipeline({
+      storage: fakeStorage.adapter,
+      notifications: channels.notifications,
+      audio: channels.audio,
+      telegram: channels.telegram,
+      nowMs: () => now,
+    });
+
+    // 23:45 on 2026-11-27 -> alerts once and records dateKey 2026-11-27.
+    const firstDayResult = await pipeline.ingestInterceptedPayload(
+      makeOrderEnvelope([{ order_sn: "261127MIDNT1", shipping_service: "SPX Same Day" }], {
+        detectedAtMs: now,
+      }),
+    );
+    expect(firstDayResult.alertedOrders.map((o) => o.orderSn)).toEqual(["261127MIDNT1"]);
+
+    // 23:55 on 2026-11-27 -> suppressed.
+    now = localTimeMs(2026, 11, 27, 23, 55);
+    const sameDayRepeat = await pipeline.ingestInterceptedPayload(
+      makeOrderEnvelope([{ order_sn: "261127MIDNT1", shipping_service: "SPX Same Day" }], {
+        detectedAtMs: now,
+      }),
+    );
+    expect(sameDayRepeat.alertedOrders).toEqual([]);
+
+    // 00:05 on 2026-11-28 -> prunes 2026-11-27 entry and alerts once under 2026-11-28.
+    now = localTimeMs(2026, 11, 28, 0, 5);
+    const rolloverResult = await pipeline.ingestInterceptedPayload(
+      makeOrderEnvelope([{ order_sn: "261127MIDNT1", shipping_service: "SPX Same Day" }], {
+        detectedAtMs: now,
+      }),
+    );
+    expect(rolloverResult.alertedOrders.map((o) => o.orderSn)).toEqual(["261127MIDNT1"]);
+
+    const persistedAfterRollover = DedupStateSchema.parse(
+      fakeStorage.store.get(STORAGE_KEYS.dedupState),
+    );
+    expect(persistedAfterRollover.seenSameDayOrders).toEqual([
+      { orderSn: "261127MIDNT1", dateKey: "2026-11-28" },
+    ]);
+
+    // 00:15 on 2026-11-28 -> suppressed.
+    now = localTimeMs(2026, 11, 28, 0, 15);
+    const nextDayRepeat = await pipeline.ingestInterceptedPayload(
+      makeOrderEnvelope([{ order_sn: "261127MIDNT1", shipping_service: "SPX Same Day" }], {
+        detectedAtMs: now,
+      }),
+    );
+    expect(nextDayRepeat.alertedOrders).toEqual([]);
+    expect(channels.desktopSameDayOrderBatches).toHaveLength(2);
+    expect(channels.telegramPlans).toHaveLength(2);
+  });
+
+  it("[ERR-SD-DEDUP-01] aborts Desktop, Audio, and Telegram dispatch and logs a dedup error when write-before-emit persistence fails for Same Day Orders", async () => {
+    const now = localTimeMs(2026, 11, 27, 13, 35);
+    const fakeStorage = createFakeStorage(
+      {
+        [STORAGE_KEYS.config]: makeConfig({
+          instantOrderEnabled: false,
+          sameDayEnabled: true,
+          sameDayStartTime: "13:30",
+          sameDayEndTime: "14:00",
+        }),
+        [STORAGE_KEYS.dedupState]: {
+          ordersBaselineSeeded: true,
+          seenOrders: [],
+          seenSameDayOrders: [],
+        },
+      },
+      {
+        failOnKey: STORAGE_KEYS.dedupState,
+        failMessage: "QUOTA_BYTES quota exceeded",
+      },
+    );
+    const channels = createFakeChannels();
+
+    const pipeline = createEventPipeline({
+      storage: fakeStorage.adapter,
+      notifications: channels.notifications,
+      audio: channels.audio,
+      telegram: channels.telegram,
+      nowMs: () => now,
+    });
+
+    const result = await pipeline.ingestInterceptedPayload(
+      makeOrderEnvelope([{ order_sn: "261127SDERR", shipping_service: "SPX Same Day" }], {
+        detectedAtMs: now,
+      }),
+    );
+
+    expect(result.outcome).toBe("storage-error");
+    expect(result.alertedOrders).toEqual([]);
+    expect(result.errorMessage).toContain("QUOTA_BYTES quota exceeded");
+    expect(channels.desktopSameDayOrderBatches).toHaveLength(0);
+    expect(channels.audioRequests).toHaveLength(0);
+    expect(channels.telegramPlans).toHaveLength(0);
+
+    const logs = await loadDiagnosticLog(fakeStorage.adapter);
+    expect(
+      logs.some(
+        (entry) =>
+          entry.level === "error" &&
+          entry.category === "dedup" &&
+          entry.message.includes("QUOTA_BYTES quota exceeded"),
+      ),
+    ).toBe(true);
+  });
+
+  it("dispatches separate Desktop, Audio, and Telegram Alert Batches when both Instant and Same Day orders arrive in active schedules", async () => {
+    const now = localTimeMs(2026, 11, 27, 13, 40);
+    const fakeStorage = createFakeStorage({
+      [STORAGE_KEYS.config]: makeConfig({
+        instantOrderEnabled: true,
+        instantScheduleEnabled: false,
+        sameDayEnabled: true,
+        sameDayStartTime: "13:30",
+        sameDayEndTime: "14:00",
+        instantOrderVolume: 90,
+        instantOrderRepeats: 2,
+        sameDayOrderVolume: 65,
+        sameDayOrderRepeats: 1,
+      }),
+      [STORAGE_KEYS.dedupState]: {
+        ordersBaselineSeeded: true,
+        seenOrders: [],
+        seenSameDayOrders: [],
+      },
+    });
+    const channels = createFakeChannels();
+
+    const pipeline = createEventPipeline({
+      storage: fakeStorage.adapter,
+      notifications: channels.notifications,
+      audio: channels.audio,
+      telegram: channels.telegram,
+      nowMs: () => now,
+    });
+
+    const result = await pipeline.ingestInterceptedPayload(
+      makeOrderEnvelope(
+        [
+          { order_sn: "261127INSNEW1", shipping_service: "GoSend Instant" },
+          { order_sn: "261127SDNEW1", shipping_service: "SPX Same Day" },
+        ],
+        { detectedAtMs: now },
+      ),
+    );
+
+    expect(result.outcome).toBe("processed");
+    expect(result.alertedOrders.map((o) => o.orderSn)).toEqual([
+      "261127INSNEW1",
+      "261127SDNEW1",
+    ]);
+    expect(channels.desktopOrderBatches).toHaveLength(1);
+    expect(channels.desktopOrderBatches[0]?.map((o) => o.orderSn)).toEqual(["261127INSNEW1"]);
+    expect(channels.desktopSameDayOrderBatches).toHaveLength(1);
+    expect(channels.desktopSameDayOrderBatches[0]?.map((o) => o.orderSn)).toEqual([
+      "261127SDNEW1",
+    ]);
+    expect(channels.audioRequests).toEqual([
+      { cue: "instant-order", volumePercent: 90, repeatCount: 2 },
+      { cue: "same-day-order", volumePercent: 65, repeatCount: 1 },
+    ]);
+    expect(channels.telegramPlans).toHaveLength(2);
+    expect(channels.telegramPlans[0]?.eventKind).toBe("instant-order");
+    expect(channels.telegramPlans[0]?.text).toContain("🚨 PESANAN INSTANT BARU");
+    expect(channels.telegramPlans[1]?.eventKind).toBe("same-day-order");
+    expect(channels.telegramPlans[1]?.text).toContain("📦 PESANAN SAME DAY");
+
+    const health = HealthStatusSchema.parse(fakeStorage.store.get(STORAGE_KEYS.healthStatus));
+    expect(health.tierSchedules.instant.active).toBe(true);
+    expect(health.tierSchedules.instant.mode).toBe("always-on");
+    expect(health.tierSchedules.sameDay.active).toBe(true);
+    expect(health.tierSchedules.sameDay.mode).toBe("in-window");
+  });
+
+  it("does not prematurely seed Instant Baseline Snapshot during off-hours or when instantOrderEnabled is false, while Same Day Orders alert normally", async () => {
+    let now = localTimeMs(2026, 11, 27, 13, 35);
+    const fakeStorage = createFakeStorage({
+      [STORAGE_KEYS.config]: makeConfig({
+        instantOrderEnabled: false,
+        instantScheduleEnabled: true,
+        instantScheduleDays: [0, 1, 2, 3, 4, 5, 6],
+        instantScheduleStartTime: "08:00",
+        instantScheduleEndTime: "17:00",
+        sameDayEnabled: true,
+        sameDayStartTime: "13:30",
+        sameDayEndTime: "14:00",
+      }),
+    });
+    const channels = createFakeChannels();
+
+    const pipeline = createEventPipeline({
+      storage: fakeStorage.adapter,
+      notifications: channels.notifications,
+      audio: channels.audio,
+      telegram: channels.telegram,
+      nowMs: () => now,
+    });
+
+    // Instant disabled: Instant order must NOT seed baseline or record in seenOrders, while Same Day alerts.
+    const disabledInstantRes = await pipeline.ingestInterceptedPayload(
+      makeOrderEnvelope(
+        [
+          { order_sn: "261127INSOFF1", shipping_service: "GoSend Instant" },
+          { order_sn: "261127SDON1", shipping_service: "SPX Same Day" },
+        ],
+        { detectedAtMs: now },
+      ),
+    );
+    expect(disabledInstantRes.outcome).toBe("processed");
+    expect(disabledInstantRes.seededOrdersBaseline).toBe(false);
+    expect(disabledInstantRes.alertedOrders.map((o) => o.orderSn)).toEqual(["261127SDON1"]);
+    expect(disabledInstantRes.alertedSameDayOrders.map((o) => o.orderSn)).toEqual(["261127SDON1"]);
+
+    const dedupMid = DedupStateSchema.parse(fakeStorage.store.get(STORAGE_KEYS.dedupState));
+    expect(dedupMid.ordersBaselineSeeded).toBe(false);
+    expect(dedupMid.seenOrders).toEqual([]);
+    expect(dedupMid.seenSameDayOrders).toEqual([
+      { orderSn: "261127SDON1", dateKey: "2026-11-27" },
+    ]);
+
+    const healthMid = HealthStatusSchema.parse(fakeStorage.store.get(STORAGE_KEYS.healthStatus));
+    expect(healthMid.tierSchedules.instant.mode).toBe("disabled");
+    expect(healthMid.tierSchedules.instant.active).toBe(false);
+    expect(healthMid.tierSchedules.sameDay.mode).toBe("in-window");
+    expect(healthMid.tierSchedules.sameDay.active).toBe(true);
+
+    // Enable Instant Order inside off-hours (18:10): still must NOT seed baseline prematurely.
+    now = localTimeMs(2026, 11, 27, 18, 10);
+    await fakeStorage.adapter.set(
+      STORAGE_KEYS.config,
+      makeConfig({
+        instantOrderEnabled: true,
+        instantScheduleEnabled: true,
+        instantScheduleDays: [0, 1, 2, 3, 4, 5, 6],
+        instantScheduleStartTime: "08:00",
+        instantScheduleEndTime: "17:00",
+        sameDayEnabled: true,
+        sameDayStartTime: "13:30",
+        sameDayEndTime: "14:00",
+      }),
+    );
+
+    const offHoursRes = await pipeline.ingestInterceptedPayload(
+      makeOrderEnvelope(
+        [{ order_sn: "261127INSOFF1", shipping_service: "GoSend Instant" }],
+        { detectedAtMs: now },
+      ),
+    );
+    expect(offHoursRes.seededOrdersBaseline).toBe(false);
+    expect(offHoursRes.alertedOrders).toEqual([]);
+    expect(
+      DedupStateSchema.parse(fakeStorage.store.get(STORAGE_KEYS.dedupState)).ordersBaselineSeeded,
+    ).toBe(false);
+
+    // When Instant schedule opens at 08:00, historical Instant orders seed silently as Baseline Snapshot.
+    now = localTimeMs(2026, 11, 28, 8, 0);
+    const morningSeedRes = await pipeline.ingestInterceptedPayload(
+      makeOrderEnvelope(
+        [{ order_sn: "261127INSOFF1", shipping_service: "GoSend Instant" }],
+        { detectedAtMs: now },
+      ),
+    );
+    expect(morningSeedRes.seededOrdersBaseline).toBe(true);
+    expect(morningSeedRes.alertedOrders).toEqual([]);
+  });
+
+  it("aborts Desktop, Audio, and Telegram dispatch for BOTH Instant and Same Day tiers when combined write-before-emit storage.set fails", async () => {
+    const now = localTimeMs(2026, 11, 27, 13, 35);
+    const fakeStorage = createFakeStorage(
+      {
+        [STORAGE_KEYS.config]: makeConfig({
+          instantOrderEnabled: true,
+          instantScheduleEnabled: false,
+          sameDayEnabled: true,
+          sameDayStartTime: "13:30",
+          sameDayEndTime: "14:00",
+        }),
+        [STORAGE_KEYS.dedupState]: {
+          ordersBaselineSeeded: true,
+          seenOrders: [],
+          seenSameDayOrders: [],
+        },
+      },
+      {
+        failOnKey: STORAGE_KEYS.dedupState,
+        failMessage: "QUOTA_BYTES combined failure",
+      },
+    );
+    const channels = createFakeChannels();
+
+    const pipeline = createEventPipeline({
+      storage: fakeStorage.adapter,
+      notifications: channels.notifications,
+      audio: channels.audio,
+      telegram: channels.telegram,
+      nowMs: () => now,
+    });
+
+    const result = await pipeline.ingestInterceptedPayload(
+      makeOrderEnvelope(
+        [
+          { order_sn: "261127INSFAIL", shipping_service: "GoSend Instant" },
+          { order_sn: "261127SDFAIL", shipping_service: "SPX Same Day" },
+        ],
+        { detectedAtMs: now },
+      ),
+    );
+
+    expect(result.outcome).toBe("storage-error");
+    expect(result.alertedOrders).toEqual([]);
+    expect(result.alertedSameDayOrders).toEqual([]);
+    expect(channels.desktopOrderBatches).toHaveLength(0);
+    expect(channels.desktopSameDayOrderBatches).toHaveLength(0);
+    expect(channels.audioRequests).toHaveLength(0);
+    expect(channels.telegramPlans).toHaveLength(0);
+  });
+
+  it("serializes concurrent mixed Instant + Same Day batches per Seller Region so neither tier duplicates alerts", async () => {
+    const now = localTimeMs(2026, 11, 27, 13, 35);
+    const fakeStorage = createFakeStorage(
+      {
+        [STORAGE_KEYS.config]: makeConfig({
+          instantOrderEnabled: true,
+          instantScheduleEnabled: false,
+          sameDayEnabled: true,
+          sameDayStartTime: "13:30",
+          sameDayEndTime: "14:00",
+        }),
+        [STORAGE_KEYS.dedupState]: {
+          ordersBaselineSeeded: true,
+          seenOrders: [],
+          seenSameDayOrders: [],
+        },
+      },
+      { delayMs: 10 },
+    );
+    const channels = createFakeChannels();
+
+    const pipeline = createEventPipeline({
+      storage: fakeStorage.adapter,
+      notifications: channels.notifications,
+      audio: channels.audio,
+      telegram: channels.telegram,
+      nowMs: () => now,
+    });
+
+    const mixedOrders = [
+      { order_sn: "261127MIXINS1", shipping_service: "GoSend Instant" },
+      { order_sn: "261127MIXSD1", shipping_service: "SPX Same Day" },
+    ];
+
+    const [first, second] = await Promise.all([
+      pipeline.ingestInterceptedPayload(makeOrderEnvelope(mixedOrders, { detectedAtMs: now })),
+      pipeline.ingestInterceptedPayload(makeOrderEnvelope(mixedOrders, { detectedAtMs: now + 30 })),
+    ]);
+
+    expect(first.alertedOrders.map((o) => o.orderSn)).toEqual([
+      "261127MIXINS1",
+      "261127MIXSD1",
+    ]);
+    expect(first.alertedSameDayOrders.map((o) => o.orderSn)).toEqual(["261127MIXSD1"]);
+    expect(second.alertedOrders).toEqual([]);
+    expect(second.alertedSameDayOrders).toEqual([]);
+
+    expect(channels.desktopOrderBatches).toHaveLength(1);
+    expect(channels.desktopSameDayOrderBatches).toHaveLength(1);
+    expect(channels.audioRequests).toHaveLength(2);
+    expect(channels.telegramPlans).toHaveLength(2);
   });
 });

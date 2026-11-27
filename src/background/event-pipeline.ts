@@ -13,6 +13,7 @@ import {
   decideAlertDispatch,
   type ActiveTabKind,
   type AlertDispatchContext,
+  type DesktopNotificationPlan,
   type TelegramDispatchPlan,
 } from "../core/alert-policy.js";
 import { appendDiagnosticLog, loadValidatedConfig } from "../core/config.js";
@@ -34,14 +35,20 @@ import {
   type HealthStatus,
   type InstantOrderEvent,
   type MonitoredEvent,
+  type SameDayOrderEvent,
   type SellerRegionId,
 } from "../core/contracts.js";
 import {
   evaluateOrdersBatch,
+  evaluateSameDayOrdersBatch,
   parseDedupState,
   resetSessionBaseline,
   type DedupState,
 } from "../core/dedup-engine.js";
+import {
+  evaluateMonitoringSchedule,
+  type MonitoringScheduleEvaluation,
+} from "../core/monitoring-schedule.js";
 import {
   extractSellerCenterRegion,
   parseDomFallbackSnapshot,
@@ -64,6 +71,8 @@ import {
 
 export interface EventPipelineNotificationChannel {
   notifyInstantOrderBatch(events: InstantOrderEvent[]): Promise<string | null>;
+  notifySameDayOrderBatch?(events: SameDayOrderEvent[]): Promise<string | null>;
+  notifyDesktopPlan?(plan: DesktopNotificationPlan): Promise<string>;
   notifySessionExpired?(regionId?: SellerRegionId): Promise<string>;
 }
 
@@ -111,7 +120,8 @@ export interface EventPipelineResult {
   outcome: EventPipelineOutcome;
   regionId: SellerRegionId;
   seededOrdersBaseline: boolean;
-  alertedOrders: InstantOrderEvent[];
+  alertedOrders: MonitoredEvent[];
+  alertedSameDayOrders: SameDayOrderEvent[];
   errorMessage?: string;
 }
 
@@ -225,7 +235,8 @@ function resolveRegionIdFromInput(
 function dedupStatesEqual(left: DedupState, right: DedupState): boolean {
   if (
     left.ordersBaselineSeeded !== right.ordersBaselineSeeded ||
-    left.seenOrders.length !== right.seenOrders.length
+    left.seenOrders.length !== right.seenOrders.length ||
+    left.seenSameDayOrders.length !== right.seenSameDayOrders.length
   ) {
     return false;
   }
@@ -238,6 +249,14 @@ function dedupStatesEqual(left: DedupState, right: DedupState): boolean {
     }
   }
 
+  for (let index = 0; index < left.seenSameDayOrders.length; index += 1) {
+    const a = left.seenSameDayOrders[index];
+    const b = right.seenSameDayOrders[index];
+    if (!a || !b || a.orderSn !== b.orderSn || a.dateKey !== b.dateKey) {
+      return false;
+    }
+  }
+
   return true;
 }
 
@@ -245,7 +264,7 @@ function shouldEvaluateOrders(
   sourceKind: "intercepted" | "dom",
   rawInput: unknown,
   parseResult: ParsePayloadResult,
-  orderEvents: readonly InstantOrderEvent[],
+  orderEvents: readonly MonitoredEvent[],
 ): boolean {
   if (parseResult.sessionExpired) {
     return false;
@@ -301,6 +320,7 @@ function buildEmptyResult(
     regionId,
     seededOrdersBaseline: false,
     alertedOrders: [],
+    alertedSameDayOrders: [],
     ...(errorMessage !== undefined ? { errorMessage } : {}),
   };
 }
@@ -416,6 +436,7 @@ export function createEventPipeline(
   async function updateHealthTimestamp(
     config: ExtensionConfig,
     timestampMs: number,
+    scheduleEvaluation?: MonitoringScheduleEvaluation,
   ): Promise<void> {
     try {
       await enqueueSharedStorage(async () => {
@@ -424,6 +445,14 @@ export function createEventPipeline(
           ...current,
           monitoringEnabled: config.monitoringEnabled,
           lastCheckAtMs: timestampMs,
+          ...(scheduleEvaluation
+            ? {
+                tierSchedules: {
+                  instant: scheduleEvaluation.instant,
+                  sameDay: scheduleEvaluation.sameDay,
+                },
+              }
+            : {}),
         };
         await storage.set(STORAGE_KEYS.healthStatus, nextHealth);
       });
@@ -664,7 +693,7 @@ export function createEventPipeline(
 
   function buildDesktopTasks(
     desktopPlans: ReturnType<typeof decideAlertDispatch>["desktop"],
-    activeOrders: readonly InstantOrderEvent[],
+    activeOrders: readonly MonitoredEvent[],
     botToken: string,
   ): Array<Promise<void>> {
     if (!notifications) {
@@ -673,16 +702,43 @@ export function createEventPipeline(
 
     const tasks: Array<Promise<void>> = [];
     for (const desktopPlan of desktopPlans) {
+      if (desktopPlan.eventKind === "instant-order") {
+        const regionOrders = activeOrders.filter(
+          (order): order is InstantOrderEvent =>
+            order.kind === "instant-order" && order.regionId === desktopPlan.regionId,
+        );
+        if (regionOrders.length > 0) {
+          tasks.push(
+            runIsolatedChannelTask(
+              "system",
+              "Desktop notification failed for Instant Order",
+              botToken,
+              () => notifications.notifyInstantOrderBatch(regionOrders),
+            ),
+          );
+        }
+        continue;
+      }
+
       const regionOrders = activeOrders.filter(
-        (order) => order.regionId === desktopPlan.regionId,
+        (order): order is SameDayOrderEvent =>
+          order.kind === "same-day-order" && order.regionId === desktopPlan.regionId,
       );
       if (regionOrders.length > 0) {
         tasks.push(
           runIsolatedChannelTask(
             "system",
-            "Desktop notification failed for Instant Order",
+            "Desktop notification failed for Same Day Order",
             botToken,
-            () => notifications.notifyInstantOrderBatch(regionOrders),
+            () => {
+              if (notifications.notifySameDayOrderBatch) {
+                return notifications.notifySameDayOrderBatch(regionOrders);
+              }
+              if (notifications.notifyDesktopPlan) {
+                return notifications.notifyDesktopPlan(desktopPlan);
+              }
+              return Promise.resolve(null);
+            },
           ),
         );
       }
@@ -696,10 +752,11 @@ export function createEventPipeline(
     config: ExtensionConfig,
     timestampMs: number,
   ): Promise<{
-    alertedOrders: InstantOrderEvent[];
+    alertedOrders: MonitoredEvent[];
+    alertedSameDayOrders: SameDayOrderEvent[];
   }> {
     if (eligibleEvents.length === 0) {
-      return { alertedOrders: [] };
+      return { alertedOrders: [], alertedSameDayOrders: [] };
     }
 
     const context = await resolveAlertContext(regionId, config, timestampMs);
@@ -718,17 +775,21 @@ export function createEventPipeline(
     const suppressedSet = new Set<MonitoredEvent>(
       plan.suppressed.map((entry) => entry.event),
     );
-    const activeOrders: InstantOrderEvent[] = [];
+    const activeOrders: MonitoredEvent[] = [];
+    const activeSameDayOrders: SameDayOrderEvent[] = [];
 
     for (const event of eligibleEvents) {
       if (suppressedSet.has(event)) {
         continue;
       }
       activeOrders.push(event);
+      if (event.kind === "same-day-order") {
+        activeSameDayOrders.push(event);
+      }
     }
 
     if (activeOrders.length === 0) {
-      return { alertedOrders: [] };
+      return { alertedOrders: [], alertedSameDayOrders: [] };
     }
 
     const channelTasks: Array<Promise<void>> = [
@@ -767,6 +828,7 @@ export function createEventPipeline(
 
     return {
       alertedOrders: activeOrders,
+      alertedSameDayOrders: activeSameDayOrders,
     };
   }
 
@@ -861,20 +923,40 @@ export function createEventPipeline(
       }
     }
 
-    const orderEvents: InstantOrderEvent[] = [];
+    const scheduleEvaluation = evaluateMonitoringSchedule(config, currentNowMs);
+
+    const alignedEvents: MonitoredEvent[] = [];
+    const instantOrders: InstantOrderEvent[] = [];
+    const sameDayOrders: SameDayOrderEvent[] = [];
     for (const event of parseResult.events) {
-      orderEvents.push(alignEventRegion(event, regionId));
+      const aligned = alignEventRegion(event, regionId);
+      alignedEvents.push(aligned);
+      if (aligned.kind === "same-day-order") {
+        sameDayOrders.push(aligned);
+      } else {
+        instantOrders.push(aligned);
+      }
     }
 
     let workingState: DedupState = parsedDedup.state;
     let seededOrdersBaseline = false;
     const eligibleEvents: MonitoredEvent[] = [];
 
-    if (shouldEvaluateOrders(sourceKind, rawInput, parseResult, orderEvents)) {
-      const ordersEval = evaluateOrdersBatch(workingState, orderEvents, currentNowMs);
-      workingState = ordersEval.nextState;
-      seededOrdersBaseline = ordersEval.seededBaseline;
-      eligibleEvents.push(...ordersEval.events);
+    if (shouldEvaluateOrders(sourceKind, rawInput, parseResult, alignedEvents)) {
+      if (scheduleEvaluation.instantActive) {
+        const ordersEval = evaluateOrdersBatch(workingState, instantOrders, currentNowMs);
+        workingState = ordersEval.nextState;
+        seededOrdersBaseline = ordersEval.seededBaseline;
+        eligibleEvents.push(...ordersEval.events);
+      }
+
+      const sameDayEval = evaluateSameDayOrdersBatch(workingState, sameDayOrders, {
+        withinSameDayWindow: scheduleEvaluation.sameDayActive,
+        nowMs: currentNowMs,
+        localDateKey: scheduleEvaluation.localDateKey,
+      });
+      workingState = sameDayEval.nextState;
+      eligibleEvents.push(...sameDayEval.events);
     }
 
     // Write-before-emit invariant: persist deduplication state BEFORE dispatching any alerts.
@@ -893,20 +975,21 @@ export function createEventPipeline(
       }
     }
 
-    const { alertedOrders } = await dispatchAlerts(
+    const { alertedOrders, alertedSameDayOrders } = await dispatchAlerts(
       eligibleEvents,
       regionId,
       config,
       currentNowMs,
     );
 
-    await updateHealthTimestamp(config, currentNowMs);
+    await updateHealthTimestamp(config, currentNowMs, scheduleEvaluation);
 
     return {
       outcome: "processed",
       regionId,
       seededOrdersBaseline,
       alertedOrders,
+      alertedSameDayOrders,
     };
   }
 

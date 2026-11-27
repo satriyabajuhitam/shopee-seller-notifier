@@ -48,10 +48,12 @@ import {
 } from "../content/main-intercept.js";
 import { loadValidatedConfig } from "../core/config.js";
 import {
+  classifySellerCenterTabUrl,
   CONFIG_BOUNDS,
   DEFAULT_SELLER_REGION_ID,
   HealthStatusSchema,
   isPlainRecord,
+  SELLER_REGION_IDS,
   SELLER_REGIONS,
   SellerRegionIdSchema,
   STORAGE_KEYS,
@@ -73,6 +75,7 @@ import {
 import {
   createTabRefreshCoordinator,
   ORDERS_REFRESH_ALARM_PREFIX,
+  SCHEDULE_BOUNDARY_ALARM_NAME,
   type TabRefreshCoordinator,
 } from "./tab-refresh-coordinator.js";
 import {
@@ -360,20 +363,12 @@ function tabMatchesNotificationTarget(
   tabUrl: string,
   kind: NotificationTargetKind,
 ): boolean {
-  try {
-    const parsed = new URL(tabUrl);
-    const pathname = parsed.pathname.toLowerCase();
-    if (kind === "session-expired") {
-      return (
-        pathname.includes("/account/signin") ||
-        pathname === "/portal/sale/order" ||
-        pathname === "/portal/sale/order/"
-      );
-    }
-    return pathname === "/portal/sale/order" || pathname === "/portal/sale/order/";
-  } catch {
-    return false;
+  const isOrdersTab =
+    classifySellerCenterTabUrl(tabUrl, SELLER_REGION_IDS)?.kind === "orders";
+  if (kind === "session-expired") {
+    return isOrdersTab || extractSellerSigninRegion(tabUrl) !== null;
   }
+  return isOrdersTab;
 }
 
 function createTabNavigator(
@@ -560,7 +555,8 @@ export function initServiceWorker(
   }
 
   function isRelativeUrlPath(value: string): boolean {
-    return value.trim().startsWith("/");
+    const trimmed = value.trim();
+    return trimmed.startsWith("/") && !trimmed.startsWith("//");
   }
 
   function extractAnyProtocolSellerRegion(candidate: string): SellerRegionId | null {
@@ -794,10 +790,16 @@ export function initServiceWorker(
 
       case PREVIEW_AUDIO_MESSAGE_TYPE: {
         const config = await loadValidatedConfig(storage, { nowMs });
-        const volumePercent =
-          uiParsed.data.volumePercent ?? config.instantOrderVolume;
-        const repeatCount =
-          uiParsed.data.repeatCount ?? config.instantOrderRepeats;
+        const defaultVolume =
+          uiParsed.data.cue === "same-day-order"
+            ? config.sameDayOrderVolume
+            : config.instantOrderVolume;
+        const defaultRepeats =
+          uiParsed.data.cue === "same-day-order"
+            ? config.sameDayOrderRepeats
+            : config.instantOrderRepeats;
+        const volumePercent = uiParsed.data.volumePercent ?? defaultVolume;
+        const repeatCount = uiParsed.data.repeatCount ?? defaultRepeats;
         const result = await audioController.playCue({
           cue: uiParsed.data.cue,
           volumePercent,
@@ -870,7 +872,10 @@ export function initServiceWorker(
       void ready.then(() => telegramDispatcher.handleAlarm(alarm.name));
       return;
     }
-    if (alarm.name.startsWith(ORDERS_REFRESH_ALARM_PREFIX)) {
+    if (
+      alarm.name === SCHEDULE_BOUNDARY_ALARM_NAME ||
+      alarm.name.startsWith(ORDERS_REFRESH_ALARM_PREFIX)
+    ) {
       void ready.then(() => tabRefreshCoordinator.handleAlarm(alarm.name));
     }
   };
