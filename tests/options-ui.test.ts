@@ -1215,4 +1215,30 @@ describe("Frameworkless Options Configuration Page & Redacted Diagnostic Log", (
 
     controller.dispose();
   });
+
+  it("updates the Instant schedule mode hint live when custom schedule switch toggles", async () => {
+    const { root, document } = createFakeOptionsDocument();
+    const { storageLocal } = createFakeStorage();
+    const { permissions, scripting } = createFakePermissions();
+
+    const controller = await initOptionsController({
+      document,
+      root,
+      storageLocal,
+      permissions,
+      scripting,
+      runtime: { sendMessage: async () => ({ ok: true }) },
+      nowMs: () => BASE_NOW_MS,
+    });
+
+    const hintEl = requireElement(root, "instant-schedule-mode-hint");
+    expect(hintEl.getAttribute("data-schedule-active")).toBe("false");
+    expect(hintEl.textContent).toContain("24/7");
+
+    requireElement(root, "instant-schedule-enabled").toggle(true);
+    expect(hintEl.getAttribute("data-schedule-active")).toBe("true");
+    expect(hintEl.textContent).toContain("Terjadwal");
+
+    controller.dispose();
+  });
 });

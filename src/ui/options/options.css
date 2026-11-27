@@ -262,6 +262,35 @@ body {
   font-weight: 700;
 }
 
+.schedule-mode-hint {
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.schedule-mode-hint[data-schedule-active="false"] {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.schedule-mode-hint[data-schedule-active="true"] {
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+
+.schedule-window-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: opacity 0.15s ease;
+}
+
+.schedule-window-fields[data-schedule-active="false"] {
+  opacity: 0.55;
+}
+
 .weekday-checklist {
   display: flex;
   flex-wrap: wrap;

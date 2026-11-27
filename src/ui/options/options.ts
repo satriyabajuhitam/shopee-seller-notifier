@@ -548,6 +548,8 @@ function readSelectedWeekdays(
 
 interface TierScheduleSubcardElements {
   box: OptionsDomElement;
+  modeHintEl: OptionsDomElement | null;
+  windowFields: OptionsDomElement;
   daysField: WeekdayChecklistElements;
   startField: TimeFieldElements;
   endField: TimeFieldElements;
@@ -559,6 +561,7 @@ function buildTierScheduleSubcard(
     title: string;
     description: string;
     extraTopRow?: OptionsDomElement;
+    modeHintId?: string;
     daysGroupId: string;
     daysCheckboxPrefix: string;
     daysLabel: string;
@@ -585,6 +588,15 @@ function buildTierScheduleSubcard(
     nodes.push(options.extraTopRow);
   }
 
+  let modeHintEl: OptionsDomElement | null = null;
+  if (options.modeHintId) {
+    modeHintEl = doc.createElement("p");
+    modeHintEl.id = options.modeHintId;
+    modeHintEl.className = "schedule-mode-hint";
+    modeHintEl.setAttribute("role", "status");
+    nodes.push(modeHintEl);
+  }
+
   const daysField = buildWeekdayChecklistField(doc, {
     groupId: options.daysGroupId,
     checkboxPrefix: options.daysCheckboxPrefix,
@@ -608,11 +620,17 @@ function buildTierScheduleSubcard(
   });
   doc.append(timeGrid, startField.group, endField.group);
 
-  nodes.push(daysField.group, timeGrid);
+  const windowFields = doc.createElement("div");
+  windowFields.className = "schedule-window-fields";
+  doc.append(windowFields, daysField.group, timeGrid);
+
+  nodes.push(windowFields);
   doc.append(box, ...nodes);
 
   return {
     box,
+    modeHintEl,
+    windowFields,
     daysField,
     startField,
     endField,
@@ -643,6 +661,7 @@ function buildScheduleCard(doc: OptionsDocument) {
     description:
       "Optional schedule for Instant Courier orders. Leave custom schedule disabled to monitor Instant Orders 24/7.",
     extraTopRow: instantScheduleEnabledRow.row,
+    modeHintId: "instant-schedule-mode-hint",
     daysGroupId: "instant-schedule-days",
     daysCheckboxPrefix: "instant-schedule-day",
     daysLabel: "Instant Order active weekdays",
@@ -1896,6 +1915,18 @@ export async function initOptionsController(
     },
   ];
 
+  function syncInstantScheduleModeIndicator(): void {
+    const customActive = instantScheduleEnabledInput.checked;
+    const stateAttr = customActive ? "true" : "false";
+    schedule.instant.windowFields.setAttribute("data-schedule-active", stateAttr);
+    if (schedule.instant.modeHintEl) {
+      schedule.instant.modeHintEl.setAttribute("data-schedule-active", stateAttr);
+      schedule.instant.modeHintEl.textContent = customActive
+        ? "Mode: Terjadwal — Instant Order hanya dipantau pada hari & jam di bawah."
+        : "Mode: Aktif 24/7 — aktifkan switch di atas agar hari & jam di bawah diberlakukan.";
+    }
+  }
+
   function syncFormFromConfig(
     config: ExtensionConfig,
     options: { respectDirty?: boolean } = {},
@@ -1907,6 +1938,8 @@ export async function initOptionsController(
       }
       binding.applyToInput(config);
     }
+
+    syncInstantScheduleModeIndicator();
 
     for (const dayGroup of dayChecklistBindings) {
       if (respectDirty && dirtyFields.has(dayGroup.key)) {
@@ -2056,6 +2089,9 @@ export async function initOptionsController(
   for (const binding of formFieldBindings) {
     binding.input.addEventListener(binding.eventType, () => {
       dirtyFields.add(binding.key);
+      if (binding.key === "instantScheduleEnabled") {
+        syncInstantScheduleModeIndicator();
+      }
     });
   }
   for (const dayGroup of dayChecklistBindings) {
