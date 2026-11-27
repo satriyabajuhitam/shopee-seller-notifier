@@ -1,0 +1,406 @@
+import { z } from "zod";
+import type { LocalStorageAdapter } from "../adapters/chrome-storage.js";
+import {
+  DEFAULT_EXTENSION_CONFIG,
+  DIAGNOSTIC_LOG_MAX_ENTRIES,
+  DiagnosticLogEntrySchema,
+  ExtensionConfigSchema,
+  ExtensionConfigShape,
+  isPlainRecord,
+  redactBotToken,
+  STORAGE_KEYS,
+  type DiagnosticLogEntry,
+  type ExtensionConfig,
+} from "./contracts.js";
+
+export interface LoadConfigOptions {
+  nowMs?: () => number;
+}
+
+export interface ConfigRecoveryResult {
+  config: ExtensionConfig;
+  recoveredFields: Array<keyof ExtensionConfig | "_root">;
+  diagnosticEntry: DiagnosticLogEntry | null;
+}
+
+function cloneDefaultConfig(): ExtensionConfig {
+  return {
+    ...DEFAULT_EXTENSION_CONFIG,
+    enabledRegions: [...DEFAULT_EXTENSION_CONFIG.enabledRegions],
+  };
+}
+
+function recoverField<K extends keyof ExtensionConfig>(
+  record: Record<string, unknown>,
+  key: K,
+  schema: z.ZodType<ExtensionConfig[K]>,
+  defaultValue: ExtensionConfig[K],
+  recoveredFields: Array<keyof ExtensionConfig | "_root">,
+): ExtensionConfig[K] {
+  if (!(key in record) || record[key] === undefined) {
+    return defaultValue;
+  }
+  const parsed = schema.safeParse(record[key]);
+  if (parsed.success) {
+    return parsed.data;
+  }
+  recoveredFields.push(key);
+  return defaultValue;
+}
+
+function buildDiagnosticId(timestampMs: number): string {
+  return `diag-${timestampMs}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export function parseConfigWithRecovery(
+  raw: unknown,
+  nowMs: () => number = () => Date.now(),
+): ConfigRecoveryResult {
+  if (raw === undefined || raw === null) {
+    return {
+      config: cloneDefaultConfig(),
+      recoveredFields: [],
+      diagnosticEntry: null,
+    };
+  }
+
+  const timestampMs = nowMs();
+
+  if (!isPlainRecord(raw)) {
+    return {
+      config: cloneDefaultConfig(),
+      recoveredFields: ["_root"],
+      diagnosticEntry: {
+        id: buildDiagnosticId(timestampMs),
+        timestampMs,
+        level: "warn",
+        category: "config",
+        message: "Recovered corrupted configuration object using schema defaults.",
+      },
+    };
+  }
+
+  const recoveredFields: Array<keyof ExtensionConfig | "_root"> = [];
+  const defaults = cloneDefaultConfig();
+
+  const candidate: ExtensionConfig = {
+    monitoringEnabled: recoverField(
+      raw,
+      "monitoringEnabled",
+      ExtensionConfigShape.monitoringEnabled,
+      defaults.monitoringEnabled,
+      recoveredFields,
+    ),
+    instantOrderEnabled: recoverField(
+      raw,
+      "instantOrderEnabled",
+      ExtensionConfigShape.instantOrderEnabled,
+      defaults.instantOrderEnabled,
+      recoveredFields,
+    ),
+    incomingChatEnabled: recoverField(
+      raw,
+      "incomingChatEnabled",
+      ExtensionConfigShape.incomingChatEnabled,
+      defaults.incomingChatEnabled,
+      recoveredFields,
+    ),
+    enabledRegions: Array.from(
+      new Set(
+        recoverField(
+          raw,
+          "enabledRegions",
+          ExtensionConfigShape.enabledRegions,
+          defaults.enabledRegions,
+          recoveredFields,
+        ),
+      ),
+    ),
+    refreshIntervalSeconds: recoverField(
+      raw,
+      "refreshIntervalSeconds",
+      ExtensionConfigShape.refreshIntervalSeconds,
+      defaults.refreshIntervalSeconds,
+      recoveredFields,
+    ),
+    idleGuardSeconds: recoverField(
+      raw,
+      "idleGuardSeconds",
+      ExtensionConfigShape.idleGuardSeconds,
+      defaults.idleGuardSeconds,
+      recoveredFields,
+    ),
+    chatCooldownSeconds: recoverField(
+      raw,
+      "chatCooldownSeconds",
+      ExtensionConfigShape.chatCooldownSeconds,
+      defaults.chatCooldownSeconds,
+      recoveredFields,
+    ),
+    notifyChatWhenTabActive: recoverField(
+      raw,
+      "notifyChatWhenTabActive",
+      ExtensionConfigShape.notifyChatWhenTabActive,
+      defaults.notifyChatWhenTabActive,
+      recoveredFields,
+    ),
+    desktopNotificationsEnabled: recoverField(
+      raw,
+      "desktopNotificationsEnabled",
+      ExtensionConfigShape.desktopNotificationsEnabled,
+      defaults.desktopNotificationsEnabled,
+      recoveredFields,
+    ),
+    audioAlertsEnabled: recoverField(
+      raw,
+      "audioAlertsEnabled",
+      ExtensionConfigShape.audioAlertsEnabled,
+      defaults.audioAlertsEnabled,
+      recoveredFields,
+    ),
+    instantOrderVolume: recoverField(
+      raw,
+      "instantOrderVolume",
+      ExtensionConfigShape.instantOrderVolume,
+      defaults.instantOrderVolume,
+      recoveredFields,
+    ),
+    incomingChatVolume: recoverField(
+      raw,
+      "incomingChatVolume",
+      ExtensionConfigShape.incomingChatVolume,
+      defaults.incomingChatVolume,
+      recoveredFields,
+    ),
+    instantOrderRepeats: recoverField(
+      raw,
+      "instantOrderRepeats",
+      ExtensionConfigShape.instantOrderRepeats,
+      defaults.instantOrderRepeats,
+      recoveredFields,
+    ),
+    incomingChatRepeats: recoverField(
+      raw,
+      "incomingChatRepeats",
+      ExtensionConfigShape.incomingChatRepeats,
+      defaults.incomingChatRepeats,
+      recoveredFields,
+    ),
+    telegramEnabled: recoverField(
+      raw,
+      "telegramEnabled",
+      ExtensionConfigShape.telegramEnabled,
+      defaults.telegramEnabled,
+      recoveredFields,
+    ),
+    telegramBotToken: recoverField(
+      raw,
+      "telegramBotToken",
+      ExtensionConfigShape.telegramBotToken,
+      defaults.telegramBotToken,
+      recoveredFields,
+    ),
+    telegramChatId: recoverField(
+      raw,
+      "telegramChatId",
+      ExtensionConfigShape.telegramChatId,
+      defaults.telegramChatId,
+      recoveredFields,
+    ),
+  };
+
+  if (
+    candidate.telegramEnabled &&
+    (candidate.telegramBotToken === "" || candidate.telegramChatId === "")
+  ) {
+    candidate.telegramEnabled = false;
+    if (!recoveredFields.includes("telegramEnabled")) {
+      recoveredFields.push("telegramEnabled");
+    }
+  }
+
+  const finalCheck = ExtensionConfigSchema.safeParse(candidate);
+  const validatedConfig = finalCheck.success ? finalCheck.data : cloneDefaultConfig();
+
+  const diagnosticEntry: DiagnosticLogEntry | null =
+    recoveredFields.length > 0
+      ? {
+          id: buildDiagnosticId(timestampMs),
+          timestampMs,
+          level: "warn",
+          category: "config",
+          message: redactBotToken(
+            `Recovered invalid configuration fields with safe defaults: ${recoveredFields.join(", ")}`,
+          ),
+        }
+      : null;
+
+  return {
+    config: validatedConfig,
+    recoveredFields,
+    diagnosticEntry,
+  };
+}
+
+export async function loadDiagnosticLog(
+  storage: LocalStorageAdapter,
+): Promise<DiagnosticLogEntry[]> {
+  const raw = await storage.get(STORAGE_KEYS.diagnosticLog);
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const entries: DiagnosticLogEntry[] = [];
+  for (const item of raw) {
+    const parsed = DiagnosticLogEntrySchema.safeParse(item);
+    if (parsed.success) {
+      entries.push({
+        ...parsed.data,
+        message: redactBotToken(parsed.data.message),
+      });
+    }
+  }
+  return entries.slice(-DIAGNOSTIC_LOG_MAX_ENTRIES);
+}
+
+export async function appendDiagnosticLog(
+  storage: LocalStorageAdapter,
+  entry: DiagnosticLogEntry,
+  botTokenToRedact?: string,
+): Promise<DiagnosticLogEntry[]> {
+  const existing = await loadDiagnosticLog(storage);
+  const sanitizedEntry: DiagnosticLogEntry = {
+    ...entry,
+    message: redactBotToken(entry.message, botTokenToRedact),
+  };
+  const updated = [...existing, sanitizedEntry].slice(-DIAGNOSTIC_LOG_MAX_ENTRIES);
+  await storage.set(STORAGE_KEYS.diagnosticLog, updated);
+  return updated;
+}
+
+export type ConfigValidationErrors = Partial<Record<keyof ExtensionConfig | "_form", string>>;
+
+export type ValidateConfigResult =
+  | { ok: true; config: ExtensionConfig }
+  | { ok: false; errors: ConfigValidationErrors };
+
+const EXTENSION_CONFIG_KEYS = new Set<string>(Object.keys(ExtensionConfigShape));
+
+function isConfigKey(key: string): key is keyof ExtensionConfig {
+  return EXTENSION_CONFIG_KEYS.has(key);
+}
+
+const BaseExtensionConfigObjectSchema = z.object(ExtensionConfigShape);
+
+export function validateConfigUpdate(
+  patch: unknown,
+  baseConfig: ExtensionConfig = cloneDefaultConfig(),
+): ValidateConfigResult {
+  if (!isPlainRecord(patch)) {
+    return {
+      ok: false,
+      errors: { _form: "Configuration update must be a plain object" },
+    };
+  }
+
+  const candidate: Record<string, unknown> = {
+    ...baseConfig,
+    enabledRegions: [...baseConfig.enabledRegions],
+  };
+
+  for (const [key, value] of Object.entries(patch)) {
+    if (isConfigKey(key) && value !== undefined) {
+      candidate[key] = value;
+    }
+  }
+
+  const errors: ConfigValidationErrors = {};
+  const baseParsed = BaseExtensionConfigObjectSchema.safeParse(candidate);
+  if (!baseParsed.success) {
+    for (const issue of baseParsed.error.issues) {
+      const firstPath = issue.path[0];
+      if (typeof firstPath === "string" && isConfigKey(firstPath)) {
+        if (!errors[firstPath]) {
+          errors[firstPath] = issue.message;
+        }
+      } else if (!errors._form) {
+        errors._form = issue.message;
+      }
+    }
+  }
+
+  const telegramEnabled = candidate.telegramEnabled === true;
+  const botToken = typeof candidate.telegramBotToken === "string" ? candidate.telegramBotToken : "";
+  const chatId = typeof candidate.telegramChatId === "string" ? candidate.telegramChatId : "";
+
+  if ((telegramEnabled || chatId.length > 0) && botToken === "" && !errors.telegramBotToken) {
+    errors.telegramBotToken = "Telegram Bot Token is required when Telegram is configured or enabled";
+  }
+  if ((telegramEnabled || botToken.length > 0) && chatId === "" && !errors.telegramChatId) {
+    errors.telegramChatId = "Telegram Chat ID is required when Telegram is configured or enabled";
+  }
+
+  if (Object.keys(errors).length > 0) {
+    return { ok: false, errors };
+  }
+
+  const fullParsed = ExtensionConfigSchema.safeParse(candidate);
+  if (!fullParsed.success) {
+    return {
+      ok: false,
+      errors: { _form: "Configuration failed schema validation" },
+    };
+  }
+
+  return {
+    ok: true,
+    config: {
+      ...fullParsed.data,
+      enabledRegions: Array.from(new Set(fullParsed.data.enabledRegions)),
+    },
+  };
+}
+
+export async function updateValidatedConfig(
+  storage: LocalStorageAdapter,
+  patch: unknown,
+  options?: LoadConfigOptions,
+): Promise<ValidateConfigResult> {
+  const currentConfig = await loadValidatedConfig(storage, options);
+  const result = validateConfigUpdate(patch, currentConfig);
+
+  if (!result.ok) {
+    const timestampMs = (options?.nowMs ?? (() => Date.now()))();
+    const rawToken =
+      isPlainRecord(patch) && typeof patch.telegramBotToken === "string"
+        ? patch.telegramBotToken
+        : undefined;
+    const failedFields = Object.keys(result.errors).join(", ");
+    await appendDiagnosticLog(
+      storage,
+      {
+        id: buildDiagnosticId(timestampMs),
+        timestampMs,
+        level: "warn",
+        category: "config",
+        message: `Rejected invalid configuration update for fields: ${failedFields}`,
+      },
+      rawToken,
+    );
+    return result;
+  }
+
+  await storage.set(STORAGE_KEYS.config, result.config);
+  return result;
+}
+
+export async function loadValidatedConfig(
+  storage: LocalStorageAdapter,
+  options?: LoadConfigOptions,
+): Promise<ExtensionConfig> {
+  const raw = await storage.get(STORAGE_KEYS.config);
+  const result = parseConfigWithRecovery(raw, options?.nowMs);
+  if (result.diagnosticEntry !== null) {
+    await appendDiagnosticLog(storage, result.diagnosticEntry);
+  }
+  return result.config;
+}

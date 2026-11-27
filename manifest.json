@@ -1,0 +1,50 @@
+{
+  "manifest_version": 3,
+  "name": "Shopee Seller Notifier",
+  "version": "0.1.0",
+  "description": "Privacy-first MV3 extension alerting Shopee sellers to Instant Orders and Incoming Chats.",
+  "permissions": [
+    "alarms",
+    "notifications",
+    "offscreen",
+    "storage",
+    "tabs",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://seller.shopee.co.id/*",
+    "https://api.telegram.org/*"
+  ],
+  "optional_host_permissions": [
+    "https://seller.shopee.com.my/*",
+    "https://seller.shopee.sg/*",
+    "https://seller.shopee.co.th/*",
+    "https://seller.shopee.vn/*",
+    "https://seller.shopee.ph/*",
+    "https://seller.shopee.tw/*",
+    "https://seller.shopee.com.br/*"
+  ],
+  "background": {
+    "service_worker": "background/service-worker.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Shopee Seller Notifier",
+    "default_popup": "src/ui/popup/popup.html"
+  },
+  "options_page": "src/ui/options/options.html",
+  "content_scripts": [
+    {
+      "matches": ["https://seller.shopee.co.id/*"],
+      "js": ["content/main-intercept.js"],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["https://seller.shopee.co.id/*"],
+      "js": ["content/isolated-bridge.js"],
+      "world": "ISOLATED",
+      "run_at": "document_start"
+    }
+  ]
+}
