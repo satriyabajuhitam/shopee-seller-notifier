@@ -5,6 +5,7 @@ import {
   type LocalStorageAdapter,
 } from "../adapters/chrome-storage.js";
 import type {
+  OrderAlertKind,
   TelegramDispatchPlan,
   TelegramMessageBatch,
 } from "../core/alert-policy.js";
@@ -21,6 +22,7 @@ import {
   type ExtensionConfig,
   type HealthStatus,
   type InstantOrderEvent,
+  type SameDayOrderEvent,
   type SellerRegionId,
 } from "../core/contracts.js";
 import {
@@ -35,10 +37,19 @@ import {
 
 export const TELEGRAM_RETRY_ALARM_PREFIX = "telegram-retry:";
 
+export const PendingTelegramEventKindSchema = z.enum([
+  "instant-order",
+  "same-day-order",
+  "test",
+]);
+export type PendingTelegramEventKind = z.infer<
+  typeof PendingTelegramEventKindSchema
+>;
+
 export const PendingTelegramJobSchema = z.object({
   id: z.string().min(1),
   alarmName: z.string().min(1),
-  eventKind: z.enum(["instant-order", "test"]),
+  eventKind: PendingTelegramEventKindSchema,
   regionId: SellerRegionIdSchema.optional(),
   text: z.string().min(1),
   attempt: z.number().int().min(1).max(TELEGRAM_MAX_ATTEMPTS),
@@ -107,22 +118,26 @@ function hasUsableTelegramCredentials(config: ExtensionConfig): boolean {
 
 function isOrderArray(
   batch: TelegramMessageBatch,
-): batch is readonly InstantOrderEvent[] {
+): batch is readonly InstantOrderEvent[] | readonly SameDayOrderEvent[] {
   return Array.isArray(batch);
 }
 
 function resolveBatchMetadata(batch: TelegramMessageBatch): {
-  eventKind: "instant-order";
+  eventKind: OrderAlertKind;
   regionId: SellerRegionId | undefined;
 } {
   if (isOrderArray(batch)) {
+    const firstOrder = batch[0];
     return {
-      eventKind: "instant-order",
-      regionId: batch[0]?.regionId,
+      eventKind:
+        firstOrder?.kind === "same-day-order"
+          ? "same-day-order"
+          : "instant-order",
+      regionId: firstOrder?.regionId,
     };
   }
   return {
-    eventKind: "instant-order",
+    eventKind: batch.kind,
     regionId: batch.orders[0]?.regionId,
   };
 }
@@ -184,7 +199,11 @@ export function createTelegramDispatcher(
 
   async function readPendingJobsUnsafe(): Promise<PendingTelegramJob[]> {
     const raw = await storage.get(STORAGE_KEYS.pendingTelegramJobs);
-    return parsePendingJobs(raw);
+    const jobs = parsePendingJobs(raw);
+    if (raw !== undefined && (!Array.isArray(raw) || jobs.length !== raw.length)) {
+      await writePendingJobsUnsafe(jobs);
+    }
+    return jobs;
   }
 
   async function writePendingJobsUnsafe(jobs: PendingTelegramJob[]): Promise<void> {
@@ -247,7 +266,7 @@ export function createTelegramDispatcher(
   async function executeAttempt(params: {
     jobId: string;
     alarmName: string;
-    eventKind: "instant-order" | "test";
+    eventKind: PendingTelegramEventKind;
     regionId?: SellerRegionId;
     text: string;
     attempt: number;
@@ -422,7 +441,7 @@ export function createTelegramDispatcher(
   }
 
   async function dispatchTextInternal(input: {
-    eventKind: "instant-order" | "test";
+    eventKind: PendingTelegramEventKind;
     regionId?: SellerRegionId;
     text: string;
     requireEnabled: boolean;
@@ -477,12 +496,24 @@ export function createTelegramDispatcher(
     });
   }
 
+  async function dispatchPlanInternal(
+    plan: TelegramDispatchPlan,
+  ): Promise<TelegramDispatchResult> {
+    return dispatchTextInternal({
+      eventKind: plan.eventKind,
+      regionId: plan.regionId,
+      text: plan.text,
+      requireEnabled: true,
+      attemptMax: maxAttempts,
+    });
+  }
+
   return {
     async dispatchBatch(
       batch: TelegramMessageBatch,
     ): Promise<TelegramDispatchResult> {
       const { eventKind, regionId } = resolveBatchMetadata(batch);
-      const regionBaseUrl = regionId ? SELLER_REGIONS[regionId].baseUrl : undefined;
+      const regionBaseUrl = regionId ? SELLER_REGIONS[regionId]?.baseUrl : undefined;
       const text = formatTelegramMessage(batch, regionBaseUrl);
       return dispatchTextInternal({
         eventKind,
@@ -493,24 +524,14 @@ export function createTelegramDispatcher(
       });
     },
 
-    async dispatchPlan(
-      plan: TelegramDispatchPlan,
-    ): Promise<TelegramDispatchResult> {
-      return dispatchTextInternal({
-        eventKind: plan.eventKind,
-        regionId: plan.regionId,
-        text: plan.text,
-        requireEnabled: true,
-        attemptMax: maxAttempts,
-      });
-    },
+    dispatchPlan: dispatchPlanInternal,
 
     async dispatchPlans(
       plans: readonly TelegramDispatchPlan[],
     ): Promise<TelegramDispatchResult[]> {
       const results: TelegramDispatchResult[] = [];
       for (const plan of plans) {
-        results.push(await this.dispatchPlan(plan));
+        results.push(await dispatchPlanInternal(plan));
       }
       return results;
     },
@@ -548,6 +569,7 @@ export function createTelegramDispatcher(
         });
 
         if (!job) {
+          await alarms.clear(alarmName);
           return null;
         }
 

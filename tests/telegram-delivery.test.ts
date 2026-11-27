@@ -7,7 +7,11 @@ import {
   type ChromeAlarmsApi,
 } from "../src/adapters/chrome-alarms.js";
 import { createChromeLocalStorageAdapter } from "../src/adapters/chrome-storage.js";
-import { createTelegramDispatcher } from "../src/background/telegram-dispatcher.js";
+import {
+  createTelegramDispatcher,
+  PendingTelegramJobSchema,
+} from "../src/background/telegram-dispatcher.js";
+import { decideAlertDispatch } from "../src/core/alert-policy.js";
 import { loadDiagnosticLog } from "../src/core/config.js";
 import {
   DEFAULT_EXTENSION_CONFIG,
@@ -15,6 +19,7 @@ import {
   STORAGE_KEYS,
   type ExtensionConfig,
   type InstantOrderEvent,
+  type SameDayOrderEvent,
 } from "../src/core/contracts.js";
 import {
   classifyTelegramFailure,
@@ -119,6 +124,22 @@ function makeOrder(
     shippingService: "GoSend Instant",
     pickupSla: "Atur pickup dalam 58m 36d",
     itemSummary: "Kopi Arabika 250g (x2)",
+    detectedAtMs: BASE_NOW_MS,
+    detectionSource: "network-intercept",
+    ...overrides,
+  };
+}
+
+function makeSameDayOrder(
+  overrides: Partial<SameDayOrderEvent> = {},
+): SameDayOrderEvent {
+  return {
+    kind: "same-day-order",
+    regionId: "seller.shopee.co.id",
+    orderSn: "261127SD0001",
+    shippingService: "SPX Same Day",
+    pickupSla: "Atur pickup sebelum 15:00",
+    itemSummary: "Matcha Latte 1L (x1)",
     detectedAtMs: BASE_NOW_MS,
     detectionSource: "network-intercept",
     ...overrides,
@@ -883,5 +904,444 @@ describe("Telegram Direct Bot API Client, Retry Dispatcher & Fail-Fast Diagnosti
     expect((await alarmsAdapter.getAll()).length).toBeGreaterThanOrEqual(2);
     expect(await alarmsAdapter.clear("sub-min")).toBe(true);
     expect(await alarmsAdapter.clear("periodic-test")).toBe(true);
+  });
+
+  it("[TG-01] delivers actionable Same Day Order Telegram DMs via dispatchBatch and decideAlertDispatch/dispatchPlans with zero buyer PII and updates Health Status healthy", async () => {
+    const config = makeTelegramConfig({ sameDayEnabled: true });
+    const fakeStorage = createFakeStorageArea({
+      [STORAGE_KEYS.config]: config,
+    });
+    const fakeAlarms = createFakeAlarmsApi();
+    const fetchCalls: Array<{ url: string; method: string; body: string }> = [];
+
+    const fetchImpl: FetchLike = async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const body = typeof init?.body === "string" ? init.body : "";
+      fetchCalls.push({ url, method: init?.method ?? "GET", body });
+      return new Response(
+        JSON.stringify({ ok: true, result: { message_id: 2002 } }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const dispatcher = createTelegramDispatcher({
+      storage: createChromeLocalStorageAdapter(fakeStorage.area),
+      alarms: createAlarmsAdapter(fakeAlarms.api),
+      fetchImpl,
+      nowMs: () => BASE_NOW_MS,
+    });
+
+    const batchResult = await dispatcher.dispatchBatch({
+      kind: "same-day-order",
+      orders: [
+        makeSameDayOrder({
+          itemSummary:
+            "Matcha Latte 1L (x1) HP: +6281299988877 Jl. Thamrin No. 5",
+        }),
+      ],
+    });
+    expect(batchResult.outcome).toBe("sent");
+    expect(fetchCalls).toHaveLength(1);
+
+    const batchPayload = TelegramSendBodySchema.parse(
+      JSON.parse(fetchCalls[0]?.body ?? "{}"),
+    );
+    expect(batchPayload.text).toContain("📦 PESANAN SAME DAY");
+    expect(batchPayload.text).toContain("261127SD0001");
+    expect(batchPayload.text).toContain("SPX Same Day");
+    expect(batchPayload.text).toContain("Atur pickup sebelum 15:00");
+    expect(batchPayload.text).toContain("Matcha Latte 1L (x1)");
+    expect(batchPayload.text).toContain("2024-11-27");
+    expect(batchPayload.text).toContain(
+      "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
+    );
+    expect(batchPayload.text).not.toContain("+6281299988877");
+    expect(batchPayload.text).not.toContain("Jl. Thamrin No. 5");
+
+    const alertPlan = decideAlertDispatch(
+      [makeOrder(), makeSameDayOrder({ orderSn: "261127SD0002" })],
+      { windowFocused: false, activeTabKind: "none", nowMs: BASE_NOW_MS },
+      config,
+    );
+    expect(alertPlan.telegram).toHaveLength(2);
+    const planResults = await dispatcher.dispatchPlans(alertPlan.telegram);
+    expect(planResults.map((result) => result.outcome)).toEqual(["sent", "sent"]);
+    expect(fetchCalls).toHaveLength(3);
+
+    const sameDayPlanPayload = TelegramSendBodySchema.parse(
+      JSON.parse(fetchCalls[2]?.body ?? "{}"),
+    );
+    expect(sameDayPlanPayload.text).toContain("📦 PESANAN SAME DAY");
+    expect(sameDayPlanPayload.text).toContain("261127SD0002");
+
+    const health = HealthStatusSchema.parse(
+      fakeStorage.store.get(STORAGE_KEYS.healthStatus),
+    );
+    expect(health.telegram.status).toBe("healthy");
+    expect(health.telegram.lastSuccessAtMs).toBe(BASE_NOW_MS);
+    expect(health.telegram.lastErrorMessage).toBeNull();
+  });
+
+  it("[TG-02] persists and retries Same Day Order failures via chrome.alarms up to 3 attempts and safely ignores/cleans stale legacy incoming-chat jobs", async () => {
+    const legacyChatJob = {
+      id: "legacy-chat-1",
+      alarmName: "telegram-retry:legacy-chat-1",
+      eventKind: "incoming-chat",
+      regionId: "seller.shopee.co.id",
+      text: "Legacy chat notification",
+      attempt: 2,
+      maxAttempts: 3,
+      createdAtMs: BASE_NOW_MS - 60_000,
+      nextAttemptAtMs: BASE_NOW_MS - 30_000,
+      lastErrorMessage: "Legacy transient error",
+    };
+
+    const fakeStorage = createFakeStorageArea({
+      [STORAGE_KEYS.config]: makeTelegramConfig({ sameDayEnabled: true }),
+      [STORAGE_KEYS.pendingTelegramJobs]: [legacyChatJob],
+    });
+    const fakeAlarms = createFakeAlarmsApi();
+    await fakeAlarms.api.create(legacyChatJob.alarmName, { when: BASE_NOW_MS - 30_000 });
+
+    let callCount = 0;
+    const fetchImpl: FetchLike = async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        throw new TypeError(
+          `Failed to fetch https://api.telegram.org/bot${TEST_BOT_TOKEN}/sendMessage`,
+        );
+      }
+      return new Response("Service Unavailable", { status: 503 });
+    };
+
+    let currentMs = BASE_NOW_MS;
+    const storage = createChromeLocalStorageAdapter(fakeStorage.area);
+    const dispatcher = createTelegramDispatcher({
+      storage,
+      alarms: createAlarmsAdapter(fakeAlarms.api),
+      fetchImpl,
+      nowMs: () => currentMs,
+    });
+
+    // Legacy incoming-chat alarm must be ignored safely without calling fetch or throwing
+    expect(await dispatcher.handleAlarm(legacyChatJob.alarmName)).toBeNull();
+    expect(callCount).toBe(0);
+    expect(await dispatcher.getPendingJobs()).toEqual([]);
+    expect(fakeAlarms.alarms.has(legacyChatJob.alarmName)).toBe(false);
+    expect(fakeStorage.store.has(STORAGE_KEYS.pendingTelegramJobs)).toBe(false);
+
+    // Put legacy incoming-chat job back alongside a new same-day-order dispatch to verify coexistence & cleanup
+    fakeStorage.store.set(STORAGE_KEYS.pendingTelegramJobs, [legacyChatJob]);
+
+    const attempt1 = await dispatcher.dispatchBatch([makeSameDayOrder()]);
+    expect(attempt1.outcome).toBe("retry-scheduled");
+    expect(callCount).toBe(1);
+
+    const jobsAfter1 = await dispatcher.getPendingJobs();
+    expect(jobsAfter1).toHaveLength(1);
+    expect(jobsAfter1[0]?.eventKind).toBe("same-day-order");
+    expect(jobsAfter1[0]?.attempt).toBe(2);
+
+    // Re-inject stale legacy job alongside valid pending same-day-order job before alarm wakeup
+    const storedWithLegacy: unknown[] = [legacyChatJob, ...jobsAfter1];
+    fakeStorage.store.set(STORAGE_KEYS.pendingTelegramJobs, storedWithLegacy);
+
+    const alarm1 = fakeAlarms.createdHistory.find(
+      (entry) => entry.name === jobsAfter1[0]?.alarmName,
+    );
+    expect(alarm1).toBeDefined();
+    if (!alarm1) {
+      return;
+    }
+    const delay1Ms = (alarm1.info.when ?? 0) - currentMs;
+    currentMs += delay1Ms;
+
+    const attempt2 = await dispatcher.handleAlarm(alarm1.name);
+    expect(attempt2?.outcome).toBe("retry-scheduled");
+    expect(callCount).toBe(2);
+
+    const jobsAfter2 = await dispatcher.getPendingJobs();
+    expect(jobsAfter2).toHaveLength(1);
+    expect(jobsAfter2[0]?.eventKind).toBe("same-day-order");
+    expect(jobsAfter2[0]?.attempt).toBe(3);
+
+    const alarm2 = fakeAlarms.createdHistory
+      .filter((entry) => entry.name === jobsAfter2[0]?.alarmName)
+      .slice(-1)[0];
+    expect(alarm2).toBeDefined();
+    if (!alarm2) {
+      return;
+    }
+    currentMs += (alarm2.info.when ?? 0) - currentMs;
+
+    const attempt3 = await dispatcher.handleAlarm(alarm2.name);
+    expect(attempt3?.outcome).toBe("failed-permanent");
+    expect(callCount).toBe(3);
+    expect(await dispatcher.getPendingJobs()).toEqual([]);
+
+    const health = HealthStatusSchema.parse(
+      fakeStorage.store.get(STORAGE_KEYS.healthStatus),
+    );
+    expect(health.telegram.status).toBe("error");
+    expect(health.telegram.lastErrorMessage).toContain("3");
+    expect(health.telegram.lastErrorMessage).not.toContain(TEST_BOT_TOKEN);
+
+    const logs = await loadDiagnosticLog(storage);
+    expect(logs.some((entry) => entry.level === "error" && entry.category === "telegram")).toBe(
+      true,
+    );
+    for (const entry of logs) {
+      expect(entry.message).not.toContain(TEST_BOT_TOKEN);
+    }
+  });
+
+  it("[EDGE-TG-01]/[ERR-TG-01] handles Same Day Order dispatchPlan HTTP 429 retry_after and fails fast on HTTP 403 with redacted token", async () => {
+    const config = makeTelegramConfig({ sameDayEnabled: true });
+    const fakeStorage = createFakeStorageArea({
+      [STORAGE_KEYS.config]: config,
+    });
+    const fakeAlarms = createFakeAlarmsApi();
+    let attempt = 0;
+
+    const dispatcher = createTelegramDispatcher({
+      storage: createChromeLocalStorageAdapter(fakeStorage.area),
+      alarms: createAlarmsAdapter(fakeAlarms.api),
+      fetchImpl: async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              error_code: 429,
+              description: "Too Many Requests: retry after 18",
+              parameters: { retry_after: 18 },
+            }),
+            { status: 429, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error_code: 403,
+            description: `Forbidden: bot was blocked by the user (${TEST_BOT_TOKEN})`,
+          }),
+          { status: 403, headers: { "Content-Type": "application/json" } },
+        );
+      },
+      nowMs: () => BASE_NOW_MS,
+    });
+
+    const plan = decideAlertDispatch(
+      [makeSameDayOrder()],
+      { windowFocused: false, activeTabKind: "none", nowMs: BASE_NOW_MS },
+      config,
+    ).telegram[0];
+    expect(plan).toBeDefined();
+    if (!plan) {
+      return;
+    }
+
+    const rateLimited = await dispatcher.dispatchPlan(plan);
+    expect(rateLimited.outcome).toBe("retry-scheduled");
+    if (rateLimited.outcome === "retry-scheduled") {
+      expect(rateLimited.retryDelayMs).toBeGreaterThanOrEqual(18_000);
+      const pending = await dispatcher.getPendingJobs();
+      expect(pending[0]?.eventKind).toBe("same-day-order");
+
+      const alarmCountBeforeFailFast = fakeAlarms.createdHistory.length;
+      const failFast = await dispatcher.handleAlarm(rateLimited.alarmName);
+      expect(failFast?.outcome).toBe("failed-permanent");
+      expect(fakeAlarms.createdHistory).toHaveLength(alarmCountBeforeFailFast);
+      expect(await dispatcher.getPendingJobs()).toEqual([]);
+
+      const health = HealthStatusSchema.parse(
+        fakeStorage.store.get(STORAGE_KEYS.healthStatus),
+      );
+      expect(health.telegram.status).toBe("error");
+      expect(health.telegram.lastErrorMessage).toContain("[REDACTED]");
+      expect(health.telegram.lastErrorMessage).not.toContain(TEST_BOT_TOKEN);
+    }
+  });
+
+  it("validates PendingTelegramJobSchema directly, prunes mixed legacy incoming-chat jobs while preserving order jobs, and supports destructured dispatchPlans without optional fields", async () => {
+    const validInstantJob = {
+      id: "tg-instant-1",
+      alarmName: "telegram-retry:tg-instant-1",
+      eventKind: "instant-order",
+      regionId: "seller.shopee.co.id",
+      text: "🚨 PESANAN INSTANT BARU",
+      attempt: 1,
+      maxAttempts: 3,
+      createdAtMs: BASE_NOW_MS,
+      nextAttemptAtMs: BASE_NOW_MS + 5_000,
+      lastErrorMessage: null,
+    };
+    const validSameDayJob = {
+      ...validInstantJob,
+      id: "tg-sameday-1",
+      alarmName: "telegram-retry:tg-sameday-1",
+      eventKind: "same-day-order",
+      text: "📦 PESANAN SAME DAY",
+    };
+    const validTestJob = {
+      ...validInstantJob,
+      id: "tg-test-1",
+      alarmName: "telegram-retry:tg-test-1",
+      eventKind: "test",
+      text: "Test ping",
+    };
+    const legacyWithOldFields = {
+      id: "legacy-chat-old",
+      alarmName: "telegram-retry:legacy-chat-old",
+      eventKind: "incoming-chat",
+      chatThreadId: "thread-99",
+      buyerName: "Andi",
+      text: "Halo kak",
+      attempt: 1,
+      maxAttempts: 3,
+      createdAtMs: BASE_NOW_MS - 10_000,
+      nextAttemptAtMs: BASE_NOW_MS - 5_000,
+      lastErrorMessage: "timeout",
+    };
+    const legacyMinimal = {
+      id: "legacy-chat-min",
+      alarmName: "telegram-retry:legacy-chat-min",
+      eventKind: "incoming-chat",
+      text: "Minimal legacy chat",
+      attempt: 2,
+      maxAttempts: 3,
+      createdAtMs: BASE_NOW_MS - 20_000,
+      nextAttemptAtMs: BASE_NOW_MS - 15_000,
+      lastErrorMessage: null,
+    };
+
+    expect(PendingTelegramJobSchema.safeParse(validInstantJob).success).toBe(true);
+    expect(PendingTelegramJobSchema.safeParse(validSameDayJob).success).toBe(true);
+    expect(PendingTelegramJobSchema.safeParse(validTestJob).success).toBe(true);
+    expect(PendingTelegramJobSchema.safeParse(legacyWithOldFields).success).toBe(false);
+    expect(PendingTelegramJobSchema.safeParse(legacyMinimal).success).toBe(false);
+
+    const fakeStorage = createFakeStorageArea({
+      [STORAGE_KEYS.config]: makeTelegramConfig({ sameDayEnabled: true }),
+      [STORAGE_KEYS.pendingTelegramJobs]: [
+        legacyWithOldFields,
+        validInstantJob,
+        legacyMinimal,
+        validSameDayJob,
+      ],
+    });
+    const fakeAlarms = createFakeAlarmsApi();
+    await fakeAlarms.api.create(legacyWithOldFields.alarmName, { when: BASE_NOW_MS });
+
+    const sentTexts: string[] = [];
+    const dispatcher = createTelegramDispatcher({
+      storage: createChromeLocalStorageAdapter(fakeStorage.area),
+      alarms: createAlarmsAdapter(fakeAlarms.api),
+      fetchImpl: async (_input, init) => {
+        const body = TelegramSendBodySchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        if (body.text) {
+          sentTexts.push(body.text);
+        }
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 707 } }), {
+          status: 200,
+        });
+      },
+      nowMs: () => BASE_NOW_MS,
+    });
+
+    // getPendingJobs prunes only legacy incoming-chat entries while keeping instant-order & same-day-order
+    const cleaned = await dispatcher.getPendingJobs();
+    expect(cleaned.map((job) => job.id)).toEqual(["tg-instant-1", "tg-sameday-1"]);
+
+    // Firing the pruned legacy alarm afterwards clears the orphan alarm and makes zero fetch calls
+    expect(await dispatcher.handleAlarm(legacyWithOldFields.alarmName)).toBeNull();
+    expect(fakeAlarms.alarms.has(legacyWithOldFields.alarmName)).toBe(false);
+    expect(sentTexts).toHaveLength(0);
+
+    // Destructured dispatchPlans works without `this` binding and handles same-day-order omitting optional fields
+    const { dispatchPlans } = dispatcher;
+    const plan = decideAlertDispatch(
+      [
+        makeSameDayOrder({
+          orderSn: "261127SDNOOPT",
+          pickupSla: undefined,
+          itemSummary: undefined,
+        }),
+      ],
+      { windowFocused: false, activeTabKind: "none", nowMs: BASE_NOW_MS },
+      makeTelegramConfig({ sameDayEnabled: true }),
+    ).telegram;
+
+    const results = await dispatchPlans(plan);
+    expect(results.map((r) => r.outcome)).toEqual(["sent"]);
+    expect(sentTexts).toHaveLength(1);
+    expect(sentTexts[0]).toContain("📦 PESANAN SAME DAY");
+    expect(sentTexts[0]).toContain("261127SDNOOPT");
+    expect(sentTexts[0]).toContain("SPX Same Day");
+    expect(sentTexts[0]).not.toContain("Batas Pickup:");
+    expect(sentTexts[0]).not.toContain("Produk:");
+  });
+
+  it("[ERR-TG-02] handles Same Day Order HTML HTTP 502 and HTTP 429 without retry_after via bounded backoff and redacts Bot Token", async () => {
+    const fakeStorage = createFakeStorageArea({
+      [STORAGE_KEYS.config]: makeTelegramConfig({ sameDayEnabled: true }),
+    });
+    const fakeAlarms = createFakeAlarmsApi();
+    let callIndex = 0;
+
+    const dispatcher = createTelegramDispatcher({
+      storage: createChromeLocalStorageAdapter(fakeStorage.area),
+      alarms: createAlarmsAdapter(fakeAlarms.api),
+      fetchImpl: async () => {
+        callIndex += 1;
+        if (callIndex === 1) {
+          return new Response(
+            `<html><body>502 Bad Gateway /bot${TEST_BOT_TOKEN}/sendMessage</body></html>`,
+            { status: 502, headers: { "Content-Type": "text/html" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error_code: 429,
+            description: `Too Many Requests for https://api.telegram.org/bot${TEST_BOT_TOKEN}/sendMessage`,
+            parameters: {},
+          }),
+          { status: 429, headers: { "Content-Type": "application/json" } },
+        );
+      },
+      nowMs: () => BASE_NOW_MS,
+    });
+
+    const first = await dispatcher.dispatchBatch({
+      kind: "same-day-order",
+      orders: [makeSameDayOrder()],
+    });
+    expect(first.outcome).toBe("retry-scheduled");
+    if (first.outcome !== "retry-scheduled") {
+      return;
+    }
+    expect(first.classification.diagnosticMessage).not.toContain(TEST_BOT_TOKEN);
+
+    const second = await dispatcher.handleAlarm(first.alarmName);
+    expect(second?.outcome).toBe("retry-scheduled");
+    if (!second || second.outcome !== "retry-scheduled") {
+      return;
+    }
+    expect(second.retryDelayMs).toBeGreaterThan(first.retryDelayMs);
+
+    const third = await dispatcher.handleAlarm(second.alarmName);
+    expect(third?.outcome).toBe("failed-permanent");
+    expect(callIndex).toBe(3);
+    expect(await dispatcher.getPendingJobs()).toEqual([]);
+
+    const health = HealthStatusSchema.parse(
+      fakeStorage.store.get(STORAGE_KEYS.healthStatus),
+    );
+    expect(health.telegram.status).toBe("error");
+    expect(health.telegram.lastErrorMessage).toContain("[REDACTED]");
+    expect(health.telegram.lastErrorMessage).not.toContain(TEST_BOT_TOKEN);
   });
 });
