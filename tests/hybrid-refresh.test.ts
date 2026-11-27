@@ -317,34 +317,22 @@ function createFakeContentEnvironment(pageUrl: string) {
 }
 
 describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Refresh", () => {
-  it("[HYB-01] clones MAIN-world fetch and XHR HTTP 200 responses without consuming page streams and forwards valid protocol-tagged envelopes through the ISOLATED bridge", async () => {
+  it("[HYB-01] keeps globalThis.fetch native/unwrapped while passively capturing MAIN-world XHR responses (200, 401, 403) and forwarding valid protocol-tagged envelopes through the ISOLATED bridge", async () => {
     const env = createFakeContentEnvironment(
       "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
     );
 
-    const fetchResponsePayload = {
+    const xhrResponsePayload = {
       code: 0,
       data: {
         orders: [{ order_sn: "261127D3T4TA0C", shipping_carrier: "GoSend Instant" }],
       },
     };
-    const xhrResponsePayload = {
-      code: 0,
-      data: {
-        conversations: [{ conversation_id: "conv-1", unread_count: 2 }],
-      },
-    };
+    const unauthorizedPayload = { error: "unauthorized" };
+    const forbiddenPayload = { error: "forbidden" };
 
-    const originalFetchResponse = new Response(JSON.stringify(fetchResponsePayload), {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    });
-
-    const fetchTarget: {
-      fetchImpl: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
-    } = {
-      fetchImpl: async () => originalFetchResponse,
-    };
+    let nextStatus = 200;
+    let nextBody: unknown = xhrResponsePayload;
 
     class FakeXmlHttpRequest {
       public status = 0;
@@ -372,14 +360,17 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
       }
 
       send(): void {
-        this.status = 200;
-        this.responseText = JSON.stringify(xhrResponsePayload);
+        this.status = nextStatus;
+        this.responseText =
+          typeof nextBody === "string" ? nextBody : JSON.stringify(nextBody);
         this.response = this.responseText;
         for (const cb of this.listeners.get("load") ?? []) {
           cb();
         }
       }
     }
+
+    const nativeFetchBefore = globalThis.fetch;
 
     const bridgeHandle = installIsolatedBridge({
       windowTarget: env.fakeWindow,
@@ -390,30 +381,42 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
 
     const interceptorHandle = installMainInterceptor({
       windowTarget: env.fakeWindow,
-      getFetch: () => fetchTarget.fetchImpl,
-      setFetch: (next) => {
-        fetchTarget.fetchImpl = next;
-      },
       xhrPrototype: FakeXmlHttpRequest.prototype,
       nowMs: () => 1_732_680_000_000,
     });
 
-    const pageResponse = await fetchTarget.fetchImpl(
-      "https://seller.shopee.co.id/api/v3/order/get_order_list",
-    );
-    expect(pageResponse.bodyUsed).toBe(false);
-    const pageBody = await pageResponse.json();
-    expect(pageBody).toEqual(fetchResponsePayload);
+    expect(globalThis.fetch).toBe(nativeFetchBefore);
 
-    // Allow cloned response microtask to postMessage
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    // 200 Orders XHR
+    nextStatus = 200;
+    nextBody = xhrResponsePayload;
+    const xhr200 = new FakeXmlHttpRequest();
+    xhr200.open("GET", "https://seller.shopee.co.id/api/v3/order/get_order_list");
+    xhr200.send();
+    expect(JSON.parse(xhr200.responseText)).toEqual(xhrResponsePayload);
 
-    const xhr = new FakeXmlHttpRequest();
-    xhr.open("GET", "https://seller.shopee.co.id/webchat/api/v1.2/conversations");
-    xhr.send();
-    expect(JSON.parse(xhr.responseText)).toEqual(xhrResponsePayload);
+    // 401 session-expired XHR
+    nextStatus = 401;
+    nextBody = unauthorizedPayload;
+    const xhr401 = new FakeXmlHttpRequest();
+    xhr401.open("GET", "/api/v3/order/get_order_list");
+    xhr401.send();
 
-    expect(env.postedMessages).toHaveLength(2);
+    // 403 forbidden XHR
+    nextStatus = 403;
+    nextBody = forbiddenPayload;
+    const xhr403 = new FakeXmlHttpRequest();
+    xhr403.open("GET", "/api/v3/order/get_order_list");
+    xhr403.send();
+
+    // Static asset XHR should be ignored
+    nextStatus = 200;
+    nextBody = "console.log('asset');";
+    const xhrAsset = new FakeXmlHttpRequest();
+    xhrAsset.open("GET", "https://seller.shopee.co.id/assets/vendor.js?v=1");
+    xhrAsset.send();
+
+    expect(env.postedMessages).toHaveLength(3);
     expect(env.postedMessages[0]).toEqual({
       targetOrigin: "https://seller.shopee.co.id",
       data: {
@@ -426,28 +429,36 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
           pageUrl: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
           status: 200,
           detectedAtMs: 1_732_680_000_000,
-          body: fetchResponsePayload,
+          body: xhrResponsePayload,
         },
       },
     });
-    expect(env.postedMessages[1]).toEqual({
+    expect(env.postedMessages[1]).toMatchObject({
       targetOrigin: "https://seller.shopee.co.id",
       data: {
         source: BRIDGE_PROTOCOL_SOURCE,
         protocolVersion: BRIDGE_PROTOCOL_VERSION,
         kind: "network-intercept",
         payload: {
-          url: "https://seller.shopee.co.id/webchat/api/v1.2/conversations",
-          requestUrl: "https://seller.shopee.co.id/webchat/api/v1.2/conversations",
-          pageUrl: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
-          status: 200,
-          detectedAtMs: 1_732_680_000_000,
-          body: xhrResponsePayload,
+          status: 401,
+          body: unauthorizedPayload,
+        },
+      },
+    });
+    expect(env.postedMessages[2]).toMatchObject({
+      targetOrigin: "https://seller.shopee.co.id",
+      data: {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        kind: "network-intercept",
+        payload: {
+          status: 403,
+          body: forbiddenPayload,
         },
       },
     });
 
-    expect(env.runtimeMessages).toHaveLength(2);
+    expect(env.runtimeMessages).toHaveLength(3);
     expect(env.runtimeMessages[0]).toEqual({
       source: "shopee-seller-notifier",
       protocolVersion: 1,
@@ -459,11 +470,21 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
         regionId: "seller.shopee.co.id",
         status: 200,
         detectedAtMs: 1_732_680_000_000,
-        body: fetchResponsePayload,
+        body: xhrResponsePayload,
       },
     });
 
     interceptorHandle.uninstall();
+    expect(globalThis.fetch).toBe(nativeFetchBefore);
+
+    // After uninstall, XHR sends no longer forward envelopes
+    nextStatus = 200;
+    nextBody = xhrResponsePayload;
+    const xhrAfterUninstall = new FakeXmlHttpRequest();
+    xhrAfterUninstall.open("GET", "https://seller.shopee.co.id/api/v3/order/get_order_list");
+    xhrAfterUninstall.send();
+    expect(env.postedMessages).toHaveLength(3);
+
     bridgeHandle.destroy();
   });
 
@@ -933,34 +954,10 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
     expect(await fakeAlarms.api.getAll()).toHaveLength(0);
   });
 
-  it("handles Request/URL fetch inputs, unread ReadableStream bodies, non-JSON responses, XHR responseTypes (json/arraybuffer), and postMessage failures without disrupting page callers", async () => {
+  it("leaves globalThis.fetch untouched across install/uninstall while handling XHR responseTypes (text, json, arraybuffer), non-JSON responses, static asset exclusion, and postMessage failures without disrupting page callers", () => {
     const env = createFakeContentEnvironment(
       "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
     );
-
-    const streamPayload = { code: 0, data: { orders: [{ order_sn: "STREAM01" }] } };
-    const streamBody = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(new TextEncoder().encode(JSON.stringify(streamPayload)));
-        controller.close();
-      },
-    });
-
-    let fetchCount = 0;
-    const fetchTarget: {
-      fetchImpl: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
-    } = {
-      fetchImpl: async () => {
-        fetchCount += 1;
-        if (fetchCount === 1) {
-          return new Response(streamBody, {
-            status: 200,
-            headers: { "content-type": "application/json" },
-          });
-        }
-        return new Response("<html>not json</html>", { status: 200 });
-      },
-    };
 
     class RichFakeXhr {
       public status = 0;
@@ -997,6 +994,8 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
           this.response = { ok: true, source: "json-xhr" };
         } else if (this.responseType === "arraybuffer") {
           this.response = new ArrayBuffer(4);
+        } else if (this.responseURL.includes("plain-text")) {
+          this.response = "<html>not json</html>";
         } else {
           this.response = "{broken-json";
         }
@@ -1032,6 +1031,8 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
       },
     };
 
+    const nativeFetchBefore = globalThis.fetch;
+
     const bridge = installIsolatedBridge({
       windowTarget: throwingWindow,
       documentTarget: env.fakeDocument,
@@ -1040,27 +1041,11 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
     });
     const interceptor = installMainInterceptor({
       windowTarget: throwingWindow,
-      getFetch: () => fetchTarget.fetchImpl,
-      setFetch: (next) => {
-        fetchTarget.fetchImpl = next;
-      },
       xhrPrototype: RichFakeXhr.prototype,
       nowMs: () => BASE_NOW_MS,
     });
 
-    // Request object + unread ReadableStream
-    const req = new Request("https://seller.shopee.co.id/api/v3/order/get_order_list");
-    const res1 = await fetchTarget.fetchImpl(req);
-    expect(res1.bodyUsed).toBe(false);
-    expect(res1.body).not.toBeNull();
-    expect(await res1.json()).toEqual(streamPayload);
-
-    // URL object + non-JSON text + throwing postMessage
-    const urlObj = new URL("https://seller.shopee.co.id/api/v3/throw-post");
-    const res2 = await fetchTarget.fetchImpl(urlObj);
-    expect(await res2.text()).toBe("<html>not json</html>");
-
-    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(globalThis.fetch).toBe(nativeFetchBefore);
 
     // XHR responseType="json" preserves onload/onreadystatechange
     let pageOnLoadCalled = false;
@@ -1084,38 +1069,49 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
     xhrBinary.open("GET", "/api/v3/order/binary");
     expect(() => xhrBinary.send()).not.toThrow();
 
-    // Failed page fetch must return the original rejected promise directly without wrapper unhandled rejections
-    const failingPromise = Promise.reject(new TypeError("Failed to fetch"));
-    failingPromise.catch(() => {});
-    const savedFetch = fetchTarget.fetchImpl;
-    interceptor.uninstall();
-    const rejectingOriginalFetch = (): Promise<Response> => failingPromise;
-    fetchTarget.fetchImpl = rejectingOriginalFetch;
-    const rejectInterceptor = installMainInterceptor({
-      windowTarget: throwingWindow,
-      getFetch: () => fetchTarget.fetchImpl,
-      setFetch: (next) => {
-        fetchTarget.fetchImpl = next;
-      },
-      nowMs: () => BASE_NOW_MS,
-    });
-    const returnedPromise = fetchTarget.fetchImpl(
-      "https://seller.shopee.co.id/api/v3/aborted",
-    );
-    expect(returnedPromise).toBe(failingPromise);
-    await expect(returnedPromise).rejects.toThrow("Failed to fetch");
-    rejectInterceptor.uninstall();
-    fetchTarget.fetchImpl = savedFetch;
-
-    // XHR responseType="text" with invalid JSON must not throw
+    // XHR responseType="text" with invalid JSON must not throw and falls back to raw string
     const xhrBadJson = new RichFakeXhr();
     xhrBadJson.responseType = "text";
     xhrBadJson.open("GET", "/api/v3/order/text");
     expect(() => xhrBadJson.send()).not.toThrow();
 
-    expect(env.runtimeMessages.length).toBeGreaterThanOrEqual(3);
+    // XHR non-JSON text + throwing postMessage must not throw
+    const xhrThrowingPost = new RichFakeXhr();
+    xhrThrowingPost.responseType = "";
+    xhrThrowingPost.open("GET", "https://seller.shopee.co.id/api/v3/throw-post?plain-text=1");
+    expect(() => xhrThrowingPost.send()).not.toThrow();
+
+    // Static asset XHR is excluded
+    const xhrStaticAsset = new RichFakeXhr();
+    xhrStaticAsset.responseType = "text";
+    xhrStaticAsset.open("GET", "https://seller.shopee.co.id/static/bundle.css");
+    xhrStaticAsset.send();
+
+    expect(env.runtimeMessages).toHaveLength(3);
+    expect(env.runtimeMessages[0]).toMatchObject({
+      type: "intercepted-payload",
+      payload: {
+        url: "https://seller.shopee.co.id/api/v3/order/detail",
+        body: { ok: true, source: "json-xhr" },
+      },
+    });
+    expect(env.runtimeMessages[1]).toMatchObject({
+      type: "intercepted-payload",
+      payload: {
+        url: "https://seller.shopee.co.id/api/v3/order/binary",
+        body: undefined,
+      },
+    });
+    expect(env.runtimeMessages[2]).toMatchObject({
+      type: "intercepted-payload",
+      payload: {
+        url: "https://seller.shopee.co.id/api/v3/order/text",
+        body: "{broken-json",
+      },
+    });
 
     interceptor.uninstall();
+    expect(globalThis.fetch).toBe(nativeFetchBefore);
     bridge.destroy();
   });
 

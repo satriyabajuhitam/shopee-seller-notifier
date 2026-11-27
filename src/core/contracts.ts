@@ -22,8 +22,10 @@ export type SellerRegionId = z.infer<typeof SellerRegionIdSchema>;
 
 export const DEFAULT_SELLER_REGION_ID: SellerRegionId = "seller.shopee.co.id";
 export const TELEGRAM_API_ORIGIN_PATTERN = "https://api.telegram.org/*" as const;
-export const BRIDGE_PROTOCOL_SOURCE = "shopee-seller-notifier" as const;
-export const BRIDGE_PROTOCOL_VERSION = 1 as const;
+export {
+  BRIDGE_PROTOCOL_SOURCE,
+  BRIDGE_PROTOCOL_VERSION,
+} from "./bridge-protocol.js";
 
 export const SellerRegionSchema = z.object({
   id: SellerRegionIdSchema,
