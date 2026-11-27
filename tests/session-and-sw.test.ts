@@ -1904,7 +1904,7 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
       expect(fromEvilOriginRes.response).toMatchObject({ ok: false });
     }
 
-    // Legitimate extension UI origin/URL succeeds.
+    // Legitimate extension UI origin/URL succeeds (Popup without tab AND Options opened in an extension tab).
     const validUiRes = await env.dispatchRuntimeMessage(
       { type: GET_HEALTH_STATUS_MESSAGE_TYPE },
       {
@@ -1914,6 +1914,30 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
       },
     );
     expect(validUiRes.response).toMatchObject({ ok: true });
+
+    const validOptionsTabRes = await env.dispatchRuntimeMessage(
+      { type: GET_HEALTH_STATUS_MESSAGE_TYPE },
+      {
+        id: "test-id",
+        tab: {
+          id: 123,
+          url: "chrome-extension://test-id/src/ui/options/options.html",
+        },
+        url: "chrome-extension://test-id/src/ui/options/options.html",
+        origin: "chrome-extension://test-id",
+      },
+    );
+    expect(validOptionsTabRes.response).toMatchObject({ ok: true });
+
+    const tabWithoutUrlRes = await env.dispatchRuntimeMessage(
+      { type: TEST_TELEGRAM_MESSAGE_TYPE },
+      {
+        id: "test-id",
+        tab: { id: 952 },
+        url: "chrome-extension://test-id/src/ui/options/options.html",
+      },
+    );
+    expect(tabWithoutUrlRes.response).toMatchObject({ ok: false });
 
     expect(env.fetchCalls).toHaveLength(0);
     expect(env.createdNotifications).toHaveLength(0);

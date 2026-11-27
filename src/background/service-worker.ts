@@ -722,8 +722,13 @@ export function initServiceWorker(
       return { ok: false, error: "Unsupported runtime message." };
     }
 
+    const hasDisallowedTab =
+      sender.tab !== undefined &&
+      (typeof sender.tab.url !== "string" ||
+        !isAllowedExtensionSenderUrl(sender.tab.url, extensionOrigin));
+
     if (
-      sender.tab !== undefined ||
+      hasDisallowedTab ||
       (sender.url !== undefined &&
         !isAllowedExtensionSenderUrl(sender.url, extensionOrigin)) ||
       (sender.origin !== undefined &&
