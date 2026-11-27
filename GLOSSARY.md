@@ -1,6 +1,6 @@
 # Shopee Seller Notifier
 
-Monitors Shopee Seller Center activity and alerts sellers to urgent incoming buyer messages and instant-delivery orders across desktop and Telegram alert channels.
+Monitors Shopee Seller Center activity and alerts sellers to urgent time-sensitive fulfillment orders across desktop, audio, and Telegram alert channels.
 
 ## Language
 
@@ -10,12 +10,20 @@ Monitors Shopee Seller Center activity and alerts sellers to urgent incoming buy
 A confirmed, paid order in the *To Ship → To Process* (*Perlu Dikirim → Perlu diproses*) state awaiting pickup arrangement whose selected shipping service belongs to the Instant delivery tier (such as GoSend Instant, GrabExpress Instant, SPX Instant, Instant 2 Jam, or Instant Car), excluding *Processed* (*Telah diproses*), Same Day, and unpaid orders.
 _Avoid_: Express order, fast order, same-day order, unpaid order, processed order
 
-**Incoming Chat**:
-An increase in unread messages originating from a buyer conversation in Shopee Seller Center, excluding platform, promotional, or system notifications.
-_Avoid_: Badge change, system alert, store notification
+**Same Day Order**:
+A confirmed, paid order in the *To Ship → To Process* (*Perlu Dikirim → Perlu diproses*) state awaiting pickup arrangement whose selected shipping service belongs to the Same Day delivery tier (such as GoSend Same Day, GrabExpress Same Day, SPX Same Day, or Anteraja Same Day), excluding Instant tier, *Processed* (*Telah diproses*), and unpaid orders.
+_Avoid_: Express order, instant order, next-day order, unpaid order, processed order
+
+**Same Day Window**:
+The recurring daily local-time interval (default `13:30–14:00`) during which unprocessed **Same Day Orders** are monitored and eligible to trigger seller alerts.
+_Avoid_: Cutoff cron, afternoon timer, batch hour
+
+**Monitoring Schedule**:
+An optional active-hours rule specifying which days of the week and local time window the extension actively refreshes and alerts; outside this schedule, automatic refreshes and all alerts pause without discarding deduplication state.
+_Avoid_: Quiet hours, sleep timer, business cron
 
 **Monitored Event**:
-A qualified seller-center occurrence—either an **Instant Order** or an **Incoming Chat**—that passes filtering and is eligible to trigger seller alerts.
+A qualified seller-center occurrence—either an **Instant Order** or, within the **Same Day Window**, a **Same Day Order**—that passes filtering and is eligible to trigger seller alerts.
 _Avoid_: Trigger, raw notification, ping
 
 **Seller Region**:
@@ -25,7 +33,7 @@ _Avoid_: Locale, tenant, environment
 ### Detection & Resilience
 
 **Monitored Tab**:
-An open Shopee Seller Center browser tab tracked for order updates or buyer chat activity and protected from automatic browser suspension.
+An open Shopee Seller Center Orders tab tracked for order updates and protected from automatic browser suspension.
 _Avoid_: Worker tab, scraper tab, background page
 
 **Idle Guard**:
@@ -33,7 +41,7 @@ A safeguard that defers an automatic orders-page refresh whenever the seller is 
 _Avoid_: Debounce, refresh lock, user pause
 
 **Baseline Snapshot**:
-The initial set of existing **Instant Orders** and unread chat counts recorded when monitoring starts or resumes, preventing alert floods for historical items.
+The initial set of existing **Instant Orders** recorded when monitoring starts or resumes, preventing alert floods for historical items (not applied to **Same Day Orders** inside the **Same Day Window**).
 _Avoid_: Initial sync, cold start, cache warmup
 
 **Session Expired Alert**:
@@ -50,10 +58,6 @@ _Avoid_: Telemetry, metrics, heartbeat
 A delivery destination used to notify the seller of a **Monitored Event**, specifically Desktop Notification, Audio Alert, or Telegram DM.
 _Avoid_: Sink, output, transport
 
-**Alert Cooldown**:
-The minimum waiting window between consecutive **Incoming Chat** alerts to collapse rapid bursts of buyer messages into a single notification.
-_Avoid_: Rate limit, throttle, debounce
-
 **Alert Batch**:
-Multiple new **Instant Orders** detected within a single update cycle and combined into one consolidated Telegram DM to reduce noise and avoid delivery throttling.
+Multiple new qualified orders detected within a single update cycle and combined into one consolidated Telegram DM to reduce noise and avoid delivery throttling.
 _Avoid_: Bulk message, digest, queue dump
