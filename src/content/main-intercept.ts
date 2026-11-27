@@ -1,7 +1,7 @@
 import {
   BRIDGE_PROTOCOL_SOURCE,
   BRIDGE_PROTOCOL_VERSION,
-} from "../core/contracts.js";
+} from "../core/bridge-protocol.js";
 
 export { BRIDGE_PROTOCOL_SOURCE, BRIDGE_PROTOCOL_VERSION };
 
@@ -60,8 +60,6 @@ export interface XhrPrototypeLike {
 
 export interface MainInterceptorDependencies {
   windowTarget?: MainWindowTarget;
-  getFetch?: () => ((input: RequestInfo | URL, init?: RequestInit) => Promise<Response>) | undefined;
-  setFetch?: (next: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>) => void;
   xhrPrototype?: XhrPrototypeLike;
   nowMs?: () => number;
 }
@@ -82,24 +80,6 @@ function resolveUrl(rawUrl: string, baseHref: string): string {
     return new URL(rawUrl, baseHref).toString();
   } catch {
     return rawUrl;
-  }
-}
-
-function extractRequestUrl(input: RequestInfo | URL, baseHref: string): string {
-  if (typeof input === "string") {
-    return resolveUrl(input, baseHref);
-  }
-  if (input instanceof URL) {
-    return input.toString();
-  }
-  return resolveUrl(input.url, baseHref);
-}
-
-function safeExtractRequestUrl(input: RequestInfo | URL, baseHref: string): string {
-  try {
-    return extractRequestUrl(input, baseHref);
-  } catch {
-    return "";
   }
 }
 
@@ -213,70 +193,6 @@ export function installMainInterceptor(
   installedWindows.add(windowTarget);
 
   const nowMs = deps.nowMs ?? (() => Date.now());
-  const getFetch =
-    deps.getFetch ??
-    (() => (typeof globalThis.fetch === "function" ? globalThis.fetch.bind(globalThis) : undefined));
-  const setFetch =
-    deps.setFetch ??
-    ((next) => {
-      globalThis.fetch = next;
-    });
-
-  const originalFetch = getFetch();
-  let installedFetch:
-    | ((input: RequestInfo | URL, init?: RequestInit) => Promise<Response>)
-    | undefined;
-
-  if (originalFetch) {
-    installedFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-      const requestUrl = safeExtractRequestUrl(input, windowTarget.location.href);
-      const response = await originalFetch(input, init);
-
-      try {
-        const candidateUrl =
-          requestUrl ||
-          (response.url ? resolveUrl(response.url, windowTarget.location.href) : "");
-        if (
-          candidateUrl &&
-          isTrackedStatus(response.status) &&
-          isSellerCenterApiCandidate(candidateUrl, windowTarget.location.origin) &&
-          typeof response.clone === "function"
-        ) {
-          const cloned = response.clone();
-          const finalUrl = response.url
-            ? resolveUrl(response.url, windowTarget.location.href)
-            : candidateUrl;
-          const status = response.status;
-          const pageUrl = windowTarget.location.href;
-          const detectedAtMs = Math.max(0, Math.trunc(nowMs()));
-
-          void (async () => {
-            try {
-              const rawText = await cloned.text();
-              const body = parseJsonOrText(rawText);
-              postEnvelopeSafely(
-                windowTarget,
-                buildEnvelope(finalUrl, pageUrl, status, detectedAtMs, body),
-              );
-            } catch {
-              if (status === 401 || status === 403) {
-                postEnvelopeSafely(
-                  windowTarget,
-                  buildEnvelope(finalUrl, pageUrl, status, detectedAtMs, undefined),
-                );
-              }
-            }
-          })();
-        }
-      } catch {
-        // Cloning must never interfere with the page's original fetch response.
-      }
-
-      return response;
-    };
-
-    setFetch(installedFetch);
-  }
 
   const xhrProto =
     deps.xhrPrototype ??
@@ -344,9 +260,6 @@ export function installMainInterceptor(
   return {
     uninstall(): void {
       installedWindows.delete(windowTarget);
-      if (originalFetch && installedFetch && getFetch() === installedFetch) {
-        setFetch(originalFetch);
-      }
       if (xhrProto && originalOpen && originalSend) {
         xhrProto.open = originalOpen;
         xhrProto.send = originalSend;

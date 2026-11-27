@@ -20,7 +20,9 @@ import {
   type ExtensionConfig,
   type HealthStatus,
   type SellerRegionId,
+  type TierScheduleStatus,
 } from "../../core/contracts.js";
+import { evaluateMonitoringSchedule } from "../../core/monitoring-schedule.js";
 import { createDefaultDomDocument } from "../shared/dom-helpers.js";
 
 const RUNTIME_COMMANDS = {
@@ -201,6 +203,25 @@ function formatSessionState(sessionState: HealthStatus["sessionState"]): {
   }
 }
 
+function formatTierScheduleStatus(tier: TierScheduleStatus): {
+  text: string;
+  tone: StatusTone;
+} {
+  switch (tier.mode) {
+    case "disabled":
+      return { text: "Nonaktif", tone: "muted" };
+    case "always-on":
+      return { text: "Aktif (24/7)", tone: "ok" };
+    case "in-window":
+      return { text: `Aktif (${tier.startTime}–${tier.endTime})`, tone: "ok" };
+    case "outside-window":
+      return {
+        text: `Di luar jadwal (${tier.startTime}–${tier.endTime})`,
+        tone: "muted",
+      };
+  }
+}
+
 function setStatusPill(
   el: PopupDomElement,
   text: string,
@@ -369,16 +390,16 @@ export async function initPopupController(
     hint: "Alert on new Shopee Instant orders",
     ariaLabel: "Instant Order Alerts",
   });
-  const incomingChatToggle = buildToggleRow(doc, {
-    inputId: "toggle-incoming-chat",
-    label: "Incoming Chat",
-    hint: "Alert on new unread buyer messages",
-    ariaLabel: "Incoming Chat Alerts",
+  const sameDayOrderToggle = buildToggleRow(doc, {
+    inputId: "toggle-same-day-order",
+    label: "Same Day Order",
+    hint: "Alert on Same Day orders during Same Day Window",
+    ariaLabel: "Same Day Order Alerts",
   });
 
   masterToggle.input.checked = currentConfig.monitoringEnabled;
   instantOrderToggle.input.checked = currentConfig.instantOrderEnabled;
-  incomingChatToggle.input.checked = currentConfig.incomingChatEnabled;
+  sameDayOrderToggle.input.checked = currentConfig.sameDayEnabled;
 
   const toggleFeedback = doc.createElement("div");
   toggleFeedback.id = "toggle-feedback";
@@ -389,7 +410,7 @@ export async function initPopupController(
     toggleList,
     masterToggle.row,
     instantOrderToggle.row,
-    incomingChatToggle.row,
+    sameDayOrderToggle.row,
   );
   doc.append(togglesCard, togglesHeading, toggleList, toggleFeedback);
 
@@ -415,16 +436,26 @@ export async function initPopupController(
   healthGrid.className = "health-grid";
 
   const ordersRow = buildHealthRow(doc, "Orders Monitored Tab", "status-orders-tab");
-  const webchatRow = buildHealthRow(doc, "Webchat Monitored Tab", "status-webchat-tab");
   const sessionRow = buildHealthRow(doc, "Login Session", "status-session-state");
+  const instantScheduleRow = buildHealthRow(
+    doc,
+    "Instant Order Schedule",
+    "status-instant-schedule",
+  );
+  const sameDayScheduleRow = buildHealthRow(
+    doc,
+    "Same Day Order Schedule",
+    "status-same-day-schedule",
+  );
   const lastCheckRow = buildHealthRow(doc, "Last Check", "status-last-check");
   const telegramRow = buildHealthRow(doc, "Last Telegram Status", "status-telegram");
 
   doc.append(
     healthGrid,
     ordersRow.row,
-    webchatRow.row,
     sessionRow.row,
+    instantScheduleRow.row,
+    sameDayScheduleRow.row,
     lastCheckRow.row,
     telegramRow.row,
   );
@@ -494,8 +525,11 @@ export async function initPopupController(
     healthSection.setAttribute("data-health-mode", "degraded");
     degradedBanner.hidden = false;
     setStatusPill(ordersRow.valueEl, "Unavailable", "degraded");
-    setStatusPill(webchatRow.valueEl, "Unavailable", "degraded");
     setStatusPill(sessionRow.valueEl, "Unavailable", "degraded");
+    setStatusPill(instantScheduleRow.valueEl, "Unavailable", "degraded");
+    instantScheduleRow.valueEl.setAttribute("data-schedule-mode", "degraded");
+    setStatusPill(sameDayScheduleRow.valueEl, "Unavailable", "degraded");
+    sameDayScheduleRow.valueEl.setAttribute("data-schedule-mode", "degraded");
     lastCheckRow.valueEl.className = "health-value";
     lastCheckRow.valueEl.textContent = "Unavailable";
     setStatusPill(telegramRow.valueEl, "Unavailable", "degraded");
@@ -512,14 +546,31 @@ export async function initPopupController(
       status.ordersTabOpen ? "Open" : "Missing",
       status.ordersTabOpen ? "ok" : "warn",
     );
-    setStatusPill(
-      webchatRow.valueEl,
-      status.webchatTabOpen ? "Open" : "Missing",
-      status.webchatTabOpen ? "ok" : "muted",
-    );
 
     const sessionFormatted = formatSessionState(status.sessionState);
     setStatusPill(sessionRow.valueEl, sessionFormatted.text, sessionFormatted.tone);
+
+    const instantFormatted = formatTierScheduleStatus(status.tierSchedules.instant);
+    setStatusPill(
+      instantScheduleRow.valueEl,
+      instantFormatted.text,
+      instantFormatted.tone,
+    );
+    instantScheduleRow.valueEl.setAttribute(
+      "data-schedule-mode",
+      status.tierSchedules.instant.mode,
+    );
+
+    const sameDayFormatted = formatTierScheduleStatus(status.tierSchedules.sameDay);
+    setStatusPill(
+      sameDayScheduleRow.valueEl,
+      sameDayFormatted.text,
+      sameDayFormatted.tone,
+    );
+    sameDayScheduleRow.valueEl.setAttribute(
+      "data-schedule-mode",
+      status.tierSchedules.sameDay.mode,
+    );
 
     lastCheckRow.valueEl.className = "health-value";
     const timestampLabel = formatCheckTimestamp(status.lastCheckAtMs);
@@ -577,7 +628,7 @@ export async function initPopupController(
 
   function bindConfigToggle(
     input: PopupInputElement,
-    field: "monitoringEnabled" | "instantOrderEnabled" | "incomingChatEnabled",
+    field: "monitoringEnabled" | "instantOrderEnabled" | "sameDayEnabled",
   ): void {
     input.addEventListener("change", () => {
       const nextValue = input.checked;
@@ -600,10 +651,18 @@ export async function initPopupController(
           }
           currentConfig = result.config;
           setInlineFeedback(toggleFeedback, null, "");
-          if (field === "monitoringEnabled" && lastHealthStatus && healthMode === "live") {
+          if (lastHealthStatus && healthMode === "live") {
+            const scheduleEvaluation = evaluateMonitoringSchedule(
+              result.config,
+              nowMs(),
+            );
             renderLiveHealth({
               ...lastHealthStatus,
               monitoringEnabled: result.config.monitoringEnabled,
+              tierSchedules: {
+                instant: scheduleEvaluation.instant,
+                sameDay: scheduleEvaluation.sameDay,
+              },
             });
           }
         } catch {
@@ -620,7 +679,7 @@ export async function initPopupController(
 
   bindConfigToggle(masterToggle.input, "monitoringEnabled");
   bindConfigToggle(instantOrderToggle.input, "instantOrderEnabled");
-  bindConfigToggle(incomingChatToggle.input, "incomingChatEnabled");
+  bindConfigToggle(sameDayOrderToggle.input, "sameDayEnabled");
 
   openOrdersBtn.addEventListener("click", (event) => {
     event.preventDefault();
@@ -787,6 +846,8 @@ export async function initPopupController(
     getCurrentConfig: () => ({
       ...currentConfig,
       enabledRegions: [...currentConfig.enabledRegions],
+      instantScheduleDays: [...currentConfig.instantScheduleDays],
+      sameDayScheduleDays: [...currentConfig.sameDayScheduleDays],
     }),
     getHealthMode: () => healthMode,
   };

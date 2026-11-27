@@ -1,16 +1,19 @@
 import type { DesktopNotificationsAdapter } from "../adapters/chrome-notifications.js";
 import type { LocalStorageAdapter } from "../adapters/chrome-storage.js";
+import type { DesktopNotificationPlan, OrderAlertKind } from "../core/alert-policy.js";
 import { appendDiagnosticLog } from "../core/config.js";
 import {
   DEFAULT_SELLER_REGION_ID,
+  scrubPiiText,
   SELLER_REGIONS,
   SellerRegionIdSchema,
-  type IncomingChatEvent,
   type InstantOrderEvent,
+  type MonitoredEvent,
+  type SameDayOrderEvent,
   type SellerRegionId,
 } from "../core/contracts.js";
 
-export type NotificationTargetKind = "instant-order" | "incoming-chat" | "session-expired";
+export type NotificationTargetKind = "instant-order" | "same-day-order" | "session-expired";
 
 export interface MonitoredTabTarget {
   tabId: number;
@@ -39,7 +42,9 @@ export interface NotificationRouterDeps {
 export interface NotificationRouter {
   notifyInstantOrder(event: InstantOrderEvent): Promise<string>;
   notifyInstantOrderBatch(events: InstantOrderEvent[]): Promise<string | null>;
-  notifyIncomingChat(event: IncomingChatEvent): Promise<string>;
+  notifySameDayOrder(event: SameDayOrderEvent): Promise<string>;
+  notifySameDayOrderBatch(events: SameDayOrderEvent[]): Promise<string | null>;
+  notifyDesktopPlan(plan: DesktopNotificationPlan): Promise<string>;
   notifySessionExpired(regionId?: SellerRegionId): Promise<string>;
   notifyTest(regionId?: SellerRegionId): Promise<string>;
   handleNotificationClick(notificationId: string): Promise<void>;
@@ -55,13 +60,32 @@ interface NotificationRoute {
 const NOTIFICATION_ID_PREFIX = "ssn";
 const MAX_TRACKED_ROUTES = 200;
 
-function resolveFallbackUrl(kind: NotificationTargetKind, regionId: SellerRegionId): string {
-  const region = SELLER_REGIONS[regionId];
-  return kind === "incoming-chat" ? region.webchatUrl : region.ordersUrl;
+const ORDER_NOTIFICATION_TITLES: Record<
+  OrderAlertKind,
+  { single: string; multiPrefix: string; multiSuffix: string }
+> = {
+  "instant-order": {
+    single: "🚨 ORDER INSTANT BARU",
+    multiPrefix: "🚨",
+    multiSuffix: "ORDER INSTANT BARU",
+  },
+  "same-day-order": {
+    single: "📦 ORDER SAME DAY",
+    multiPrefix: "📦",
+    multiSuffix: "ORDER SAME DAY",
+  },
+};
+
+function resolveFallbackUrl(regionId: SellerRegionId): string {
+  return SELLER_REGIONS[regionId].ordersUrl;
 }
 
 function isTargetKind(value: string): value is NotificationTargetKind {
-  return value === "instant-order" || value === "incoming-chat" || value === "session-expired";
+  return (
+    value === "instant-order" ||
+    value === "same-day-order" ||
+    value === "session-expired"
+  );
 }
 
 function encodeNotificationId(
@@ -90,28 +114,29 @@ function decodeNotificationRoute(notificationId: string): NotificationRoute | nu
   return {
     kind: rawKind,
     regionId: parsedRegion.data,
-    fallbackUrl: resolveFallbackUrl(rawKind, parsedRegion.data),
+    fallbackUrl: resolveFallbackUrl(parsedRegion.data),
   };
 }
 
-function formatInstantOrderMessage(event: InstantOrderEvent): string {
-  const segments = [`Order ${event.orderSn}`, event.shippingService];
+function formatOrderMessage(event: MonitoredEvent): string {
+  const segments = [`Order ${event.orderSn}`];
+  const courier = scrubPiiText(event.shippingService, { replacement: "[REDACTED]" });
+  if (courier.length > 0) {
+    segments.push(courier);
+  }
   if (event.pickupSla) {
-    segments.push(event.pickupSla);
+    const sla = scrubPiiText(event.pickupSla, { replacement: "[REDACTED]" });
+    if (sla.length > 0) {
+      segments.push(sla);
+    }
   }
   if (event.itemSummary) {
-    segments.push(event.itemSummary);
+    const item = scrubPiiText(event.itemSummary, { replacement: "[REDACTED]" });
+    if (item.length > 0) {
+      segments.push(item);
+    }
   }
   return segments.join(" • ");
-}
-
-function formatIncomingChatMessage(event: IncomingChatEvent): string {
-  const unreadLabel =
-    event.unreadDelta === 1 ? "1 pesan baru" : `${event.unreadDelta} pesan baru`;
-  if (event.buyerName) {
-    return `${event.buyerName}: ${unreadLabel}`;
-  }
-  return unreadLabel;
 }
 
 export function createNotificationRouter(deps: NotificationRouterDeps): NotificationRouter {
@@ -164,6 +189,7 @@ export function createNotificationRouter(deps: NotificationRouterDeps): Notifica
       contextMessage?: string;
       priority?: number;
       requireInteraction?: boolean;
+      fallbackUrl?: string;
     },
   ): Promise<string> {
     sequence += 1;
@@ -171,7 +197,7 @@ export function createNotificationRouter(deps: NotificationRouterDeps): Notifica
     const route: NotificationRoute = {
       kind,
       regionId,
-      fallbackUrl: resolveFallbackUrl(kind, regionId),
+      fallbackUrl: options.fallbackUrl ?? resolveFallbackUrl(regionId),
     };
     trackRoute(notificationId, route);
 
@@ -233,44 +259,64 @@ export function createNotificationRouter(deps: NotificationRouterDeps): Notifica
     }
   }
 
+  async function emitOrderNotification(
+    kind: OrderAlertKind,
+    event: MonitoredEvent,
+  ): Promise<string> {
+    return emitNotification(kind, event.regionId, {
+      title: ORDER_NOTIFICATION_TITLES[kind].single,
+      message: formatOrderMessage(event),
+      priority: 2,
+      requireInteraction: true,
+    });
+  }
+
+  async function emitOrderBatchNotification(
+    kind: OrderAlertKind,
+    events: readonly MonitoredEvent[],
+  ): Promise<string | null> {
+    const first = events[0];
+    if (!first) {
+      return null;
+    }
+    if (events.length === 1) {
+      return emitOrderNotification(kind, first);
+    }
+    const template = ORDER_NOTIFICATION_TITLES[kind];
+    const orderSns = events.slice(0, 3).map((event) => event.orderSn).join(", ");
+    const remainder = events.length > 3 ? ` (+${events.length - 3} lainnya)` : "";
+    return emitNotification(kind, first.regionId, {
+      title: `${template.multiPrefix} ${events.length} ${template.multiSuffix}`,
+      message: `Orders: ${orderSns}${remainder}`,
+      priority: 2,
+      requireInteraction: true,
+    });
+  }
+
   return {
     async notifyInstantOrder(event: InstantOrderEvent): Promise<string> {
-      return emitNotification("instant-order", event.regionId, {
-        title: "Pesanan Instant Baru",
-        message: formatInstantOrderMessage(event),
-        priority: 2,
-        requireInteraction: true,
-      });
+      return emitOrderNotification("instant-order", event);
     },
 
     async notifyInstantOrderBatch(events: InstantOrderEvent[]): Promise<string | null> {
-      const first = events[0];
-      if (!first) {
-        return null;
-      }
-      if (events.length === 1) {
-        return emitNotification("instant-order", first.regionId, {
-          title: "Pesanan Instant Baru",
-          message: formatInstantOrderMessage(first),
-          priority: 2,
-          requireInteraction: true,
-        });
-      }
-      const orderSns = events.slice(0, 3).map((event) => event.orderSn).join(", ");
-      const remainder = events.length > 3 ? ` (+${events.length - 3} lainnya)` : "";
-      return emitNotification("instant-order", first.regionId, {
-        title: `${events.length} Pesanan Instant Baru`,
-        message: `Orders: ${orderSns}${remainder}`,
-        priority: 2,
-        requireInteraction: true,
-      });
+      return emitOrderBatchNotification("instant-order", events);
     },
 
-    async notifyIncomingChat(event: IncomingChatEvent): Promise<string> {
-      return emitNotification("incoming-chat", event.regionId, {
-        title: "Chat Pembeli Baru",
-        message: formatIncomingChatMessage(event),
-        priority: 1,
+    async notifySameDayOrder(event: SameDayOrderEvent): Promise<string> {
+      return emitOrderNotification("same-day-order", event);
+    },
+
+    async notifySameDayOrderBatch(events: SameDayOrderEvent[]): Promise<string | null> {
+      return emitOrderBatchNotification("same-day-order", events);
+    },
+
+    async notifyDesktopPlan(plan: DesktopNotificationPlan): Promise<string> {
+      return emitNotification(plan.eventKind, plan.regionId, {
+        title: plan.title,
+        message: plan.message,
+        priority: 2,
+        requireInteraction: true,
+        fallbackUrl: plan.targetUrl,
       });
     },
 

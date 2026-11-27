@@ -6,13 +6,14 @@ import {
   TELEGRAM_CHAT_ID_REGEX,
   type DiagnosticLogEntry,
   type ExtensionConfig,
-  type IncomingChatEvent,
   type InstantOrderEvent,
   type MonitoredEvent,
+  type SameDayOrderEvent,
   type SellerRegionId,
 } from "./contracts.js";
 
-export type ActiveTabKind = "orders" | "webchat" | "other" | "none";
+export type ActiveTabKind = "orders" | "other" | "none";
+export type OrderAlertKind = "instant-order" | "same-day-order";
 
 export interface AlertDispatchContext {
   windowFocused: boolean;
@@ -22,7 +23,7 @@ export interface AlertDispatchContext {
 }
 
 export interface DesktopNotificationPlan {
-  eventKind: "instant-order" | "incoming-chat";
+  eventKind: OrderAlertKind;
   regionId: SellerRegionId;
   title: string;
   message: string;
@@ -31,15 +32,15 @@ export interface DesktopNotificationPlan {
 }
 
 export interface AudioAlertPlan {
-  eventKind: "instant-order" | "incoming-chat";
-  asset: "instant-order" | "incoming-chat";
+  eventKind: OrderAlertKind;
+  asset: OrderAlertKind;
   volumePercent: number;
   volume: number;
   repeatCount: number;
 }
 
 export interface TelegramDispatchPlan {
-  eventKind: "instant-order" | "incoming-chat";
+  eventKind: OrderAlertKind;
   regionId: SellerRegionId;
   text: string;
   orderSns: string[];
@@ -48,10 +49,7 @@ export interface TelegramDispatchPlan {
 
 export interface SuppressedEventRecord {
   event: MonitoredEvent;
-  reason:
-    | "monitoring-disabled"
-    | "event-type-disabled"
-    | "active-webchat-tab-focused";
+  reason: "monitoring-disabled" | "event-type-disabled";
 }
 
 export interface AlertDispatchPlan {
@@ -65,40 +63,41 @@ export interface AlertDispatchPlan {
 
 export type TelegramMessageBatch =
   | { kind: "instant-order"; orders: readonly InstantOrderEvent[] }
-  | { kind: "incoming-chat"; chats: readonly IncomingChatEvent[] }
-  | readonly InstantOrderEvent[];
+  | { kind: "same-day-order"; orders: readonly SameDayOrderEvent[] }
+  | readonly InstantOrderEvent[]
+  | readonly SameDayOrderEvent[];
 
-const ORDERS_DEEP_LINK_PATH =
-  "/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc";
-const WEBCHAT_DEEP_LINK_PATH = "/webchat/conversations";
+const ORDER_TIER_TEMPLATES: Record<
+  OrderAlertKind,
+  {
+    telegramTitle: string;
+    desktopSingleTitle: string;
+    desktopMultiPrefix: string;
+    desktopMultiSuffix: string;
+  }
+> = {
+  "instant-order": {
+    telegramTitle: "🚨 ORDER INSTANT BARU",
+    desktopSingleTitle: "🚨 ORDER INSTANT BARU",
+    desktopMultiPrefix: "🚨",
+    desktopMultiSuffix: "ORDER INSTANT BARU",
+  },
+  "same-day-order": {
+    telegramTitle: "📦 ORDER SAME DAY",
+    desktopSingleTitle: "📦 ORDER SAME DAY",
+    desktopMultiPrefix: "📦",
+    desktopMultiSuffix: "ORDER SAME DAY",
+  },
+};
 
 function scrubTextPii(value: string): string {
   return scrubPiiText(value, { replacement: "[REDACTED]" });
 }
 
-function formatTimestamp(detectedAtMs: number): string {
-  if (!Number.isFinite(detectedAtMs) || detectedAtMs < 0) {
-    return "-";
-  }
-  const date = new Date(detectedAtMs);
-  if (Number.isNaN(date.getTime())) {
-    return "-";
-  }
-  return date.toISOString();
-}
-
-function normalizeBaseUrl(regionBaseUrl: string | undefined, regionId: SellerRegionId): string {
-  const candidate =
-    regionBaseUrl && regionBaseUrl.trim().length > 0
-      ? regionBaseUrl.trim()
-      : SELLER_REGIONS[regionId].baseUrl;
-  return candidate.replace(/\/+$/, "");
-}
-
-function deduplicateOrdersBySn(
-  orders: readonly InstantOrderEvent[],
-): InstantOrderEvent[] {
-  const bySn = new Map<string, InstantOrderEvent>();
+function deduplicateOrdersBySn<T extends MonitoredEvent>(
+  orders: readonly T[],
+): T[] {
+  const bySn = new Map<string, T>();
   for (const order of orders) {
     const existing = bySn.get(order.orderSn);
     if (!existing) {
@@ -118,100 +117,67 @@ function deduplicateOrdersBySn(
   return Array.from(bySn.values());
 }
 
-function formatInstantOrdersTelegram(
-  orders: readonly InstantOrderEvent[],
-  regionBaseUrl?: string,
+function formatOrdersTelegram(
+  kind: OrderAlertKind,
+  orders: readonly MonitoredEvent[],
 ): string {
   const uniqueOrders = deduplicateOrdersBySn(orders);
   const firstOrder = uniqueOrders[0];
   if (!firstOrder) {
     return "";
   }
-  const baseUrl = normalizeBaseUrl(regionBaseUrl, firstOrder.regionId);
-  const deepLink = `${baseUrl}${ORDERS_DEEP_LINK_PATH}`;
+
+  const template = ORDER_TIER_TEMPLATES[kind];
   const header =
     uniqueOrders.length > 1
-      ? `🚨 PESANAN INSTANT BARU (${uniqueOrders.length} pesanan)`
-      : "🚨 PESANAN INSTANT BARU";
+      ? `${template.telegramTitle} (${uniqueOrders.length} order)`
+      : template.telegramTitle;
 
-  const lines: string[] = [header];
-  for (const order of uniqueOrders) {
-    const courier = scrubTextPii(order.shippingService) || order.shippingService.trim();
-    lines.push(`• No. Pesanan: ${order.orderSn}`);
-    lines.push(`  Kurir: ${courier}`);
+  const orderBlocks = uniqueOrders.map((order) => {
+    const courier =
+      scrubTextPii(order.shippingService) || order.shippingService.trim();
+    const blockLines = [
+      `- No. Pesanan: ${order.orderSn}`,
+      `- Kurir: ${courier}`,
+    ];
     if (order.pickupSla) {
       const sla = scrubTextPii(order.pickupSla);
       if (sla.length > 0) {
-        lines.push(`  Batas Pickup: ${sla}`);
+        blockLines.push(`- Batas Pickup: ${sla}`);
       }
     }
     if (order.itemSummary) {
       const summary = scrubTextPii(order.itemSummary);
       if (summary.length > 0) {
-        lines.push(`  Produk: ${summary}`);
+        blockLines.push(`- Produk: ${summary}`);
       }
     }
-  }
+    return blockLines.join("\n");
+  });
 
-  const latestDetectedMs = uniqueOrders.reduce(
-    (max, order) => (order.detectedAtMs > max ? order.detectedAtMs : max),
-    firstOrder.detectedAtMs,
-  );
-  lines.push(`Waktu: ${formatTimestamp(latestDetectedMs)}`);
-  lines.push(`Buka Pesanan: ${deepLink}`);
-  return lines.join("\n");
-}
-
-function formatIncomingChatsTelegram(
-  chats: readonly IncomingChatEvent[],
-  regionBaseUrl?: string,
-): string {
-  const firstChat = chats[0];
-  if (!firstChat) {
-    return "";
-  }
-  const baseUrl = normalizeBaseUrl(regionBaseUrl, firstChat.regionId);
-  const deepLink = `${baseUrl}${WEBCHAT_DEEP_LINK_PATH}`;
-  const totalDelta = chats.reduce((sum, chat) => sum + chat.unreadDelta, 0);
-
-  const lines: string[] = ["💬 CHAT PEMBELI BARU"];
-  for (const chat of chats) {
-    const scrubbedBuyer = chat.buyerName ? scrubTextPii(chat.buyerName) : "";
-    const buyerPart = scrubbedBuyer.length > 0 ? ` dari ${scrubbedBuyer}` : "";
-    lines.push(
-      `• +${chat.unreadDelta} pesan baru${buyerPart} (total belum dibaca: ${chat.unreadCount})`,
-    );
-  }
-  if (chats.length > 1) {
-    lines.push(`Total pesan baru: +${totalDelta}`);
-  }
-
-  const latestDetectedMs = chats.reduce(
-    (max, chat) => (chat.detectedAtMs > max ? chat.detectedAtMs : max),
-    firstChat.detectedAtMs,
-  );
-  lines.push(`Waktu: ${formatTimestamp(latestDetectedMs)}`);
-  lines.push(`Buka Chat: ${deepLink}`);
-  return lines.join("\n");
+  return `${header}\n${orderBlocks.join("\n\n")}`;
 }
 
 function isOrderArray(
   batch: TelegramMessageBatch,
-): batch is readonly InstantOrderEvent[] {
+): batch is readonly InstantOrderEvent[] | readonly SameDayOrderEvent[] {
   return Array.isArray(batch);
 }
 
 export function formatTelegramMessage(
   batch: TelegramMessageBatch,
-  regionBaseUrl?: string,
+  _regionBaseUrl?: string,
 ): string {
   if (isOrderArray(batch)) {
-    return formatInstantOrdersTelegram(batch, regionBaseUrl);
+    const firstOrder = batch[0];
+    if (!firstOrder) {
+      return "";
+    }
+    const kind: OrderAlertKind =
+      firstOrder.kind === "same-day-order" ? "same-day-order" : "instant-order";
+    return formatOrdersTelegram(kind, batch);
   }
-  if (batch.kind === "instant-order") {
-    return formatInstantOrdersTelegram(batch.orders, regionBaseUrl);
-  }
-  return formatIncomingChatsTelegram(batch.chats, regionBaseUrl);
+  return formatOrdersTelegram(batch.kind, batch.orders);
 }
 
 function hasValidTelegramCredentials(config: ExtensionConfig): boolean {
@@ -221,14 +187,17 @@ function hasValidTelegramCredentials(config: ExtensionConfig): boolean {
   );
 }
 
-function buildInstantOrdersDesktopPlan(
+function buildOrdersDesktopPlan(
+  kind: OrderAlertKind,
   regionId: SellerRegionId,
-  orders: readonly InstantOrderEvent[],
+  orders: readonly MonitoredEvent[],
 ): DesktopNotificationPlan | null {
   const firstOrder = orders[0];
   if (!firstOrder) {
     return null;
   }
+
+  const template = ORDER_TIER_TEMPLATES[kind];
   const targetUrl = SELLER_REGIONS[regionId].ordersUrl;
   const orderSns = orders.map((order) => order.orderSn);
 
@@ -241,9 +210,9 @@ function buildInstantOrdersDesktopPlan(
       .join(" — ");
 
     return {
-      eventKind: "instant-order",
+      eventKind: kind,
       regionId,
-      title: "🚨 PESANAN INSTANT BARU",
+      title: template.desktopSingleTitle,
       message: details,
       targetUrl,
       orderSns,
@@ -251,59 +220,13 @@ function buildInstantOrdersDesktopPlan(
   }
 
   return {
-    eventKind: "instant-order",
+    eventKind: kind,
     regionId,
-    title: `🚨 ${orders.length} PESANAN INSTANT BARU`,
+    title: `${template.desktopMultiPrefix} ${orders.length} ${template.desktopMultiSuffix}`,
     message: `Pesanan: ${orderSns.join(", ")}`,
     targetUrl,
     orderSns,
   };
-}
-
-function buildIncomingChatsDesktopPlan(
-  regionId: SellerRegionId,
-  chats: readonly IncomingChatEvent[],
-): DesktopNotificationPlan | null {
-  const firstChat = chats[0];
-  if (!firstChat) {
-    return null;
-  }
-  const totalDelta = chats.reduce((sum, chat) => sum + chat.unreadDelta, 0);
-  const buyerNames = Array.from(
-    new Set(
-      chats
-        .map((chat) => (chat.buyerName ? scrubTextPii(chat.buyerName) : ""))
-        .filter((name) => name.length > 0),
-    ),
-  );
-  const buyerLabel = buyerNames.length > 0 ? ` (${buyerNames.join(", ")})` : "";
-  const latestUnread = chats[chats.length - 1]?.unreadCount ?? firstChat.unreadCount;
-
-  return {
-    eventKind: "incoming-chat",
-    regionId,
-    title: "💬 CHAT PEMBELI BARU",
-    message: `+${totalDelta} pesan baru${buyerLabel} — ${latestUnread} belum dibaca`,
-    targetUrl: SELLER_REGIONS[regionId].webchatUrl,
-    orderSns: [],
-  };
-}
-
-function shouldSuppressChatForActiveTab(
-  event: IncomingChatEvent,
-  context: AlertDispatchContext,
-  config: ExtensionConfig,
-): boolean {
-  if (config.notifyChatWhenTabActive) {
-    return false;
-  }
-  if (!context.windowFocused || context.activeTabKind !== "webchat") {
-    return false;
-  }
-  if (context.activeTabRegionId !== undefined) {
-    return context.activeTabRegionId === event.regionId;
-  }
-  return true;
 }
 
 function appendToRegionGroup<T>(
@@ -321,15 +244,14 @@ function appendToRegionGroup<T>(
 
 function partitionEligibleEvents(
   events: readonly MonitoredEvent[],
-  context: AlertDispatchContext,
   config: ExtensionConfig,
 ): {
-  ordersByRegion: Map<SellerRegionId, InstantOrderEvent[]>;
-  chatsByRegion: Map<SellerRegionId, IncomingChatEvent[]>;
+  instantByRegion: Map<SellerRegionId, InstantOrderEvent[]>;
+  sameDayByRegion: Map<SellerRegionId, SameDayOrderEvent[]>;
   suppressed: SuppressedEventRecord[];
 } {
-  const ordersByRegion = new Map<SellerRegionId, InstantOrderEvent[]>();
-  const chatsByRegion = new Map<SellerRegionId, IncomingChatEvent[]>();
+  const instantByRegion = new Map<SellerRegionId, InstantOrderEvent[]>();
+  const sameDayByRegion = new Map<SellerRegionId, SameDayOrderEvent[]>();
   const suppressed: SuppressedEventRecord[] = [];
 
   for (const event of events) {
@@ -343,24 +265,55 @@ function partitionEligibleEvents(
         suppressed.push({ event, reason: "event-type-disabled" });
         continue;
       }
-      appendToRegionGroup(ordersByRegion, event.regionId, event);
+      appendToRegionGroup(instantByRegion, event.regionId, event);
       continue;
     }
 
-    if (!config.incomingChatEnabled) {
+    if (!config.sameDayEnabled) {
       suppressed.push({ event, reason: "event-type-disabled" });
       continue;
     }
-
-    if (shouldSuppressChatForActiveTab(event, context, config)) {
-      suppressed.push({ event, reason: "active-webchat-tab-focused" });
-      continue;
-    }
-
-    appendToRegionGroup(chatsByRegion, event.regionId, event);
+    appendToRegionGroup(sameDayByRegion, event.regionId, event);
   }
 
-  return { ordersByRegion, chatsByRegion, suppressed };
+  return { instantByRegion, sameDayByRegion, suppressed };
+}
+
+function appendTierDispatchPlans(
+  kind: OrderAlertKind,
+  ordersByRegion: Map<SellerRegionId, readonly MonitoredEvent[]>,
+  config: ExtensionConfig,
+  telegramValid: boolean,
+  desktop: DesktopNotificationPlan[],
+  telegram: TelegramDispatchPlan[],
+): boolean {
+  let hasEligible = false;
+  for (const [regionId, rawOrders] of ordersByRegion) {
+    const orders = deduplicateOrdersBySn(rawOrders);
+    if (orders.length === 0) {
+      continue;
+    }
+    hasEligible = true;
+    const region = SELLER_REGIONS[regionId];
+
+    if (config.desktopNotificationsEnabled) {
+      const desktopPlan = buildOrdersDesktopPlan(kind, regionId, orders);
+      if (desktopPlan) {
+        desktop.push(desktopPlan);
+      }
+    }
+
+    if (config.telegramEnabled && telegramValid) {
+      telegram.push({
+        eventKind: kind,
+        regionId,
+        text: formatOrdersTelegram(kind, orders),
+        orderSns: orders.map((order) => order.orderSn),
+        deepLinkUrl: region.ordersUrl,
+      });
+    }
+  }
+  return hasEligible;
 }
 
 function resolveDiagnosticTimestampMs(
@@ -384,67 +337,28 @@ export function decideAlertDispatch(
   const telegram: TelegramDispatchPlan[] = [];
   const diagnostics: DiagnosticLogEntry[] = [];
 
-  const { ordersByRegion, chatsByRegion, suppressed } = partitionEligibleEvents(
-    events,
-    context,
-    config,
-  );
+  const { instantByRegion, sameDayByRegion, suppressed } =
+    partitionEligibleEvents(events, config);
   const telegramValid = hasValidTelegramCredentials(config);
 
-  let hasEligibleOrders = false;
-  for (const [regionId, rawOrders] of ordersByRegion) {
-    const orders = deduplicateOrdersBySn(rawOrders);
-    if (orders.length === 0) {
-      continue;
-    }
-    hasEligibleOrders = true;
-    const region = SELLER_REGIONS[regionId];
+  const hasInstantOrders = appendTierDispatchPlans(
+    "instant-order",
+    instantByRegion,
+    config,
+    telegramValid,
+    desktop,
+    telegram,
+  );
+  const hasSameDayOrders = appendTierDispatchPlans(
+    "same-day-order",
+    sameDayByRegion,
+    config,
+    telegramValid,
+    desktop,
+    telegram,
+  );
 
-    if (config.desktopNotificationsEnabled) {
-      const desktopPlan = buildInstantOrdersDesktopPlan(regionId, orders);
-      if (desktopPlan) {
-        desktop.push(desktopPlan);
-      }
-    }
-
-    if (config.telegramEnabled && telegramValid) {
-      telegram.push({
-        eventKind: "instant-order",
-        regionId,
-        text: formatTelegramMessage({ kind: "instant-order", orders }, region.baseUrl),
-        orderSns: orders.map((order) => order.orderSn),
-        deepLinkUrl: region.ordersUrl,
-      });
-    }
-  }
-
-  let hasEligibleChats = false;
-  for (const [regionId, chats] of chatsByRegion) {
-    if (chats.length === 0) {
-      continue;
-    }
-    hasEligibleChats = true;
-    const region = SELLER_REGIONS[regionId];
-
-    if (config.desktopNotificationsEnabled) {
-      const desktopPlan = buildIncomingChatsDesktopPlan(regionId, chats);
-      if (desktopPlan) {
-        desktop.push(desktopPlan);
-      }
-    }
-
-    if (config.telegramEnabled && telegramValid) {
-      telegram.push({
-        eventKind: "incoming-chat",
-        regionId,
-        text: formatTelegramMessage({ kind: "incoming-chat", chats }, region.baseUrl),
-        orderSns: [],
-        deepLinkUrl: region.webchatUrl,
-      });
-    }
-  }
-
-  if (hasEligibleOrders && config.audioAlertsEnabled) {
+  if (hasInstantOrders && config.audioAlertsEnabled) {
     audio.push({
       eventKind: "instant-order",
       asset: "instant-order",
@@ -454,20 +368,21 @@ export function decideAlertDispatch(
     });
   }
 
-  if (hasEligibleChats && config.audioAlertsEnabled) {
+  if (hasSameDayOrders && config.audioAlertsEnabled) {
     audio.push({
-      eventKind: "incoming-chat",
-      asset: "incoming-chat",
-      volumePercent: config.incomingChatVolume,
-      volume: config.incomingChatVolume / 100,
-      repeatCount: config.incomingChatRepeats,
+      eventKind: "same-day-order",
+      asset: "same-day-order",
+      volumePercent: config.sameDayOrderVolume,
+      volume: config.sameDayOrderVolume / 100,
+      repeatCount: config.sameDayOrderRepeats,
     });
   }
 
+  const hasEligibleOrders = hasInstantOrders || hasSameDayOrders;
   let telegramSkippedReason: "disabled" | "missing-credentials" | null = null;
   if (!config.telegramEnabled) {
     telegramSkippedReason = "disabled";
-  } else if ((hasEligibleOrders || hasEligibleChats) && !telegramValid) {
+  } else if (hasEligibleOrders && !telegramValid) {
     telegramSkippedReason = "missing-credentials";
     const timestampMs = resolveDiagnosticTimestampMs(context, events);
     diagnostics.push({

@@ -4,7 +4,7 @@ status: accepted
 
 # Use Hybrid Passive Network Intercept, Controlled Tab Refresh, and DOM Fallback for Detection
 
-Detecting Instant Orders and Incoming Chats inside Shopee Seller Center requires reading structured shipping-service, order-status, and buyer-chat metadata without tripping Shopee's anti-fraud request signing or breaking on obfuscated CSS class updates. We will passively intercept the page's own authenticated `fetch`/`XHR` responses from a `MAIN`-world content script bridged to an `ISOLATED`-world script, combine it with `chrome.alarms`-driven controlled refreshes on the Orders tab (protected with `autoDiscardable: false`), and maintain a lightweight DOM fallback if API response shapes shift.
+Detecting Instant Orders and Same Day Orders inside Shopee Seller Center requires reading structured shipping-service and order-status metadata without tripping Shopee's anti-fraud request signing or breaking on obfuscated CSS class updates. We will passively intercept the page's own authenticated `XMLHttpRequest` (`XHR`) responses from a lightweight `MAIN`-world content script bridged to an `ISOLATED`-world script (intentionally leaving `window.fetch` unwrapped so Chromium never attributes adblocked or reload-aborted page `fetch()` rejections to the extension), combine it with `chrome.alarms`-driven controlled refreshes on the Orders tab (protected with `autoDiscardable: false`), and maintain a lightweight DOM fallback if API response shapes shift.
 
 ## Considered Options
 

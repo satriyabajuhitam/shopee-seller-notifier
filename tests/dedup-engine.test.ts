@@ -1,14 +1,16 @@
 import { describe, expect, it } from "vitest";
-import type { InstantOrderEvent } from "../src/core/contracts.js";
+import type {
+  InstantOrderEvent,
+  SameDayOrderEvent,
+} from "../src/core/contracts.js";
 import {
   ORDER_DEDUP_MAX_ENTRIES,
   ORDER_DEDUP_TTL_MS,
   createEmptyDedupState,
-  evaluateChatObservation,
   evaluateOrdersBatch,
+  evaluateSameDayOrdersBatch,
   parseDedupState,
   resetSessionBaseline,
-  type ChatObservation,
   type DedupState,
 } from "../src/core/dedup-engine.js";
 
@@ -26,22 +28,32 @@ function makeOrder(
   };
 }
 
-function makeChat(
-  unreadCount: number,
-  detectedAtMs: number,
-  overrides: Partial<ChatObservation> = {},
-): ChatObservation {
+function makeSameDayOrder(
+  orderSn: string,
+  detectedAtMs = 1_732_680_000_000,
+): SameDayOrderEvent {
   return {
+    kind: "same-day-order",
     regionId: "seller.shopee.co.id",
-    unreadCount,
+    orderSn,
+    shippingService: "GoSend Same Day",
     detectedAtMs,
     detectionSource: "network-intercept",
-    ...overrides,
   };
 }
 
-describe("Deduplication & Cooldown Engine", () => {
-  it("[DEDUP-01] seeds initial Instant Orders and unread count silently as a Baseline Snapshot with zero alertable events", () => {
+function localTimestampMs(
+  year: number,
+  month1Based: number,
+  day: number,
+  hour: number,
+  minute: number,
+): number {
+  return new Date(year, month1Based - 1, day, hour, minute, 0, 0).getTime();
+}
+
+describe("Deduplication Engine", () => {
+  it("[DEDUP-01] seeds initial Instant Orders silently as a Baseline Snapshot with zero alertable events", () => {
     const initialState = createEmptyDedupState();
     const t0 = 1_732_680_000_000;
     const initialOrders = [
@@ -63,19 +75,6 @@ describe("Deduplication & Cooldown Engine", () => {
       "261127INIT0003",
       "261127INIT0004",
     ]);
-
-    const chatResult = evaluateChatObservation(
-      ordersResult.nextState,
-      makeChat(5, t0),
-      { chatCooldownSeconds: 30 },
-      t0,
-    );
-
-    expect(chatResult.seededBaseline).toBe(true);
-    expect(chatResult.suppressedByCooldown).toBe(false);
-    expect(chatResult.event).toBeNull();
-    expect(chatResult.nextState.baselineUnreadCount).toBe(5);
-    expect(chatResult.nextState.lastChatAlertAtMs).toBeNull();
   });
 
   it("emits subsequent unseen Instant Orders once, deduplicates repeats, and handles empty initial baseline", () => {
@@ -116,148 +115,6 @@ describe("Deduplication & Cooldown Engine", () => {
     expect(onResume.events).toEqual([]);
   });
 
-  it("[DEDUP-03] collapses rapid Incoming Chat bursts within [100s, 130s) while updating unread baseline and emits at t = 135s", () => {
-    const config = { chatCooldownSeconds: 30 };
-    const seeded = evaluateChatObservation(
-      createEmptyDedupState(),
-      makeChat(0, 90_000),
-      config,
-      90_000,
-    );
-    expect(seeded.event).toBeNull();
-
-    const at100s = evaluateChatObservation(
-      seeded.nextState,
-      makeChat(1, 100_000, { conversationId: "conv-1", buyerName: "budi_shopper" }),
-      config,
-      100_000,
-    );
-    expect(at100s.event).toEqual({
-      kind: "incoming-chat",
-      regionId: "seller.shopee.co.id",
-      conversationId: "conv-1",
-      buyerName: "budi_shopper",
-      unreadCount: 1,
-      unreadDelta: 1,
-      detectedAtMs: 100_000,
-      detectionSource: "network-intercept",
-    });
-    expect(at100s.nextState.lastChatAlertAtMs).toBe(100_000);
-    expect(at100s.nextState.baselineUnreadCount).toBe(1);
-
-    const at104s = evaluateChatObservation(
-      at100s.nextState,
-      makeChat(2, 104_000),
-      config,
-      104_000,
-    );
-    expect(at104s.event).toBeNull();
-    expect(at104s.suppressedByCooldown).toBe(true);
-    expect(at104s.nextState.baselineUnreadCount).toBe(2);
-    expect(at104s.nextState.lastChatAlertAtMs).toBe(100_000);
-
-    const at112s = evaluateChatObservation(
-      at104s.nextState,
-      makeChat(3, 112_000),
-      config,
-      112_000,
-    );
-    expect(at112s.event).toBeNull();
-    expect(at112s.suppressedByCooldown).toBe(true);
-    expect(at112s.nextState.baselineUnreadCount).toBe(3);
-
-    const at125s = evaluateChatObservation(
-      at112s.nextState,
-      makeChat(4, 125_000),
-      config,
-      125_000,
-    );
-    expect(at125s.event).toBeNull();
-    expect(at125s.suppressedByCooldown).toBe(true);
-    expect(at125s.nextState.baselineUnreadCount).toBe(4);
-    expect(at125s.nextState.lastChatAlertAtMs).toBe(100_000);
-
-    const at135s = evaluateChatObservation(
-      at125s.nextState,
-      makeChat(5, 135_000),
-      config,
-      135_000,
-    );
-    expect(at135s.suppressedByCooldown).toBe(false);
-    expect(at135s.event).toEqual({
-      kind: "incoming-chat",
-      regionId: "seller.shopee.co.id",
-      unreadCount: 5,
-      unreadDelta: 1,
-      detectedAtMs: 135_000,
-      detectionSource: "network-intercept",
-    });
-    expect(at135s.nextState.baselineUnreadCount).toBe(5);
-    expect(at135s.nextState.lastChatAlertAtMs).toBe(135_000);
-  });
-
-  it("handles chat unread drops, unchanged counts, exact cooldown boundary t = 130s, and cooldown = 0", () => {
-    const config30 = { chatCooldownSeconds: 30 };
-    const baseState: DedupState = {
-      ordersBaselineSeeded: true,
-      seenOrders: [],
-      baselineUnreadCount: 3,
-      lastChatAlertAtMs: 100_000,
-    };
-
-    const unchanged = evaluateChatObservation(baseState, makeChat(3, 140_000), config30, 140_000);
-    expect(unchanged.event).toBeNull();
-    expect(unchanged.suppressedByCooldown).toBe(false);
-    expect(unchanged.nextState.baselineUnreadCount).toBe(3);
-
-    const dropped = evaluateChatObservation(baseState, makeChat(1, 141_000), config30, 141_000);
-    expect(dropped.event).toBeNull();
-    expect(dropped.suppressedByCooldown).toBe(false);
-    expect(dropped.nextState.baselineUnreadCount).toBe(1);
-
-    const roseAfterDrop = evaluateChatObservation(
-      dropped.nextState,
-      makeChat(2, 142_000),
-      config30,
-      142_000,
-    );
-    expect(roseAfterDrop.event?.unreadDelta).toBe(1);
-    expect(roseAfterDrop.event?.unreadCount).toBe(2);
-
-    const justBeforeBoundary = evaluateChatObservation(
-      baseState,
-      makeChat(4, 129_999),
-      config30,
-      129_999,
-    );
-    expect(justBeforeBoundary.event).toBeNull();
-    expect(justBeforeBoundary.suppressedByCooldown).toBe(true);
-
-    const exactBoundary = evaluateChatObservation(
-      baseState,
-      makeChat(4, 130_000),
-      config30,
-      130_000,
-    );
-    expect(exactBoundary.suppressedByCooldown).toBe(false);
-    expect(exactBoundary.event?.unreadCount).toBe(4);
-    expect(exactBoundary.event?.unreadDelta).toBe(1);
-
-    const zeroCooldown = evaluateChatObservation(
-      {
-        ordersBaselineSeeded: true,
-        seenOrders: [],
-        baselineUnreadCount: 1,
-        lastChatAlertAtMs: 100_000,
-      },
-      makeChat(2, 100_001),
-      { chatCooldownSeconds: 0 },
-      100_001,
-    );
-    expect(zeroCooldown.suppressedByCooldown).toBe(false);
-    expect(zeroCooldown.event?.unreadDelta).toBe(1);
-  });
-
   it("[EDGE-DEDUP-01] prunes entries older than 7 days (604,800,000 ms) first and evicts oldest remaining entries to cap at 1,000", () => {
     expect(ORDER_DEDUP_TTL_MS).toBe(604_800_000);
     expect(ORDER_DEDUP_MAX_ENTRIES).toBe(1_000);
@@ -278,8 +135,7 @@ describe("Deduplication & Cooldown Engine", () => {
     const state: DedupState = {
       ordersBaselineSeeded: true,
       seenOrders: [...expiredEntries, ...recentEntries],
-      baselineUnreadCount: 0,
-      lastChatAlertAtMs: null,
+      seenSameDayOrders: [],
     };
 
     const incoming = [
@@ -321,8 +177,25 @@ describe("Deduplication & Cooldown Engine", () => {
       {
         ordersBaselineSeeded: "yes",
         seenOrders: [{ orderSn: "", recordedAtMs: -1 }],
-        baselineUnreadCount: -5,
-        lastChatAlertAtMs: null,
+      },
+      {
+        ordersBaselineSeeded: true,
+        seenOrders: "corrupted",
+      },
+      {
+        ordersBaselineSeeded: true,
+        seenOrders: [],
+        seenSameDayOrders: "corrupted",
+      },
+      {
+        ordersBaselineSeeded: true,
+        seenOrders: [],
+        seenSameDayOrders: [{ orderSn: "261127BAD01", dateKey: "2026/11/27" }],
+      },
+      {
+        ordersBaselineSeeded: true,
+        seenOrders: [],
+        seenSameDayOrders: [{ orderSn: "", dateKey: "2026-11-27" }],
       },
     ];
 
@@ -338,9 +211,7 @@ describe("Deduplication & Cooldown Engine", () => {
       expect(parsed.state).toEqual({
         ordersBaselineSeeded: false,
         seenOrders: [],
-        baselineUnreadCount: null,
-        lastChatAlertAtMs: null,
-        lastChatMessageId: null,
+        seenSameDayOrders: [],
       });
 
       const nextOrders = evaluateOrdersBatch(
@@ -358,7 +229,7 @@ describe("Deduplication & Cooldown Engine", () => {
     expect(uninitialized.state.ordersBaselineSeeded).toBe(false);
   });
 
-  it("retains entries at exact 7-day boundary and distinguishes new vs repeated messageId at flat unreadCount", () => {
+  it("retains entries at exact 7-day boundary", () => {
     const nowMs = 2_000_000_000_000;
     const ttlState: DedupState = {
       ordersBaselineSeeded: true,
@@ -366,9 +237,7 @@ describe("Deduplication & Cooldown Engine", () => {
         { orderSn: "EXACT-7D", recordedAtMs: nowMs - ORDER_DEDUP_TTL_MS },
         { orderSn: "PAST-7D", recordedAtMs: nowMs - ORDER_DEDUP_TTL_MS - 1 },
       ],
-      baselineUnreadCount: 1,
-      lastChatAlertAtMs: null,
-      lastChatMessageId: "msg-1",
+      seenSameDayOrders: [],
     };
 
     const ttlResult = evaluateOrdersBatch(
@@ -377,23 +246,6 @@ describe("Deduplication & Cooldown Engine", () => {
       nowMs,
     );
     expect(ttlResult.events.map((e) => e.orderSn)).toEqual(["PAST-7D"]);
-
-    const repeatedMsg = evaluateChatObservation(
-      ttlResult.nextState,
-      makeChat(1, nowMs + 1_000, { messageId: "msg-1" }),
-      { chatCooldownSeconds: 30 },
-      nowMs + 1_000,
-    );
-    expect(repeatedMsg.event).toBeNull();
-
-    const newMsgSameUnread = evaluateChatObservation(
-      repeatedMsg.nextState,
-      makeChat(1, nowMs + 2_000, { messageId: "msg-2" }),
-      { chatCooldownSeconds: 30 },
-      nowMs + 2_000,
-    );
-    expect(newMsgSameUnread.event?.messageId).toBe("msg-2");
-    expect(newMsgSameUnread.event?.unreadDelta).toBe(1);
   });
 
   it("deduplicates repeated order_sn inside baseline batch, breaks equal-timestamp ties in cap eviction, and caps oversized storage on load", () => {
@@ -415,8 +267,7 @@ describe("Deduplication & Cooldown Engine", () => {
       {
         ordersBaselineSeeded: true,
         seenOrders: equalTsEntries,
-        baselineUnreadCount: 0,
-        lastChatAlertAtMs: null,
+        seenSameDayOrders: [],
       },
       [makeOrder("TIE-NEW-1", t0), makeOrder("TIE-NEW-2", t0)],
       t0,
@@ -439,8 +290,6 @@ describe("Deduplication & Cooldown Engine", () => {
         })),
         { orderSn: "STORED-0000", recordedAtMs: t0 + 2_000 },
       ],
-      baselineUnreadCount: 2,
-      lastChatAlertAtMs: t0,
     };
     const parsedOversized = parseDedupState(oversizedRaw, t0 + 3_000);
     expect(parsedOversized.recovered).toBe(false);
@@ -452,33 +301,16 @@ describe("Deduplication & Cooldown Engine", () => {
     expect(parsedIds.has("STORED-0004")).toBe(true);
   });
 
-  it("recovers from subtle schema corruption (floats, negative timestamps, empty messageId) and preserves chat cooldown/messageId invariants", () => {
+  it("recovers from subtle schema corruption (floats, negative timestamps) and resets session baseline while keeping seenOrders", () => {
     const recoveryTime = 1_732_680_600_000;
     const subtleCorruptions: unknown[] = [
       {
         ordersBaselineSeeded: true,
         seenOrders: [{ orderSn: "261127FLOAT01", recordedAtMs: 100.5 }],
-        baselineUnreadCount: 0,
-        lastChatAlertAtMs: null,
       },
       {
         ordersBaselineSeeded: true,
-        seenOrders: [],
-        baselineUnreadCount: 1.5,
-        lastChatAlertAtMs: null,
-      },
-      {
-        ordersBaselineSeeded: true,
-        seenOrders: [],
-        baselineUnreadCount: 0,
-        lastChatAlertAtMs: -10,
-      },
-      {
-        ordersBaselineSeeded: true,
-        seenOrders: [],
-        baselineUnreadCount: 0,
-        lastChatAlertAtMs: null,
-        lastChatMessageId: "",
+        seenOrders: [{ orderSn: "261127NEG01", recordedAtMs: -10 }],
       },
     ];
 
@@ -489,67 +321,433 @@ describe("Deduplication & Cooldown Engine", () => {
       expect(parsed.diagnosticEntry?.category).toBe("dedup");
     }
 
-    const config30 = { chatCooldownSeconds: 30 };
-    const afterAlert = evaluateChatObservation(
+    const resumed = resetSessionBaseline({
+      ordersBaselineSeeded: true,
+      seenOrders: [{ orderSn: "261127KEEP01", recordedAtMs: 100_000 }],
+      seenSameDayOrders: [{ orderSn: "261127SDKEEP", dateKey: "2026-11-27" }],
+    });
+    expect(resumed.ordersBaselineSeeded).toBe(false);
+    expect(resumed.seenOrders).toEqual([{ orderSn: "261127KEEP01", recordedAtMs: 100_000 }]);
+    expect(resumed.seenSameDayOrders).toEqual([
+      { orderSn: "261127SDKEEP", dateKey: "2026-11-27" },
+    ]);
+
+    const legacyParsed = parseDedupState(
       {
         ordersBaselineSeeded: true,
         seenOrders: [{ orderSn: "261127KEEP01", recordedAtMs: 100_000 }],
+        baselineUnreadCount: 4,
+        lastChatAlertAtMs: 1_700_000_000_000,
+        lastChatMessageId: "msg-9",
+      },
+      recoveryTime,
+    );
+    expect(legacyParsed.recovered).toBe(false);
+    expect(legacyParsed.diagnosticEntry).toBeNull();
+    expect(legacyParsed.state).toEqual({
+      ordersBaselineSeeded: true,
+      seenOrders: [{ orderSn: "261127KEEP01", recordedAtMs: 100_000 }],
+      seenSameDayOrders: [],
+    });
+  });
+
+  it("[SD-DEDUP-01] [SD-DEDUP-02] suppresses Same Day Orders outside the window, surfaces pre-existing morning orders on window open without Baseline Snapshot suppression, and deduplicates across restarts", () => {
+    const tMorning = localTimestampMs(2026, 11, 27, 10, 0);
+    const tWindowOpen = localTimestampMs(2026, 11, 27, 13, 30);
+    const tAfterRestart = localTimestampMs(2026, 11, 27, 13, 42);
+
+    const initialState = createEmptyDedupState();
+    const morningEval = evaluateSameDayOrdersBatch(
+      initialState,
+      [
+        makeSameDayOrder("261127AM001", tMorning),
+        makeSameDayOrder("261127AM002", tMorning),
+      ],
+      { withinSameDayWindow: false, nowMs: tMorning },
+    );
+    expect(morningEval.events).toEqual([]);
+    expect(morningEval.nextState.seenSameDayOrders).toEqual([]);
+    expect(morningEval.nextState.ordersBaselineSeeded).toBe(false);
+
+    // Even with ordersBaselineSeeded: false, active Same Day Window bypasses Baseline Snapshot suppression.
+    const windowOpenEval = evaluateSameDayOrdersBatch(
+      morningEval.nextState,
+      [
+        makeSameDayOrder("261127AM001", tWindowOpen),
+        makeSameDayOrder("261127AM002", tWindowOpen),
+        makeSameDayOrder("261127PM003", tWindowOpen),
+        makeSameDayOrder("261127PM003", tWindowOpen),
+      ],
+      { withinSameDayWindow: true, nowMs: tWindowOpen },
+    );
+    expect(windowOpenEval.events.map((event) => event.orderSn)).toEqual([
+      "261127AM001",
+      "261127AM002",
+      "261127PM003",
+    ]);
+    expect(windowOpenEval.nextState.ordersBaselineSeeded).toBe(false);
+    expect(windowOpenEval.nextState.seenOrders).toEqual([]);
+    expect(windowOpenEval.nextState.seenSameDayOrders).toEqual([
+      { orderSn: "261127AM001", dateKey: "2026-11-27" },
+      { orderSn: "261127AM002", dateKey: "2026-11-27" },
+      { orderSn: "261127PM003", dateKey: "2026-11-27" },
+    ]);
+
+    // Simulate MV3 Service Worker restart via JSON roundtrip + parseDedupState.
+    const reloaded = parseDedupState(
+      JSON.parse(JSON.stringify(windowOpenEval.nextState)),
+      tAfterRestart,
+    );
+    expect(reloaded.recovered).toBe(false);
+
+    const afterRestartEval = evaluateSameDayOrdersBatch(
+      reloaded.state,
+      [
+        makeSameDayOrder("261127AM001", tAfterRestart),
+        makeSameDayOrder("261127SD002", tAfterRestart),
+      ],
+      { withinSameDayWindow: true, nowMs: tAfterRestart },
+    );
+    expect(afterRestartEval.events.map((event) => event.orderSn)).toEqual(["261127SD002"]);
+    expect(afterRestartEval.nextState.seenSameDayOrders).toEqual([
+      { orderSn: "261127AM001", dateKey: "2026-11-27" },
+      { orderSn: "261127AM002", dateKey: "2026-11-27" },
+      { orderSn: "261127PM003", dateKey: "2026-11-27" },
+      { orderSn: "261127SD002", dateKey: "2026-11-27" },
+    ]);
+  });
+
+  it("[EDGE-SD-DEDUP-01] re-alerts remaining unprocessed Same Day Orders on a new local calendar day while pruning stale prior-day entries", () => {
+    const tNov27Window = localTimestampMs(2026, 11, 27, 13, 35);
+    const priorDayState: DedupState = {
+      ordersBaselineSeeded: true,
+      seenOrders: [{ orderSn: "261127INST99", recordedAtMs: tNov27Window - 60_000 }],
+      seenSameDayOrders: [
+        { orderSn: "261127OLD01", dateKey: "2026-11-26" },
+        { orderSn: "261127YEST2", dateKey: "2026-11-26" },
+      ],
+    };
+
+    const nextDayEval = evaluateSameDayOrdersBatch(
+      priorDayState,
+      [makeSameDayOrder("261127YEST2", tNov27Window)],
+      { withinSameDayWindow: true, nowMs: tNov27Window },
+    );
+
+    expect(nextDayEval.localDateKey).toBe("2026-11-27");
+    expect(nextDayEval.events.map((event) => event.orderSn)).toEqual(["261127YEST2"]);
+    expect(nextDayEval.nextState.seenSameDayOrders).toEqual([
+      { orderSn: "261127YEST2", dateKey: "2026-11-27" },
+    ]);
+    expect(nextDayEval.nextState.seenOrders).toEqual(priorDayState.seenOrders);
+    // Original state remains unmutated
+    expect(priorDayState.seenSameDayOrders).toHaveLength(2);
+  });
+
+  it("[EDGE-SD-DEDUP-04] handles local calendar day rollover at 00:00 during a cross-midnight Same Day Window", () => {
+    const t2345 = localTimestampMs(2026, 11, 27, 23, 45);
+    const t2355 = localTimestampMs(2026, 11, 27, 23, 55);
+    const t0005 = localTimestampMs(2026, 11, 28, 0, 5);
+    const t0015 = localTimestampMs(2026, 11, 28, 0, 15);
+
+    const at2345 = evaluateSameDayOrdersBatch(
+      createEmptyDedupState(),
+      [makeSameDayOrder("261127MIDNT1", t2345)],
+      { withinSameDayWindow: true, nowMs: t2345 },
+    );
+    expect(at2345.events.map((event) => event.orderSn)).toEqual(["261127MIDNT1"]);
+    expect(at2345.nextState.seenSameDayOrders).toEqual([
+      { orderSn: "261127MIDNT1", dateKey: "2026-11-27" },
+    ]);
+
+    const at2355 = evaluateSameDayOrdersBatch(
+      at2345.nextState,
+      [makeSameDayOrder("261127MIDNT1", t2355)],
+      { withinSameDayWindow: true, nowMs: t2355 },
+    );
+    expect(at2355.events).toEqual([]);
+    expect(at2355.nextState.seenSameDayOrders).toEqual([
+      { orderSn: "261127MIDNT1", dateKey: "2026-11-27" },
+    ]);
+
+    const at0005 = evaluateSameDayOrdersBatch(
+      at2355.nextState,
+      [makeSameDayOrder("261127MIDNT1", t0005)],
+      { withinSameDayWindow: true, nowMs: t0005 },
+    );
+    expect(at0005.localDateKey).toBe("2026-11-28");
+    expect(at0005.events.map((event) => event.orderSn)).toEqual(["261127MIDNT1"]);
+    expect(at0005.nextState.seenSameDayOrders).toEqual([
+      { orderSn: "261127MIDNT1", dateKey: "2026-11-28" },
+    ]);
+
+    const at0015 = evaluateSameDayOrdersBatch(
+      at0005.nextState,
+      [makeSameDayOrder("261127MIDNT1", t0015)],
+      { withinSameDayWindow: true, nowMs: t0015 },
+    );
+    expect(at0015.events).toEqual([]);
+    expect(at0015.nextState.seenSameDayOrders).toEqual([
+      { orderSn: "261127MIDNT1", dateKey: "2026-11-28" },
+    ]);
+  });
+
+  it("isolates Instant Order baseline seeding from Same Day state, deduplicates stored Same Day entries on load, and handles explicit/invalid localDateKey", () => {
+    const tNov27 = localTimestampMs(2026, 11, 27, 13, 35);
+    const parsedWithDupes = parseDedupState(
+      {
+        ordersBaselineSeeded: false,
+        seenOrders: [],
+        seenSameDayOrders: [
+          { orderSn: "261127SDDUP", dateKey: "2026-11-27" },
+          { orderSn: "261127SDDUP", dateKey: "2026-11-27" },
+        ],
+      },
+      tNov27,
+    );
+    expect(parsedWithDupes.recovered).toBe(false);
+    expect(parsedWithDupes.state.seenSameDayOrders).toEqual([
+      { orderSn: "261127SDDUP", dateKey: "2026-11-27" },
+    ]);
+
+    const afterInstantBaseline = evaluateOrdersBatch(
+      parsedWithDupes.state,
+      [makeOrder("261127INST1", tNov27), makeOrder("261127INST2", tNov27)],
+      tNov27,
+    );
+    expect(afterInstantBaseline.seededBaseline).toBe(true);
+    expect(afterInstantBaseline.events).toEqual([]);
+    expect(afterInstantBaseline.nextState.seenSameDayOrders).toEqual([
+      { orderSn: "261127SDDUP", dateKey: "2026-11-27" },
+    ]);
+
+    const sameDayEval = evaluateSameDayOrdersBatch(
+      afterInstantBaseline.nextState,
+      [
+        makeSameDayOrder("261127SDDUP", tNov27),
+        makeSameDayOrder("261127SD99", tNov27),
+      ],
+      { withinSameDayWindow: true, nowMs: tNov27, localDateKey: "invalid-date" },
+    );
+    expect(sameDayEval.localDateKey).toBe("2026-11-27");
+    expect(sameDayEval.events.map((event) => event.orderSn)).toEqual(["261127SD99"]);
+    expect(sameDayEval.nextState.ordersBaselineSeeded).toBe(true);
+    expect(sameDayEval.nextState.seenOrders.map((entry) => entry.orderSn)).toEqual([
+      "261127INST1",
+      "261127INST2",
+    ]);
+
+    const explicitKeyEval = evaluateSameDayOrdersBatch(
+      sameDayEval.nextState,
+      [makeSameDayOrder("261127SD99", tNov27)],
+      { withinSameDayWindow: true, nowMs: tNov27, localDateKey: "2026-11-28" },
+    );
+    expect(explicitKeyEval.localDateKey).toBe("2026-11-28");
+    expect(explicitKeyEval.events.map((event) => event.orderSn)).toEqual(["261127SD99"]);
+    expect(explicitKeyEval.nextState.seenSameDayOrders).toEqual([
+      { orderSn: "261127SD99", dateKey: "2026-11-28" },
+    ]);
+  });
+
+  it("preserves today's seenSameDayOrders and prunes prior-day entries when withinSameDayWindow is false, and handles empty batches without mutating state", () => {
+    const tNov27AfterClose = localTimestampMs(2026, 11, 27, 14, 5);
+    const tNov27Reopened = localTimestampMs(2026, 11, 27, 14, 30);
+
+    const mixedState: DedupState = {
+      ordersBaselineSeeded: false,
+      seenOrders: [{ orderSn: "261127INST_KEEP", recordedAtMs: tNov27AfterClose - 10_000 }],
+      seenSameDayOrders: [
+        { orderSn: "261126YEST", dateKey: "2026-11-26" },
+        { orderSn: "261127TODAY", dateKey: "2026-11-27" },
+      ],
+    };
+
+    const closedEval = evaluateSameDayOrdersBatch(
+      mixedState,
+      [
+        makeSameDayOrder("261127TODAY", tNov27AfterClose),
+        makeSameDayOrder("261127AFTERCLOSE", tNov27AfterClose),
+      ],
+      { withinSameDayWindow: false, nowMs: tNov27AfterClose },
+    );
+
+    expect(closedEval.events).toEqual([]);
+    expect(closedEval.localDateKey).toBe("2026-11-27");
+    expect(closedEval.nextState.ordersBaselineSeeded).toBe(false);
+    expect(closedEval.nextState.seenOrders).toEqual(mixedState.seenOrders);
+    expect(closedEval.nextState.seenSameDayOrders).toEqual([
+      { orderSn: "261127TODAY", dateKey: "2026-11-27" },
+    ]);
+
+    // Mutating input arrays/entries must not affect returned nextState.
+    mixedState.seenOrders[0]!.recordedAtMs = 1;
+    mixedState.seenSameDayOrders.push({ orderSn: "MUTATED", dateKey: "2026-11-27" });
+    expect(closedEval.nextState.seenOrders[0]?.recordedAtMs).toBe(tNov27AfterClose - 10_000);
+    expect(closedEval.nextState.seenSameDayOrders).toHaveLength(1);
+
+    // Reopening the window later the same day suppresses 261127TODAY and alerts 261127AFTERCLOSE once.
+    const reopenedEval = evaluateSameDayOrdersBatch(
+      closedEval.nextState,
+      [
+        makeSameDayOrder("261127TODAY", tNov27Reopened),
+        makeSameDayOrder("261127AFTERCLOSE", tNov27Reopened),
+      ],
+      { withinSameDayWindow: true, nowMs: tNov27Reopened },
+    );
+    expect(reopenedEval.events.map((event) => event.orderSn)).toEqual(["261127AFTERCLOSE"]);
+
+    // Empty batches both inside and outside the window emit zero events and preserve today's entries.
+    const emptyOpen = evaluateSameDayOrdersBatch(reopenedEval.nextState, [], {
+      withinSameDayWindow: true,
+      nowMs: tNov27Reopened,
+    });
+    expect(emptyOpen.events).toEqual([]);
+    expect(emptyOpen.nextState.seenSameDayOrders).toEqual([
+      { orderSn: "261127TODAY", dateKey: "2026-11-27" },
+      { orderSn: "261127AFTERCLOSE", dateKey: "2026-11-27" },
+    ]);
+
+    const emptyClosed = evaluateSameDayOrdersBatch(reopenedEval.nextState, [], {
+      withinSameDayWindow: false,
+      nowMs: tNov27Reopened,
+    });
+    expect(emptyClosed.events).toEqual([]);
+    expect(emptyClosed.nextState.seenSameDayOrders).toEqual(emptyOpen.nextState.seenSameDayOrders);
+
+    // evaluateOrdersBatch preserves seenSameDayOrders (including cloning) even across baseline seeding.
+    const ordersEval = evaluateOrdersBatch(emptyClosed.nextState, [], tNov27Reopened);
+    expect(ordersEval.seededBaseline).toBe(true);
+    expect(ordersEval.nextState.ordersBaselineSeeded).toBe(true);
+    expect(ordersEval.nextState.seenSameDayOrders).toEqual(emptyClosed.nextState.seenSameDayOrders);
+  });
+
+  it("handles local 00:00 calendar rollover strictly in local timezone rather than UTC across positive and negative offsets", () => {
+    const originalTz = process.env.TZ;
+    try {
+      // UTC+7: 2026-11-28 00:00:00+07:00 is still 2026-11-27 17:00:00Z in UTC.
+      process.env.TZ = "Asia/Jakarta";
+      const jakarta2359 = Date.parse("2026-11-27T23:59:59+07:00");
+      const jakarta0000 = Date.parse("2026-11-28T00:00:00+07:00");
+
+      const beforeMidnight = evaluateSameDayOrdersBatch(
+        createEmptyDedupState(),
+        [makeSameDayOrder("261127JKT01", jakarta2359)],
+        { withinSameDayWindow: true, nowMs: jakarta2359 },
+      );
+      expect(beforeMidnight.localDateKey).toBe("2026-11-27");
+      expect(beforeMidnight.events).toHaveLength(1);
+
+      const atMidnight = evaluateSameDayOrdersBatch(
+        beforeMidnight.nextState,
+        [makeSameDayOrder("261127JKT01", jakarta0000)],
+        { withinSameDayWindow: true, nowMs: jakarta0000 },
+      );
+      expect(atMidnight.localDateKey).toBe("2026-11-28");
+      expect(atMidnight.events.map((event) => event.orderSn)).toEqual(["261127JKT01"]);
+      expect(atMidnight.nextState.seenSameDayOrders).toEqual([
+        { orderSn: "261127JKT01", dateKey: "2026-11-28" },
+      ]);
+
+      // UTC-8: 2026-11-27 23:45:00-08:00 is already 2026-11-28 07:45:00Z in UTC.
+      process.env.TZ = "America/Los_Angeles";
+      const la2345 = Date.parse("2026-11-27T23:45:00-08:00");
+      const la0000 = Date.parse("2026-11-28T00:00:00-08:00");
+
+      const laBefore = evaluateSameDayOrdersBatch(
+        createEmptyDedupState(),
+        [makeSameDayOrder("261127LA01", la2345)],
+        { withinSameDayWindow: true, nowMs: la2345 },
+      );
+      expect(laBefore.localDateKey).toBe("2026-11-27");
+      expect(laBefore.events).toHaveLength(1);
+
+      const laRollover = evaluateSameDayOrdersBatch(
+        laBefore.nextState,
+        [makeSameDayOrder("261127LA01", la0000)],
+        { withinSameDayWindow: true, nowMs: la0000 },
+      );
+      expect(laRollover.localDateKey).toBe("2026-11-28");
+      expect(laRollover.events.map((event) => event.orderSn)).toEqual(["261127LA01"]);
+    } finally {
+      if (originalTz === undefined) {
+        delete process.env.TZ;
+      } else {
+        process.env.TZ = originalTz;
+      }
+    }
+  });
+
+  it("recovers from partial/malformed entries inside seenOrders and seenSameDayOrders, strips legacy chat keys cleanly, and normalizes -0 timestamps", () => {
+    const recoveryTime = 1_732_680_700_000;
+    const partialCorruptions: unknown[] = [
+      {
+        ordersBaselineSeeded: true,
+        seenOrders: [
+          { orderSn: "261127VALID01", recordedAtMs: 1_000 },
+          { orderSn: "261127MISSING_TS" },
+        ],
+      },
+      {
+        ordersBaselineSeeded: true,
+        seenOrders: [],
+        seenSameDayOrders: [
+          { orderSn: "261127VALIDSD", dateKey: "2026-11-27" },
+          { orderSn: "261127MISSING_DATE" },
+        ],
+      },
+      {
+        ordersBaselineSeeded: true,
+        seenOrders: [],
+        seenSameDayOrders: [null],
+      },
+      {
+        ordersBaselineSeeded: true,
+        seenOrders: [],
+        seenSameDayOrders: [{ orderSn: 12345, dateKey: "2026-11-27" }],
+      },
+      {
+        ordersBaselineSeeded: true,
+        seenOrders: [],
+        seenSameDayOrders: null,
+      },
+      {
+        ordersBaselineSeeded: true,
+      },
+      {
+        seenOrders: [],
+      },
+    ];
+
+    for (const payload of partialCorruptions) {
+      const parsed = parseDedupState(payload, recoveryTime);
+      expect(parsed.recovered).toBe(true);
+      expect(parsed.state).toEqual(createEmptyDedupState());
+      expect(parsed.diagnosticEntry?.category).toBe("dedup");
+    }
+
+    const legacyUnseeded = parseDedupState(
+      {
+        ordersBaselineSeeded: false,
+        seenOrders: [],
         baselineUnreadCount: 0,
         lastChatAlertAtMs: null,
+        lastChatMessageId: null,
       },
-      makeChat(1, 100_000, { messageId: "msg-10" }),
-      config30,
-      100_000,
+      recoveryTime,
     );
-    expect(afterAlert.event?.messageId).toBe("msg-10");
+    expect(legacyUnseeded.recovered).toBe(false);
+    expect(legacyUnseeded.diagnosticEntry).toBeNull();
+    expect(Object.keys(legacyUnseeded.state).sort()).toEqual([
+      "ordersBaselineSeeded",
+      "seenOrders",
+      "seenSameDayOrders",
+    ]);
 
-    const domFallbackPoll = evaluateChatObservation(
-      afterAlert.nextState,
-      makeChat(1, 105_000, { detectionSource: "dom-fallback" }),
-      config30,
-      105_000,
+    const negZeroResult = evaluateOrdersBatch(
+      createEmptyDedupState(),
+      [makeOrder("261127NEGZERO", 0)],
+      -0,
     );
-    expect(domFallbackPoll.event).toBeNull();
-    expect(domFallbackPoll.nextState.lastChatMessageId).toBe("msg-10");
-
-    const dropInCooldown = evaluateChatObservation(
-      domFallbackPoll.nextState,
-      makeChat(0, 110_000),
-      config30,
-      110_000,
-    );
-    expect(dropInCooldown.event).toBeNull();
-    expect(dropInCooldown.suppressedByCooldown).toBe(false);
-    expect(dropInCooldown.nextState.baselineUnreadCount).toBe(0);
-
-    const riseInCooldown = evaluateChatObservation(
-      dropInCooldown.nextState,
-      makeChat(1, 120_000),
-      config30,
-      120_000,
-    );
-    expect(riseInCooldown.event).toBeNull();
-    expect(riseInCooldown.suppressedByCooldown).toBe(true);
-    expect(riseInCooldown.nextState.baselineUnreadCount).toBe(1);
-
-    const resumed = resetSessionBaseline(riseInCooldown.nextState);
-    expect(resumed.ordersBaselineSeeded).toBe(false);
-    expect(resumed.baselineUnreadCount).toBeNull();
-    expect(resumed.lastChatMessageId).toBeNull();
-    expect(resumed.lastChatAlertAtMs).toBe(100_000);
-    expect(resumed.seenOrders).toEqual([{ orderSn: "261127KEEP01", recordedAtMs: 100_000 }]);
-
-    const chatResumeSeed = evaluateChatObservation(resumed, makeChat(4, 125_000), config30, 125_000);
-    expect(chatResumeSeed.seededBaseline).toBe(true);
-    expect(chatResumeSeed.event).toBeNull();
-
-    const chatAfterCooldown = evaluateChatObservation(
-      chatResumeSeed.nextState,
-      makeChat(5, 135_000),
-      config30,
-      135_000,
-    );
-    expect(chatAfterCooldown.event?.unreadDelta).toBe(1);
-    expect(chatAfterCooldown.event?.unreadCount).toBe(5);
+    expect(Object.is(negZeroResult.nextState.seenOrders[0]?.recordedAtMs, 0)).toBe(true);
   });
 });

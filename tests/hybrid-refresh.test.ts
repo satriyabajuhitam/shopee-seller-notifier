@@ -317,34 +317,22 @@ function createFakeContentEnvironment(pageUrl: string) {
 }
 
 describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Refresh", () => {
-  it("[HYB-01] clones MAIN-world fetch and XHR HTTP 200 responses without consuming page streams and forwards valid protocol-tagged envelopes through the ISOLATED bridge", async () => {
+  it("[HYB-01] keeps globalThis.fetch native/unwrapped while passively capturing MAIN-world XHR responses (200, 401, 403) and forwarding valid protocol-tagged envelopes through the ISOLATED bridge", async () => {
     const env = createFakeContentEnvironment(
       "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
     );
 
-    const fetchResponsePayload = {
+    const xhrResponsePayload = {
       code: 0,
       data: {
         orders: [{ order_sn: "261127D3T4TA0C", shipping_carrier: "GoSend Instant" }],
       },
     };
-    const xhrResponsePayload = {
-      code: 0,
-      data: {
-        conversations: [{ conversation_id: "conv-1", unread_count: 2 }],
-      },
-    };
+    const unauthorizedPayload = { error: "unauthorized" };
+    const forbiddenPayload = { error: "forbidden" };
 
-    const originalFetchResponse = new Response(JSON.stringify(fetchResponsePayload), {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    });
-
-    const fetchTarget: {
-      fetchImpl: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
-    } = {
-      fetchImpl: async () => originalFetchResponse,
-    };
+    let nextStatus = 200;
+    let nextBody: unknown = xhrResponsePayload;
 
     class FakeXmlHttpRequest {
       public status = 0;
@@ -372,14 +360,17 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
       }
 
       send(): void {
-        this.status = 200;
-        this.responseText = JSON.stringify(xhrResponsePayload);
+        this.status = nextStatus;
+        this.responseText =
+          typeof nextBody === "string" ? nextBody : JSON.stringify(nextBody);
         this.response = this.responseText;
         for (const cb of this.listeners.get("load") ?? []) {
           cb();
         }
       }
     }
+
+    const nativeFetchBefore = globalThis.fetch;
 
     const bridgeHandle = installIsolatedBridge({
       windowTarget: env.fakeWindow,
@@ -390,30 +381,42 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
 
     const interceptorHandle = installMainInterceptor({
       windowTarget: env.fakeWindow,
-      getFetch: () => fetchTarget.fetchImpl,
-      setFetch: (next) => {
-        fetchTarget.fetchImpl = next;
-      },
       xhrPrototype: FakeXmlHttpRequest.prototype,
       nowMs: () => 1_732_680_000_000,
     });
 
-    const pageResponse = await fetchTarget.fetchImpl(
-      "https://seller.shopee.co.id/api/v3/order/get_order_list",
-    );
-    expect(pageResponse.bodyUsed).toBe(false);
-    const pageBody = await pageResponse.json();
-    expect(pageBody).toEqual(fetchResponsePayload);
+    expect(globalThis.fetch).toBe(nativeFetchBefore);
 
-    // Allow cloned response microtask to postMessage
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    // 200 Orders XHR
+    nextStatus = 200;
+    nextBody = xhrResponsePayload;
+    const xhr200 = new FakeXmlHttpRequest();
+    xhr200.open("GET", "https://seller.shopee.co.id/api/v3/order/get_order_list");
+    xhr200.send();
+    expect(JSON.parse(xhr200.responseText)).toEqual(xhrResponsePayload);
 
-    const xhr = new FakeXmlHttpRequest();
-    xhr.open("GET", "https://seller.shopee.co.id/webchat/api/v1.2/conversations");
-    xhr.send();
-    expect(JSON.parse(xhr.responseText)).toEqual(xhrResponsePayload);
+    // 401 session-expired XHR
+    nextStatus = 401;
+    nextBody = unauthorizedPayload;
+    const xhr401 = new FakeXmlHttpRequest();
+    xhr401.open("GET", "/api/v3/order/get_order_list");
+    xhr401.send();
 
-    expect(env.postedMessages).toHaveLength(2);
+    // 403 forbidden XHR
+    nextStatus = 403;
+    nextBody = forbiddenPayload;
+    const xhr403 = new FakeXmlHttpRequest();
+    xhr403.open("GET", "/api/v3/order/get_order_list");
+    xhr403.send();
+
+    // Static asset XHR should be ignored
+    nextStatus = 200;
+    nextBody = "console.log('asset');";
+    const xhrAsset = new FakeXmlHttpRequest();
+    xhrAsset.open("GET", "https://seller.shopee.co.id/assets/vendor.js?v=1");
+    xhrAsset.send();
+
+    expect(env.postedMessages).toHaveLength(3);
     expect(env.postedMessages[0]).toEqual({
       targetOrigin: "https://seller.shopee.co.id",
       data: {
@@ -426,28 +429,36 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
           pageUrl: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
           status: 200,
           detectedAtMs: 1_732_680_000_000,
-          body: fetchResponsePayload,
+          body: xhrResponsePayload,
         },
       },
     });
-    expect(env.postedMessages[1]).toEqual({
+    expect(env.postedMessages[1]).toMatchObject({
       targetOrigin: "https://seller.shopee.co.id",
       data: {
         source: BRIDGE_PROTOCOL_SOURCE,
         protocolVersion: BRIDGE_PROTOCOL_VERSION,
         kind: "network-intercept",
         payload: {
-          url: "https://seller.shopee.co.id/webchat/api/v1.2/conversations",
-          requestUrl: "https://seller.shopee.co.id/webchat/api/v1.2/conversations",
-          pageUrl: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
-          status: 200,
-          detectedAtMs: 1_732_680_000_000,
-          body: xhrResponsePayload,
+          status: 401,
+          body: unauthorizedPayload,
+        },
+      },
+    });
+    expect(env.postedMessages[2]).toMatchObject({
+      targetOrigin: "https://seller.shopee.co.id",
+      data: {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        kind: "network-intercept",
+        payload: {
+          status: 403,
+          body: forbiddenPayload,
         },
       },
     });
 
-    expect(env.runtimeMessages).toHaveLength(2);
+    expect(env.runtimeMessages).toHaveLength(3);
     expect(env.runtimeMessages[0]).toEqual({
       source: "shopee-seller-notifier",
       protocolVersion: 1,
@@ -459,11 +470,21 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
         regionId: "seller.shopee.co.id",
         status: 200,
         detectedAtMs: 1_732_680_000_000,
-        body: fetchResponsePayload,
+        body: xhrResponsePayload,
       },
     });
 
     interceptorHandle.uninstall();
+    expect(globalThis.fetch).toBe(nativeFetchBefore);
+
+    // After uninstall, XHR sends no longer forward envelopes
+    nextStatus = 200;
+    nextBody = xhrResponsePayload;
+    const xhrAfterUninstall = new FakeXmlHttpRequest();
+    xhrAfterUninstall.open("GET", "https://seller.shopee.co.id/api/v3/order/get_order_list");
+    xhrAfterUninstall.send();
+    expect(env.postedMessages).toHaveLength(3);
+
     bridgeHandle.destroy();
   });
 
@@ -698,7 +719,6 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
 
     expect(evaluation.protectedTabIds).toEqual([101, 102]);
     expect(evaluation.trackedOrdersTabIds).toEqual([101]);
-    expect(evaluation.trackedWebchatTabIds).toEqual([102]);
     expect(evaluation.scheduledTargetTabId).toBe(101);
     expect(evaluation.missingOrdersTabWarning).toBe(false);
 
@@ -715,7 +735,6 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
       fakeStorage.store.get(STORAGE_KEYS.healthStatus),
     );
     expect(storedHealth.ordersTabOpen).toBe(true);
-    expect(storedHealth.webchatTabOpen).toBe(true);
     expect(storedHealth.monitoringEnabled).toBe(true);
   });
 
@@ -843,7 +862,6 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
 
     expect(fakeChrome.createCalls).toHaveLength(0);
     expect(evaluation.ordersTabOpen).toBe(false);
-    expect(evaluation.webchatTabOpen).toBe(true);
     expect(evaluation.missingOrdersTabWarning).toBe(true);
     expect(evaluation.quickOpenOrdersUrl).toBe(
       "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
@@ -860,7 +878,6 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
     );
     expect(storedHealth.monitoringEnabled).toBe(true);
     expect(storedHealth.ordersTabOpen).toBe(false);
-    expect(storedHealth.webchatTabOpen).toBe(true);
 
     // Also evaluate via registerAndSchedule tick: still never calls chrome.tabs.create
     const tickEvaluation = await coordinator.registerAndSchedule();
@@ -937,34 +954,10 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
     expect(await fakeAlarms.api.getAll()).toHaveLength(0);
   });
 
-  it("handles Request/URL fetch inputs, unread ReadableStream bodies, non-JSON responses, XHR responseTypes (json/arraybuffer), and postMessage failures without disrupting page callers", async () => {
+  it("leaves globalThis.fetch untouched across install/uninstall while handling XHR responseTypes (text, json, arraybuffer), non-JSON responses, static asset exclusion, and postMessage failures without disrupting page callers", () => {
     const env = createFakeContentEnvironment(
       "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
     );
-
-    const streamPayload = { code: 0, data: { orders: [{ order_sn: "STREAM01" }] } };
-    const streamBody = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(new TextEncoder().encode(JSON.stringify(streamPayload)));
-        controller.close();
-      },
-    });
-
-    let fetchCount = 0;
-    const fetchTarget: {
-      fetchImpl: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
-    } = {
-      fetchImpl: async () => {
-        fetchCount += 1;
-        if (fetchCount === 1) {
-          return new Response(streamBody, {
-            status: 200,
-            headers: { "content-type": "application/json" },
-          });
-        }
-        return new Response("<html>not json</html>", { status: 200 });
-      },
-    };
 
     class RichFakeXhr {
       public status = 0;
@@ -1001,6 +994,8 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
           this.response = { ok: true, source: "json-xhr" };
         } else if (this.responseType === "arraybuffer") {
           this.response = new ArrayBuffer(4);
+        } else if (this.responseURL.includes("plain-text")) {
+          this.response = "<html>not json</html>";
         } else {
           this.response = "{broken-json";
         }
@@ -1036,6 +1031,8 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
       },
     };
 
+    const nativeFetchBefore = globalThis.fetch;
+
     const bridge = installIsolatedBridge({
       windowTarget: throwingWindow,
       documentTarget: env.fakeDocument,
@@ -1044,27 +1041,11 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
     });
     const interceptor = installMainInterceptor({
       windowTarget: throwingWindow,
-      getFetch: () => fetchTarget.fetchImpl,
-      setFetch: (next) => {
-        fetchTarget.fetchImpl = next;
-      },
       xhrPrototype: RichFakeXhr.prototype,
       nowMs: () => BASE_NOW_MS,
     });
 
-    // Request object + unread ReadableStream
-    const req = new Request("https://seller.shopee.co.id/api/v3/order/get_order_list");
-    const res1 = await fetchTarget.fetchImpl(req);
-    expect(res1.bodyUsed).toBe(false);
-    expect(res1.body).not.toBeNull();
-    expect(await res1.json()).toEqual(streamPayload);
-
-    // URL object + non-JSON text + throwing postMessage
-    const urlObj = new URL("https://seller.shopee.co.id/api/v3/throw-post");
-    const res2 = await fetchTarget.fetchImpl(urlObj);
-    expect(await res2.text()).toBe("<html>not json</html>");
-
-    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(globalThis.fetch).toBe(nativeFetchBefore);
 
     // XHR responseType="json" preserves onload/onreadystatechange
     let pageOnLoadCalled = false;
@@ -1088,33 +1069,67 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
     xhrBinary.open("GET", "/api/v3/order/binary");
     expect(() => xhrBinary.send()).not.toThrow();
 
-    // XHR responseType="text" with invalid JSON must not throw
+    // XHR responseType="text" with invalid JSON must not throw and falls back to raw string
     const xhrBadJson = new RichFakeXhr();
     xhrBadJson.responseType = "text";
     xhrBadJson.open("GET", "/api/v3/order/text");
     expect(() => xhrBadJson.send()).not.toThrow();
 
-    expect(env.runtimeMessages.length).toBeGreaterThanOrEqual(3);
+    // XHR non-JSON text + throwing postMessage must not throw
+    const xhrThrowingPost = new RichFakeXhr();
+    xhrThrowingPost.responseType = "";
+    xhrThrowingPost.open("GET", "https://seller.shopee.co.id/api/v3/throw-post?plain-text=1");
+    expect(() => xhrThrowingPost.send()).not.toThrow();
+
+    // Static asset XHR is excluded
+    const xhrStaticAsset = new RichFakeXhr();
+    xhrStaticAsset.responseType = "text";
+    xhrStaticAsset.open("GET", "https://seller.shopee.co.id/static/bundle.css");
+    xhrStaticAsset.send();
+
+    expect(env.runtimeMessages).toHaveLength(3);
+    expect(env.runtimeMessages[0]).toMatchObject({
+      type: "intercepted-payload",
+      payload: {
+        url: "https://seller.shopee.co.id/api/v3/order/detail",
+        body: { ok: true, source: "json-xhr" },
+      },
+    });
+    expect(env.runtimeMessages[1]).toMatchObject({
+      type: "intercepted-payload",
+      payload: {
+        url: "https://seller.shopee.co.id/api/v3/order/binary",
+        body: undefined,
+      },
+    });
+    expect(env.runtimeMessages[2]).toMatchObject({
+      type: "intercepted-payload",
+      payload: {
+        url: "https://seller.shopee.co.id/api/v3/order/text",
+        body: "{broken-json",
+      },
+    });
 
     interceptor.uninstall();
+    expect(globalThis.fetch).toBe(nativeFetchBefore);
     bridge.destroy();
   });
 
   it("attaches DOM MutationObserver after DOMContentLoaded at document_start and throttles Idle Guard interaction forwarding", () => {
     let currentNowMs = BASE_NOW_MS;
     const env = createFakeContentEnvironment(
-      "https://seller.shopee.co.id/webchat/conversations",
+      "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
     );
     let observedTarget: unknown = null;
     let triggerMutation: (() => void) | null = null;
-    const unreadBadge = { textContent: "4" };
+    const instantBanner = { textContent: "Pesanan Instant perlu diproses" };
 
     const docWithDeferredBody = {
       ...env.fakeDocument,
       body: null as unknown,
       querySelector(selector: string) {
-        if (selector.includes("chat-unread")) {
-          return unreadBadge;
+        if (selector.includes("instant-banner")) {
+          return instantBanner;
         }
         return null;
       },
@@ -1147,7 +1162,7 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
     expect(env.runtimeMessages).toHaveLength(1);
     expect(env.runtimeMessages[0]).toMatchObject({
       type: "dom-fallback",
-      payload: { chatUnreadCount: 4 },
+      payload: { bannerText: "Pesanan Instant perlu diproses" },
     });
     expect(triggerMutation).not.toBeNull();
 
@@ -1295,5 +1310,661 @@ describe("Hybrid Content Bridge, Monitored Tab Protection & Idle-Guarded Auto-Re
         },
       ],
     });
+
+    const fallbackRowsDoc = {
+      addEventListener() {},
+      removeEventListener() {},
+      querySelector(selector: string) {
+        if (selector.includes("aria-selected='true'")) {
+          return { textContent: "Perlu Dikirim (9)" };
+        }
+        return null;
+      },
+      querySelectorAll(selector: string) {
+        if (selector === "[role='row']") {
+          return [
+            {
+              textContent: "No. Pesanan 261127E6GKMQJBInstantSPX InstantPickup",
+              innerText: "No. Pesanan 261127E6GKMQJB\nInstant\nSPX Instant\nPickup",
+            },
+          ];
+        }
+        return [];
+      },
+    };
+    const fallbackSnapshot = collectDomFallbackSnapshot(
+      fallbackRowsDoc,
+      pageUrl,
+      BASE_NOW_MS,
+    );
+    expect(fallbackSnapshot).toEqual({
+      url: pageUrl,
+      pageUrl,
+      detectedAtMs: BASE_NOW_MS,
+      activeTab: "Perlu Dikirim (9)",
+      rows: [
+        {
+          text: "No. Pesanan 261127E6GKMQJB\nInstant\nSPX Instant\nPickup",
+        },
+      ],
+    });
+  });
+
+  it("[HYB-04] runs auto-refresh when at least one tier is enabled and active, pauses with boundary wakeup when both are off-schedule, and schedules zero wakeup alarms when both tiers are disabled", async () => {
+    function localTimeMs(day: number, hour: number, minute: number): number {
+      return new Date(2026, 10, day, hour, minute, 0, 0).getTime();
+    }
+
+    let currentNowMs = localTimeMs(27, 10, 0);
+    const initialConfig = makeMonitoringConfig({
+      instantOrderEnabled: true,
+      instantScheduleEnabled: true,
+      instantScheduleStartTime: "08:00",
+      instantScheduleEndTime: "17:00",
+      sameDayEnabled: true,
+      sameDayScheduleEnabled: true,
+      sameDayStartTime: "13:30",
+      sameDayEndTime: "14:00",
+      refreshIntervalSeconds: 60,
+    });
+    const fakeStorage = createFakeStorageArea({
+      [STORAGE_KEYS.config]: initialConfig,
+      [STORAGE_KEYS.healthStatus]: {
+        monitoringEnabled: true,
+        ordersTabOpen: true,
+        sessionState: "authenticated",
+        lastCheckAtMs: null,
+        lastRefreshDeferredByIdleGuard: false,
+        telegram: {
+          status: "unconfigured",
+          lastAttemptAtMs: null,
+          lastSuccessAtMs: null,
+          lastErrorMessage: null,
+        },
+      },
+    });
+    const fakeAlarms = createFakeAlarmsApi(() => currentNowMs);
+    const fakeChrome = createFakeChromeTabsHarness({
+      initialTabs: [
+        {
+          id: 12,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          windowId: 1,
+          active: false,
+          autoDiscardable: true,
+        },
+      ],
+    });
+
+    const coordinator = createTabRefreshCoordinator({
+      storage: createChromeLocalStorageAdapter(fakeStorage.area),
+      tabs: createChromeTabsAdapter({
+        tabs: fakeChrome.tabsApi,
+        windows: fakeChrome.windowsApi,
+      }),
+      alarms: createAlarmsAdapter(fakeAlarms.api),
+      badge: createChromeActionBadgeAdapter(fakeChrome.actionApi),
+      nowMs: () => currentNowMs,
+      random: () => 0.5,
+    });
+
+    // 1. At 10:00 (Instant active, Same Day inactive) -> jittered refresh active
+    const evalAt1000 = await coordinator.registerAndSchedule();
+    expect(evalAt1000.anyTierActive).toBe(true);
+    expect(evalAt1000.scheduledAlarmName).toBe("orders-refresh:12");
+    expect(evalAt1000.scheduledBoundaryAlarmName).toBeNull();
+    const alarmsAt1000 = await fakeAlarms.api.getAll();
+    expect(alarmsAt1000.map((a) => a.name)).toEqual(["orders-refresh:12"]);
+    expect(evalAt1000.healthStatus.tierSchedules.instant.mode).toBe("in-window");
+    expect(evalAt1000.healthStatus.tierSchedules.instant.active).toBe(true);
+    expect(evalAt1000.healthStatus.tierSchedules.sameDay.mode).toBe("outside-window");
+    expect(evalAt1000.healthStatus.tierSchedules.sameDay.active).toBe(false);
+
+    // 2. At 17:30 (both tiers outside schedule) -> refresh cleared, boundary alarm for 08:00 tomorrow
+    currentNowMs = localTimeMs(27, 17, 30);
+    const evalAt1730 = await coordinator.registerAndSchedule();
+    expect(evalAt1730.anyTierActive).toBe(false);
+    expect(evalAt1730.scheduledAlarmName).toBeNull();
+    expect(evalAt1730.scheduledTargetTabId).toBeNull();
+    expect(evalAt1730.nextBoundaryWakeupAtMs).toBe(localTimeMs(28, 8, 0));
+    const alarmsAt1730 = await fakeAlarms.api.getAll();
+    expect(alarmsAt1730).toHaveLength(1);
+    expect(alarmsAt1730[0]?.name).not.toBe("orders-refresh:12");
+    expect(alarmsAt1730[0]?.scheduledTime).toBe(localTimeMs(28, 8, 0));
+    expect(evalAt1730.healthStatus.tierSchedules.instant.active).toBe(false);
+    expect(evalAt1730.healthStatus.tierSchedules.sameDay.active).toBe(false);
+
+    // 3. instantOrderEnabled: false during 13:35 (Same Day active only) -> jittered refresh active
+    currentNowMs = localTimeMs(27, 13, 35);
+    await fakeStorage.area.set({
+      [STORAGE_KEYS.config]: {
+        ...initialConfig,
+        instantOrderEnabled: false,
+      },
+    });
+    const evalAt1335 = await coordinator.registerAndSchedule();
+    expect(evalAt1335.anyTierActive).toBe(true);
+    expect(evalAt1335.scheduledAlarmName).toBe("orders-refresh:12");
+    expect(evalAt1335.scheduledBoundaryAlarmName).toBeNull();
+    const alarmsAt1335 = await fakeAlarms.api.getAll();
+    expect(alarmsAt1335.map((a) => a.name)).toEqual(["orders-refresh:12"]);
+    expect(evalAt1335.healthStatus.tierSchedules.instant.mode).toBe("disabled");
+    expect(evalAt1335.healthStatus.tierSchedules.sameDay.mode).toBe("in-window");
+    expect(evalAt1335.healthStatus.tierSchedules.sameDay.active).toBe(true);
+
+    // 4. Both instantOrderEnabled: false and sameDayEnabled: false -> refresh cleared, zero wakeup alarms
+    await fakeStorage.area.set({
+      [STORAGE_KEYS.config]: {
+        ...initialConfig,
+        instantOrderEnabled: false,
+        sameDayEnabled: false,
+      },
+    });
+    const evalBothDisabled = await coordinator.registerAndSchedule();
+    expect(evalBothDisabled.anyTierActive).toBe(false);
+    expect(evalBothDisabled.scheduledAlarmName).toBeNull();
+    expect(evalBothDisabled.scheduledBoundaryAlarmName).toBeNull();
+    expect(evalBothDisabled.nextBoundaryWakeupAtMs).toBeNull();
+    expect(await fakeAlarms.api.getAll()).toHaveLength(0);
+    expect(evalBothDisabled.healthStatus.tierSchedules.instant.mode).toBe("disabled");
+    expect(evalBothDisabled.healthStatus.tierSchedules.sameDay.mode).toBe("disabled");
+
+    // 5. Same Day 24/7 default (sameDayScheduleEnabled: false) keeps auto-refresh active outside 13:30-14:00 even when Instant is outside-window
+    currentNowMs = localTimeMs(27, 17, 30);
+    await fakeStorage.area.set({
+      [STORAGE_KEYS.config]: {
+        ...initialConfig,
+        sameDayEnabled: true,
+        sameDayScheduleEnabled: false,
+      },
+    });
+    const evalSameDayAlwaysOn = await coordinator.registerAndSchedule();
+    expect(evalSameDayAlwaysOn.anyTierActive).toBe(true);
+    expect(evalSameDayAlwaysOn.scheduledAlarmName).toBe("orders-refresh:12");
+    expect(evalSameDayAlwaysOn.scheduledBoundaryAlarmName).toBeNull();
+    expect(evalSameDayAlwaysOn.healthStatus.tierSchedules.instant.active).toBe(false);
+    expect(evalSameDayAlwaysOn.healthStatus.tierSchedules.sameDay.mode).toBe("always-on");
+    expect(evalSameDayAlwaysOn.healthStatus.tierSchedules.sameDay.active).toBe(true);
+  });
+
+  it("[HYB-05] wakes promptly via schedule-boundary alarm when Same Day Window opens, reloads tab immediately, and schedules jittered refresh cycle", async () => {
+    function localTimeMs(day: number, hour: number, minute: number): number {
+      return new Date(2026, 10, day, hour, minute, 0, 0).getTime();
+    }
+
+    let currentNowMs = localTimeMs(27, 13, 0);
+    const fakeStorage = createFakeStorageArea({
+      [STORAGE_KEYS.config]: makeMonitoringConfig({
+        instantOrderEnabled: false,
+        sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
+        sameDayStartTime: "13:30",
+        sameDayEndTime: "14:00",
+        refreshIntervalSeconds: 60,
+      }),
+      [STORAGE_KEYS.healthStatus]: {
+        monitoringEnabled: true,
+        ordersTabOpen: true,
+        sessionState: "authenticated",
+        lastCheckAtMs: null,
+        lastRefreshDeferredByIdleGuard: false,
+        telegram: {
+          status: "unconfigured",
+          lastAttemptAtMs: null,
+          lastSuccessAtMs: null,
+          lastErrorMessage: null,
+        },
+      },
+    });
+    const fakeAlarms = createFakeAlarmsApi(() => currentNowMs);
+    const fakeChrome = createFakeChromeTabsHarness({
+      initialTabs: [
+        {
+          id: 12,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          windowId: 1,
+          active: false,
+          autoDiscardable: true,
+        },
+      ],
+    });
+
+    const coordinator = createTabRefreshCoordinator({
+      storage: createChromeLocalStorageAdapter(fakeStorage.area),
+      tabs: createChromeTabsAdapter({
+        tabs: fakeChrome.tabsApi,
+        windows: fakeChrome.windowsApi,
+      }),
+      alarms: createAlarmsAdapter(fakeAlarms.api),
+      badge: createChromeActionBadgeAdapter(fakeChrome.actionApi),
+      nowMs: () => currentNowMs,
+      random: () => 0.5,
+    });
+
+    const pausedEval = await coordinator.registerAndSchedule();
+    expect(pausedEval.scheduledAlarmName).toBeNull();
+    expect(pausedEval.scheduledBoundaryAlarmName).not.toBeNull();
+    const boundaryAlarmName = pausedEval.scheduledBoundaryAlarmName ?? "";
+    expect(pausedEval.nextBoundaryWakeupAtMs).toBe(localTimeMs(27, 13, 30));
+
+    // Boundary alarm fires at 13:30 -> immediate reload + schedule jittered refresh
+    currentNowMs = localTimeMs(27, 13, 30);
+    const wakeupResult = await coordinator.handleAlarm(boundaryAlarmName);
+    expect(wakeupResult.outcome).toBe("reloaded");
+    if (wakeupResult.outcome === "reloaded") {
+      expect(wakeupResult.tabId).toBe(12);
+      expect(wakeupResult.evaluation.scheduledAlarmName).toBe("orders-refresh:12");
+      expect(wakeupResult.evaluation.scheduledBoundaryAlarmName).toBeNull();
+      expect(wakeupResult.evaluation.healthStatus.tierSchedules.sameDay.active).toBe(true);
+    }
+    expect(fakeChrome.reloadCalls).toEqual([12]);
+    const activeAlarms = await fakeAlarms.api.getAll();
+    expect(activeAlarms.map((a) => a.name)).toEqual(["orders-refresh:12"]);
+    expect(activeAlarms[0]?.scheduledTime).toBe(currentNowMs + 60_000);
+
+    // When 14:00 arrives and the tab refresh alarm fires outside window, pause cleanly and set next day 13:30 wakeup
+    currentNowMs = localTimeMs(27, 14, 0);
+    const endWindowResult = await coordinator.handleAlarm("orders-refresh:12");
+    expect(endWindowResult.outcome).toBe("paused-outside-schedule");
+    expect(fakeChrome.reloadCalls).toEqual([12]);
+    const postWindowAlarms = await fakeAlarms.api.getAll();
+    expect(postWindowAlarms).toHaveLength(1);
+    expect(postWindowAlarms[0]?.name).toBe(boundaryAlarmName);
+    expect(postWindowAlarms[0]?.scheduledTime).toBe(localTimeMs(28, 13, 30));
+  });
+
+  it("[EDGE-HYB-03] defers schedule-boundary wakeup reload under Idle Guard when seller interacted with active Orders tab 10s ago", async () => {
+    function localTimeMs(day: number, hour: number, minute: number, second = 0): number {
+      return new Date(2026, 10, day, hour, minute, second, 0).getTime();
+    }
+
+    let currentNowMs = localTimeMs(27, 13, 0, 0);
+    const fakeStorage = createFakeStorageArea({
+      [STORAGE_KEYS.config]: makeMonitoringConfig({
+        instantOrderEnabled: false,
+        sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
+        sameDayStartTime: "13:30",
+        sameDayEndTime: "14:00",
+        idleGuardSeconds: 30,
+        refreshIntervalSeconds: 60,
+      }),
+      [STORAGE_KEYS.healthStatus]: {
+        monitoringEnabled: true,
+        ordersTabOpen: true,
+        sessionState: "authenticated",
+        lastCheckAtMs: null,
+        lastRefreshDeferredByIdleGuard: false,
+        telegram: {
+          status: "unconfigured",
+          lastAttemptAtMs: null,
+          lastSuccessAtMs: null,
+          lastErrorMessage: null,
+        },
+      },
+    });
+    const fakeAlarms = createFakeAlarmsApi(() => currentNowMs);
+    const fakeChrome = createFakeChromeTabsHarness({
+      initialTabs: [
+        {
+          id: 12,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          windowId: 1,
+          active: true,
+          autoDiscardable: true,
+        },
+      ],
+      initialWindows: [{ id: 1, focused: true }],
+    });
+
+    const coordinator = createTabRefreshCoordinator({
+      storage: createChromeLocalStorageAdapter(fakeStorage.area),
+      tabs: createChromeTabsAdapter({
+        tabs: fakeChrome.tabsApi,
+        windows: fakeChrome.windowsApi,
+      }),
+      alarms: createAlarmsAdapter(fakeAlarms.api),
+      badge: createChromeActionBadgeAdapter(fakeChrome.actionApi),
+      nowMs: () => currentNowMs,
+      random: () => 0.5,
+    });
+
+    const pausedEval = await coordinator.registerAndSchedule();
+    const boundaryAlarmName = pausedEval.scheduledBoundaryAlarmName ?? "";
+    expect(boundaryAlarmName).not.toBe("");
+
+    // Seller interacts 10s before 13:30 boundary
+    coordinator.recordUserInteraction(12, localTimeMs(27, 13, 29, 50));
+
+    // Boundary alarm fires at 13:30:00 -> deferred for remaining 20s
+    currentNowMs = localTimeMs(27, 13, 30, 0);
+    const deferredResult = await coordinator.handleAlarm(boundaryAlarmName);
+    expect(deferredResult.outcome).toBe("deferred-idle-guard");
+    if (deferredResult.outcome === "deferred-idle-guard") {
+      expect(deferredResult.tabId).toBe(12);
+      expect(deferredResult.remainingIdleGuardMs).toBe(20_000);
+      expect(deferredResult.nextCheckAtMs).toBe(currentNowMs + 20_000);
+      expect(deferredResult.evaluation.healthStatus.lastRefreshDeferredByIdleGuard).toBe(true);
+    }
+    expect(fakeChrome.reloadCalls).toHaveLength(0);
+
+    const deferredHealth = HealthStatusSchema.parse(
+      fakeStorage.store.get(STORAGE_KEYS.healthStatus),
+    );
+    expect(deferredHealth.lastRefreshDeferredByIdleGuard).toBe(true);
+
+    const deferredAlarm = await fakeAlarms.api.get("orders-refresh:12");
+    expect(deferredAlarm?.scheduledTime).toBe(currentNowMs + 20_000);
+
+    // 20s later, deferred refresh fires and reloads cleanly, clearing Idle Guard deferral flag
+    currentNowMs += 20_000;
+    const reloadedResult = await coordinator.handleAlarm("orders-refresh:12");
+    expect(reloadedResult.outcome).toBe("reloaded");
+    expect(fakeChrome.reloadCalls).toEqual([12]);
+    const postReloadHealth = HealthStatusSchema.parse(
+      fakeStorage.store.get(STORAGE_KEYS.healthStatus),
+    );
+    expect(postReloadHealth.lastRefreshDeferredByIdleGuard).toBe(false);
+  });
+
+  it("preserves pending transition alarms when evaluateHealth() runs across schedule boundaries and handles closed Orders tabs cleanly on boundary wakeup", async () => {
+    function localTimeMs(day: number, hour: number, minute: number, second = 0): number {
+      return new Date(2026, 10, day, hour, minute, second, 0).getTime();
+    }
+
+    // Subcase A: evaluateHealth() right at window open (13:30:02) before boundary alarm fires
+    // must NOT delete the pending boundary alarm, and evaluateHealth() right after window end
+    // (14:00:05) must NOT delete the pending refresh alarm before it transitions to boundary wakeup.
+    let currentNowMs = localTimeMs(27, 13, 0, 0);
+    const raceStorage = createFakeStorageArea({
+      [STORAGE_KEYS.config]: makeMonitoringConfig({
+        instantOrderEnabled: false,
+        sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
+        sameDayStartTime: "13:30",
+        sameDayEndTime: "14:00",
+        refreshIntervalSeconds: 60,
+      }),
+      [STORAGE_KEYS.healthStatus]: {
+        monitoringEnabled: true,
+        ordersTabOpen: true,
+        sessionState: "authenticated",
+        lastCheckAtMs: null,
+        lastRefreshDeferredByIdleGuard: false,
+        telegram: {
+          status: "unconfigured",
+          lastAttemptAtMs: null,
+          lastSuccessAtMs: null,
+          lastErrorMessage: null,
+        },
+      },
+    });
+    const raceAlarms = createFakeAlarmsApi(() => currentNowMs);
+    const raceChrome = createFakeChromeTabsHarness({
+      initialTabs: [
+        {
+          id: 12,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          windowId: 1,
+          active: false,
+          autoDiscardable: true,
+        },
+      ],
+    });
+    const raceCoordinator = createTabRefreshCoordinator({
+      storage: createChromeLocalStorageAdapter(raceStorage.area),
+      tabs: createChromeTabsAdapter({
+        tabs: raceChrome.tabsApi,
+        windows: raceChrome.windowsApi,
+      }),
+      alarms: createAlarmsAdapter(raceAlarms.api),
+      badge: createChromeActionBadgeAdapter(raceChrome.actionApi),
+      nowMs: () => currentNowMs,
+      random: () => 0.5,
+    });
+
+    const initialEval = await raceCoordinator.registerAndSchedule();
+    const boundaryAlarmName = initialEval.scheduledBoundaryAlarmName ?? "";
+    expect(boundaryAlarmName).not.toBe("");
+
+    // Window just opened (13:30:02) before Chrome dispatches boundary alarm -> evaluateHealth() preserves it
+    currentNowMs = localTimeMs(27, 13, 30, 2);
+    const healthAtOpen = await raceCoordinator.evaluateHealth();
+    expect(healthAtOpen.anyTierActive).toBe(true);
+    expect(healthAtOpen.scheduledBoundaryAlarmName).toBe(boundaryAlarmName);
+    expect(await raceAlarms.api.get(boundaryAlarmName)).toBeDefined();
+
+    // Boundary alarm fires -> reloads immediately and schedules 60s refresh
+    const openWakeup = await raceCoordinator.handleAlarm(boundaryAlarmName);
+    expect(openWakeup.outcome).toBe("reloaded");
+    expect(raceChrome.reloadCalls).toEqual([12]);
+
+    // Advance to 13:59:30 -> reload schedules orders-refresh:12 for 14:00:30
+    currentNowMs = localTimeMs(27, 13, 59, 30);
+    const preEndReload = await raceCoordinator.handleAlarm("orders-refresh:12");
+    expect(preEndReload.outcome).toBe("reloaded");
+    expect((await raceAlarms.api.get("orders-refresh:12"))?.scheduledTime).toBe(
+      localTimeMs(27, 14, 0, 30),
+    );
+
+    // At 14:00:05 (after window close, before 14:00:30 tick), evaluateHealth() must preserve orders-refresh:12
+    currentNowMs = localTimeMs(27, 14, 0, 5);
+    const healthAtClose = await raceCoordinator.evaluateHealth();
+    expect(healthAtClose.anyTierActive).toBe(false);
+    expect(healthAtClose.scheduledAlarmName).toBe("orders-refresh:12");
+    expect(await raceAlarms.api.get("orders-refresh:12")).toBeDefined();
+
+    // At 14:00:30, orders-refresh:12 fires, skips reload, and arms tomorrow's 13:30 boundary alarm
+    currentNowMs = localTimeMs(27, 14, 0, 30);
+    const endTransition = await raceCoordinator.handleAlarm("orders-refresh:12");
+    expect(endTransition.outcome).toBe("paused-outside-schedule");
+    expect(raceChrome.reloadCalls).toEqual([12, 12]);
+    const armedBoundary = await raceAlarms.api.get(boundaryAlarmName);
+    expect(armedBoundary?.scheduledTime).toBe(localTimeMs(28, 13, 30, 0));
+
+    // Subcase B: closed Orders tab mid-reload on boundary wakeup falls back cleanly without chrome.tabs.create
+    let closedNowMs = localTimeMs(27, 13, 0, 0);
+    const closedStorage = createFakeStorageArea({
+      [STORAGE_KEYS.config]: makeMonitoringConfig({
+        instantOrderEnabled: false,
+        sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
+        sameDayStartTime: "13:30",
+        sameDayEndTime: "14:00",
+        refreshIntervalSeconds: 60,
+      }),
+    });
+    const closedAlarms = createFakeAlarmsApi(() => closedNowMs);
+    const closedChrome = createFakeChromeTabsHarness({
+      initialTabs: [
+        {
+          id: 42,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          windowId: 1,
+          active: true,
+          autoDiscardable: true,
+        },
+        {
+          id: 43,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          windowId: 1,
+          active: false,
+          autoDiscardable: true,
+        },
+      ],
+      failReloadForTabIds: [42],
+    });
+    const closedCoordinator = createTabRefreshCoordinator({
+      storage: createChromeLocalStorageAdapter(closedStorage.area),
+      tabs: createChromeTabsAdapter({
+        tabs: closedChrome.tabsApi,
+        windows: closedChrome.windowsApi,
+      }),
+      alarms: createAlarmsAdapter(closedAlarms.api),
+      badge: createChromeActionBadgeAdapter(closedChrome.actionApi),
+      nowMs: () => closedNowMs,
+      random: () => 0.5,
+    });
+
+    const closedPaused = await closedCoordinator.registerAndSchedule();
+    const closedBoundaryName = closedPaused.scheduledBoundaryAlarmName ?? "";
+    expect(closedBoundaryName).not.toBe("");
+
+    closedNowMs = localTimeMs(27, 13, 30, 0);
+    const closedFallback = await closedCoordinator.handleAlarm(closedBoundaryName);
+    expect(closedFallback.outcome).toBe("tab-closed-fallback");
+    if (closedFallback.outcome === "tab-closed-fallback") {
+      expect(closedFallback.closedTabId).toBe(42);
+      expect(closedFallback.fallbackTabId).toBe(43);
+    }
+    expect(closedChrome.createCalls).toHaveLength(0);
+    expect(await closedAlarms.api.get(closedBoundaryName)).toBeUndefined();
+    expect(await closedAlarms.api.get("orders-refresh:43")).toBeDefined();
+  });
+
+  it("[ERR-HYB-03] handles schedule-boundary alarm cleanly without reloading when monitoring was disabled or session expired before wakeup", async () => {
+    function localTimeMs(day: number, hour: number, minute: number): number {
+      return new Date(2026, 10, day, hour, minute, 0, 0).getTime();
+    }
+
+    // Subcase A: monitoringEnabled toggled to false before 13:30 wakeup
+    let currentNowMs = localTimeMs(27, 13, 0);
+    const disabledStorage = createFakeStorageArea({
+      [STORAGE_KEYS.config]: makeMonitoringConfig({
+        instantOrderEnabled: false,
+        sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
+        sameDayStartTime: "13:30",
+        sameDayEndTime: "14:00",
+      }),
+      [STORAGE_KEYS.healthStatus]: {
+        monitoringEnabled: true,
+        ordersTabOpen: true,
+        sessionState: "authenticated",
+        lastCheckAtMs: null,
+        lastRefreshDeferredByIdleGuard: false,
+        telegram: {
+          status: "unconfigured",
+          lastAttemptAtMs: null,
+          lastSuccessAtMs: null,
+          lastErrorMessage: null,
+        },
+      },
+    });
+    const disabledAlarms = createFakeAlarmsApi(() => currentNowMs);
+    const disabledChrome = createFakeChromeTabsHarness({
+      initialTabs: [
+        {
+          id: 12,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          windowId: 1,
+          active: false,
+          autoDiscardable: true,
+        },
+      ],
+    });
+    const disabledCoordinator = createTabRefreshCoordinator({
+      storage: createChromeLocalStorageAdapter(disabledStorage.area),
+      tabs: createChromeTabsAdapter({
+        tabs: disabledChrome.tabsApi,
+        windows: disabledChrome.windowsApi,
+      }),
+      alarms: createAlarmsAdapter(disabledAlarms.api),
+      badge: createChromeActionBadgeAdapter(disabledChrome.actionApi),
+      nowMs: () => currentNowMs,
+    });
+
+    const initialDisabledEval = await disabledCoordinator.registerAndSchedule();
+    const boundaryAlarmName = initialDisabledEval.scheduledBoundaryAlarmName ?? "";
+    expect(boundaryAlarmName).not.toBe("");
+
+    await disabledStorage.area.set({
+      [STORAGE_KEYS.config]: makeMonitoringConfig({
+        monitoringEnabled: false,
+        instantOrderEnabled: false,
+        sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
+        sameDayStartTime: "13:30",
+        sameDayEndTime: "14:00",
+      }),
+    });
+
+    currentNowMs = localTimeMs(27, 13, 30);
+    const disabledResult = await disabledCoordinator.handleAlarm(boundaryAlarmName);
+    expect(disabledResult.outcome).toBe("monitoring-disabled");
+    expect(disabledChrome.reloadCalls).toHaveLength(0);
+    expect(await disabledAlarms.api.getAll()).toHaveLength(0);
+    const storedDisabledHealth = HealthStatusSchema.parse(
+      disabledStorage.store.get(STORAGE_KEYS.healthStatus),
+    );
+    expect(storedDisabledHealth.monitoringEnabled).toBe(false);
+
+    // Subcase B: session transitioned to expired before 13:30 wakeup
+    currentNowMs = localTimeMs(27, 13, 0);
+    const expiredStorage = createFakeStorageArea({
+      [STORAGE_KEYS.config]: makeMonitoringConfig({
+        instantOrderEnabled: false,
+        sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
+        sameDayStartTime: "13:30",
+        sameDayEndTime: "14:00",
+      }),
+      [STORAGE_KEYS.healthStatus]: {
+        monitoringEnabled: true,
+        ordersTabOpen: true,
+        sessionState: "authenticated",
+        lastCheckAtMs: null,
+        lastRefreshDeferredByIdleGuard: false,
+        telegram: {
+          status: "unconfigured",
+          lastAttemptAtMs: null,
+          lastSuccessAtMs: null,
+          lastErrorMessage: null,
+        },
+      },
+    });
+    const expiredAlarms = createFakeAlarmsApi(() => currentNowMs);
+    const expiredChrome = createFakeChromeTabsHarness({
+      initialTabs: [
+        {
+          id: 12,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          windowId: 1,
+          active: false,
+          autoDiscardable: true,
+        },
+      ],
+    });
+    const expiredCoordinator = createTabRefreshCoordinator({
+      storage: createChromeLocalStorageAdapter(expiredStorage.area),
+      tabs: createChromeTabsAdapter({
+        tabs: expiredChrome.tabsApi,
+        windows: expiredChrome.windowsApi,
+      }),
+      alarms: createAlarmsAdapter(expiredAlarms.api),
+      badge: createChromeActionBadgeAdapter(expiredChrome.actionApi),
+      nowMs: () => currentNowMs,
+    });
+
+    const initialExpiredEval = await expiredCoordinator.registerAndSchedule();
+    const expiredBoundaryName = initialExpiredEval.scheduledBoundaryAlarmName ?? "";
+    expect(expiredBoundaryName).not.toBe("");
+
+    await expiredCoordinator.pauseForSessionExpired();
+    // Simulate a leftover boundary alarm still firing at 13:30
+    await expiredAlarms.api.create(expiredBoundaryName, {
+      when: localTimeMs(27, 13, 30),
+    });
+
+    currentNowMs = localTimeMs(27, 13, 30);
+    const expiredResult = await expiredCoordinator.handleAlarm(expiredBoundaryName);
+    expect(expiredResult.outcome).toBe("paused-session-expired");
+    expect(expiredChrome.reloadCalls).toHaveLength(0);
+    expect(await expiredAlarms.api.getAll()).toHaveLength(0);
+    expect(expiredChrome.getBadge().text).toBe("!");
+    const storedExpiredHealth = HealthStatusSchema.parse(
+      expiredStorage.store.get(STORAGE_KEYS.healthStatus),
+    );
+    expect(storedExpiredHealth.sessionState).toBe("expired");
   });
 });

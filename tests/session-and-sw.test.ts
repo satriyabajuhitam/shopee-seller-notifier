@@ -51,6 +51,7 @@ import {
   STORAGE_KEYS,
   type ExtensionConfig,
 } from "../src/core/contracts.js";
+import { SCHEDULE_BOUNDARY_ALARM_NAME } from "../src/background/tab-refresh-coordinator.js";
 import type { FetchLike } from "../src/core/telegram-client.js";
 
 const BASE_NOW_MS = 1_732_680_000_000;
@@ -60,6 +61,17 @@ const VALID_CHAT_ID = "987654321";
 interface FetchCallRecord {
   url: string;
   bodyText: string;
+}
+
+function localTimeMs(
+  year: number,
+  month1Based: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second = 0,
+): number {
+  return new Date(year, month1Based - 1, day, hour, minute, second, 0).getTime();
 }
 
 function makeConfig(overrides: Partial<ExtensionConfig> = {}): ExtensionConfig {
@@ -600,7 +612,6 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         [STORAGE_KEYS.healthStatus]: {
           monitoringEnabled: true,
           ordersTabOpen: true,
-          webchatTabOpen: false,
           sessionState: "authenticated",
           lastCheckAtMs: BASE_NOW_MS - 10_000,
           lastRefreshDeferredByIdleGuard: false,
@@ -725,7 +736,6 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         [STORAGE_KEYS.healthStatus]: {
           monitoringEnabled: true,
           ordersTabOpen: true,
-          webchatTabOpen: false,
           sessionState: "expired",
           lastCheckAtMs: BASE_NOW_MS - 30_000,
           lastRefreshDeferredByIdleGuard: false,
@@ -858,8 +868,8 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         protocolVersion: BRIDGE_PROTOCOL_VERSION,
         type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
         payload: {
-          url: "https://seller.shopee.co.id/webchat/api/v1/conversations",
-          pageUrl: "https://seller.shopee.co.id/webchat/conversations",
+          url: "https://seller.shopee.co.id/api/v3/product/get_list",
+          pageUrl: "https://seller.shopee.co.id/portal/product/list/all",
           status: 401,
           detectedAtMs: now,
         },
@@ -867,7 +877,7 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
       {
         tab: {
           id: 301,
-          url: "https://seller.shopee.co.id/webchat/conversations",
+          url: "https://seller.shopee.co.id/portal/product/list/all",
         },
       },
     );
@@ -980,8 +990,6 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
           telegramEnabled: false,
           instantOrderVolume: 75,
           instantOrderRepeats: 2,
-          incomingChatVolume: 55,
-          incomingChatRepeats: 1,
           idleGuardSeconds: 30,
           refreshIntervalSeconds: 60,
         }),
@@ -1021,7 +1029,7 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
     // 2. Preview Audio command plays requested cue.
     const previewRes = await env.dispatchRuntimeMessage({
       type: PREVIEW_AUDIO_MESSAGE_TYPE,
-      cue: "incoming-chat",
+      cue: "instant-order",
       volumePercent: 60,
       repeatCount: 1,
     });
@@ -1029,7 +1037,7 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
     expect(env.offscreenCommands).toHaveLength(2);
     expect(env.offscreenCommands[1]).toEqual({
       type: OFFSCREEN_AUDIO_MESSAGE_TYPE,
-      cue: "incoming-chat",
+      cue: "instant-order",
       volume: 0.6,
       repeatCount: 1,
     });
@@ -1116,7 +1124,7 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
     expect(env.getBadge().text).toBe("!");
   });
 
-  it("recovers session via any authenticated Seller Center HTTP 200 (e.g. Webchat/shop info) and routes telegram-retry alarms via alarms.onAlarm", async () => {
+  it("recovers session via any authenticated Seller Center HTTP 200 (e.g. shop info) and routes telegram-retry alarms via alarms.onAlarm", async () => {
     let telegramAttempts = 0;
     const env = createFakeChromeEnvironment({
       initialStorage: {
@@ -1124,7 +1132,6 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         [STORAGE_KEYS.healthStatus]: {
           monitoringEnabled: true,
           ordersTabOpen: true,
-          webchatTabOpen: true,
           sessionState: "authenticated",
           lastCheckAtMs: BASE_NOW_MS - 5_000,
           lastRefreshDeferredByIdleGuard: false,
@@ -1146,7 +1153,7 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         },
         {
           id: 602,
-          url: "https://seller.shopee.co.id/webchat/conversations",
+          url: "https://seller.shopee.co.id/portal/product/list/all",
           windowId: 1,
           active: true,
           autoDiscardable: false,
@@ -1175,8 +1182,8 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         protocolVersion: BRIDGE_PROTOCOL_VERSION,
         type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
         payload: {
-          url: "https://seller.shopee.co.id/webchat/api/v1/conversations",
-          pageUrl: "https://seller.shopee.co.id/webchat/conversations",
+          url: "https://seller.shopee.co.id/api/v3/product/get_list",
+          pageUrl: "https://seller.shopee.co.id/portal/product/list/all",
           status: 401,
           detectedAtMs: BASE_NOW_MS,
         },
@@ -1184,7 +1191,7 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
       {
         tab: {
           id: 602,
-          url: "https://seller.shopee.co.id/webchat/conversations",
+          url: "https://seller.shopee.co.id/portal/product/list/all",
         },
       },
     );
@@ -1202,7 +1209,7 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
     });
     expect(telegramAttempts).toBe(2);
 
-    // Generic authenticated HTTP 200 response from Webchat/Seller Center recovers session.
+    // Generic authenticated HTTP 200 response from Seller Center recovers session.
     await env.dispatchRuntimeMessage(
       {
         source: BRIDGE_PROTOCOL_SOURCE,
@@ -1210,7 +1217,7 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
         payload: {
           url: "https://seller.shopee.co.id/api/v3/shop/get_info",
-          pageUrl: "https://seller.shopee.co.id/webchat/conversations",
+          pageUrl: "https://seller.shopee.co.id/portal/product/list/all",
           status: 200,
           detectedAtMs: BASE_NOW_MS + 10_000,
           body: { code: 0, data: { shop_id: 12345 } },
@@ -1219,7 +1226,7 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
       {
         tab: {
           id: 602,
-          url: "https://seller.shopee.co.id/webchat/conversations",
+          url: "https://seller.shopee.co.id/portal/product/list/all",
         },
       },
     );
@@ -1239,7 +1246,6 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         [STORAGE_KEYS.healthStatus]: {
           monitoringEnabled: true,
           ordersTabOpen: true,
-          webchatTabOpen: false,
           sessionState: "expired",
           lastCheckAtMs: BASE_NOW_MS - 5_000,
           lastRefreshDeferredByIdleGuard: false,
@@ -1307,7 +1313,6 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         [STORAGE_KEYS.healthStatus]: {
           monitoringEnabled: true,
           ordersTabOpen: true,
-          webchatTabOpen: false,
           sessionState: "authenticated",
           lastCheckAtMs: BASE_NOW_MS - 5_000,
           lastRefreshDeferredByIdleGuard: false,
@@ -1364,7 +1369,6 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         [STORAGE_KEYS.healthStatus]: {
           monitoringEnabled: true,
           ordersTabOpen: true,
-          webchatTabOpen: false,
           sessionState: "authenticated",
           lastCheckAtMs: BASE_NOW_MS - 5_000,
           lastRefreshDeferredByIdleGuard: false,
@@ -1596,27 +1600,6 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         },
       },
     );
-    await env.dispatchRuntimeMessage(
-      {
-        source: BRIDGE_PROTOCOL_SOURCE,
-        protocolVersion: BRIDGE_PROTOCOL_VERSION,
-        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
-        payload: {
-          url: "https://seller.shopee.co.id/webchat/api/v1/conversations",
-          pageUrl: "https://seller.shopee.co.id/webchat/conversations",
-          status: 200,
-          detectedAtMs: now,
-          body: { code: 0, data: { unread_count: 1 } },
-        },
-      },
-      {
-        tab: {
-          id: 901,
-          url: "https://seller.shopee.co.id/webchat/conversations",
-        },
-      },
-    );
-
     expect(env.createdNotifications).toHaveLength(0);
     expect(env.fetchCalls).toHaveLength(0);
 
@@ -1646,7 +1629,7 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
       expect(health.success && health.data.monitoringEnabled === true).toBe(true);
     });
 
-    // 4. First observations after resume (orders & higher unread count that arrived while paused) must seed silently.
+    // 4. First observation after resume (orders that arrived while paused) must seed silently.
     await env.dispatchRuntimeMessage(
       {
         source: BRIDGE_PROTOCOL_SOURCE,
@@ -1687,31 +1670,11 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         },
       },
     );
-    await env.dispatchRuntimeMessage(
-      {
-        source: BRIDGE_PROTOCOL_SOURCE,
-        protocolVersion: BRIDGE_PROTOCOL_VERSION,
-        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
-        payload: {
-          url: "https://seller.shopee.co.id/webchat/api/v1/conversations",
-          pageUrl: "https://seller.shopee.co.id/webchat/conversations",
-          status: 200,
-          detectedAtMs: now,
-          body: { code: 0, data: { unread_count: 5 } },
-        },
-      },
-      {
-        tab: {
-          id: 901,
-          url: "https://seller.shopee.co.id/webchat/conversations",
-        },
-      },
-    );
 
     expect(env.createdNotifications).toHaveLength(0);
     expect(env.fetchCalls).toHaveLength(0);
 
-    // 5. Subsequent new order and unread count increase after resume alert normally.
+    // 5. Subsequent new order after resume alerts normally.
     now += 40_000;
     await env.dispatchRuntimeMessage(
       {
@@ -1753,38 +1716,9 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         },
       },
     );
-    await env.dispatchRuntimeMessage(
-      {
-        source: BRIDGE_PROTOCOL_SOURCE,
-        protocolVersion: BRIDGE_PROTOCOL_VERSION,
-        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
-        payload: {
-          url: "https://seller.shopee.co.id/webchat/api/v1/conversations",
-          pageUrl: "https://seller.shopee.co.id/webchat/conversations",
-          status: 200,
-          detectedAtMs: now,
-          body: {
-            code: 0,
-            data: {
-              conversation_id: "conv-resumed",
-              message_id: "msg-resumed-1",
-              sender_type: "buyer",
-              buyer_name: "sari_buyer",
-              unread_count: 6,
-            },
-          },
-        },
-      },
-      {
-        tab: {
-          id: 901,
-          url: "https://seller.shopee.co.id/webchat/conversations",
-        },
-      },
-    );
 
-    expect(env.createdNotifications).toHaveLength(2);
-    expect(env.fetchCalls).toHaveLength(2);
+    expect(env.createdNotifications).toHaveLength(1);
+    expect(env.fetchCalls).toHaveLength(1);
   });
 
   it("[SEC-01] rejects mismatched sender.id, unauthenticated bridge senders, and UI commands invoked from tab or non-extension origins", async () => {
@@ -1962,14 +1896,10 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         [`${STORAGE_KEYS.dedupState}:seller.shopee.sg`]: {
           ordersBaselineSeeded: true,
           seenOrders: [],
-          baselineUnreadCount: null,
-          lastChatAlertAtMs: null,
-          lastChatMessageId: null,
         },
         [STORAGE_KEYS.healthStatus]: {
           monitoringEnabled: true,
           ordersTabOpen: true,
-          webchatTabOpen: false,
           sessionState: "authenticated",
           lastCheckAtMs: BASE_NOW_MS - 5_000,
           lastRefreshDeferredByIdleGuard: false,
@@ -2084,5 +2014,364 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
         regionId: "seller.shopee.co.id",
       },
     });
+  });
+
+  it("plays 'same-day-order' audio previews using explicit settings or Same Day config defaults", async () => {
+    const env = createFakeChromeEnvironment({
+      initialStorage: {
+        [STORAGE_KEYS.config]: makeConfig({
+          instantOrderVolume: 90,
+          instantOrderRepeats: 3,
+          sameDayOrderVolume: 45,
+          sameDayOrderRepeats: 1,
+        }),
+      },
+    });
+
+    const sw = initServiceWorker(env.deps);
+    handlesToDispose.push(sw);
+    await sw.ready;
+
+    // 1. Omitting volumePercent/repeatCount for same-day-order falls back to Same Day config fields.
+    const defaultPreviewRes = await env.dispatchRuntimeMessage({
+      type: PREVIEW_AUDIO_MESSAGE_TYPE,
+      cue: "same-day-order",
+    });
+    expect(defaultPreviewRes.handled).toBe(true);
+    expect(defaultPreviewRes.response).toMatchObject({ ok: true });
+
+    // 2. Explicit volumePercent/repeatCount override defaults for same-day-order.
+    const explicitPreviewRes = await env.dispatchRuntimeMessage({
+      type: PREVIEW_AUDIO_MESSAGE_TYPE,
+      cue: "same-day-order",
+      volumePercent: 70,
+      repeatCount: 2,
+    });
+    expect(explicitPreviewRes.handled).toBe(true);
+    expect(explicitPreviewRes.response).toMatchObject({ ok: true });
+
+    expect(env.offscreenCommands).toEqual([
+      {
+        type: OFFSCREEN_AUDIO_MESSAGE_TYPE,
+        cue: "same-day-order",
+        volume: 0.45,
+        repeatCount: 1,
+      },
+      {
+        type: OFFSCREEN_AUDIO_MESSAGE_TYPE,
+        cue: "same-day-order",
+        volume: 0.7,
+        repeatCount: 2,
+      },
+    ]);
+  });
+
+  it("[HYB-04][HYB-05] arms schedule-boundary wakeup alarm outside active window and reloads + dispatches Same Day Order alerts on wakeup", async () => {
+    let now = localTimeMs(2026, 11, 27, 13, 0);
+    const env = createFakeChromeEnvironment({
+      nowMs: () => now,
+      initialStorage: {
+        [STORAGE_KEYS.config]: makeConfig({
+          instantOrderEnabled: false,
+          sameDayEnabled: true,
+          sameDayScheduleEnabled: true,
+          sameDayScheduleDays: [0, 1, 2, 3, 4, 5, 6],
+          sameDayStartTime: "13:30",
+          sameDayEndTime: "14:00",
+          sameDayOrderVolume: 75,
+          sameDayOrderRepeats: 1,
+          telegramEnabled: true,
+        }),
+        [STORAGE_KEYS.healthStatus]: {
+          monitoringEnabled: true,
+          ordersTabOpen: true,
+          sessionState: "authenticated",
+          lastCheckAtMs: localTimeMs(2026, 11, 27, 12, 59),
+          lastRefreshDeferredByIdleGuard: false,
+          telegram: {
+            status: "idle",
+            lastAttemptAtMs: null,
+            lastSuccessAtMs: null,
+            lastErrorMessage: null,
+          },
+        },
+      },
+      initialTabs: [
+        {
+          id: 981,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          windowId: 1,
+          active: false,
+          autoDiscardable: true,
+        },
+      ],
+    });
+
+    const sw = initServiceWorker(env.deps);
+    handlesToDispose.push(sw);
+    await sw.ready;
+
+    // Outside Same Day window at 13:00 -> no refresh alarm, boundary wakeup set for 13:30.
+    expect(env.alarms.has("orders-refresh:981")).toBe(false);
+    expect(env.alarms.get(SCHEDULE_BOUNDARY_ALARM_NAME)?.scheduledTime).toBe(
+      localTimeMs(2026, 11, 27, 13, 30),
+    );
+
+    // Advance to 13:30 and fire boundary wakeup alarm.
+    now = localTimeMs(2026, 11, 27, 13, 30);
+    env.emitAlarm(SCHEDULE_BOUNDARY_ALARM_NAME);
+    await vi.waitFor(() => {
+      expect(env.reloadCalls).toEqual([981]);
+    });
+    expect(env.alarms.has("orders-refresh:981")).toBe(true);
+
+    // Reloaded Orders tab intercepts an unprocessed Same Day order -> alerts across Desktop, Audio, Telegram.
+    await env.dispatchRuntimeMessage(
+      {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
+        payload: {
+          url: "https://seller.shopee.co.id/api/v3/order/get_order_list?type=toship&source=to_process",
+          pageUrl: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          status: 200,
+          detectedAtMs: now,
+          body: {
+            code: 0,
+            data: {
+              order_list: [
+                {
+                  order_sn: "261127WAKEUP1",
+                  status: "to_ship",
+                  source: "to_process",
+                  is_paid: true,
+                  shipping_service: "SPX Same Day",
+                  pickup_sla: "Atur pickup sebelum 15:00",
+                },
+              ],
+            },
+          },
+        },
+      },
+      {
+        tab: {
+          id: 981,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+        },
+      },
+    );
+
+    expect(env.createdNotifications).toHaveLength(1);
+    expect(env.createdNotifications[0]?.title).toContain("ORDER SAME DAY");
+    expect(env.offscreenCommands).toEqual([
+      {
+        type: OFFSCREEN_AUDIO_MESSAGE_TYPE,
+        cue: "same-day-order",
+        volume: 0.75,
+        repeatCount: 1,
+      },
+    ]);
+    expect(env.fetchCalls).toHaveLength(1);
+    expect(env.fetchCalls[0]?.bodyText).toContain("ORDER SAME DAY");
+    expect(env.fetchCalls[0]?.bodyText).toContain("261127WAKEUP1");
+  });
+
+  it("focuses only Orders Monitored Tabs (ignoring ?type=completed tabs) on notification click and rejects protocol-relative cross-region bridge spoofs", async () => {
+    const env = createFakeChromeEnvironment({
+      grantedOrigins: [
+        "https://seller.shopee.co.id/*",
+        "https://seller.shopee.sg/*",
+        "https://api.telegram.org/*",
+      ],
+      initialStorage: {
+        [STORAGE_KEYS.config]: makeConfig({
+          enabledRegions: ["seller.shopee.co.id", "seller.shopee.sg"],
+          telegramEnabled: false,
+        }),
+      },
+      initialTabs: [
+        {
+          id: 991,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=completed",
+          windowId: 1,
+          active: true,
+          autoDiscardable: false,
+        },
+      ],
+    });
+
+    const sw = initServiceWorker(env.deps);
+    handlesToDispose.push(sw);
+    await sw.ready;
+
+    // Clicking Test Desktop notification while only a ?type=completed tab is open must open the default toship Orders URL instead of focusing ?type=completed.
+    await env.dispatchRuntimeMessage({ type: TEST_DESKTOP_AUDIO_MESSAGE_TYPE });
+    expect(env.createdNotifications).toHaveLength(1);
+    const notifId = env.createdNotifications[0]!.id;
+    env.emitNotificationClick(notifId);
+
+    await vi.waitFor(() => {
+      expect(env.clearedNotifications).toContain(notifId);
+    });
+    expect(env.tabUpdateCalls.some((call) => call.tabId === 991 && call.props.active)).toBe(false);
+    expect(env.createdTabUrls).toEqual([
+      "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
+    ]);
+
+    // Protocol-relative cross-region spoof (//seller.shopee.sg/...) from an Indonesia tab must be rejected.
+    const protoRelativeSpoof = await env.dispatchRuntimeMessage(
+      {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
+        payload: {
+          url: "//seller.shopee.sg/api/v3/order/get_order_list",
+          pageUrl: "//seller.shopee.sg/portal/sale/order",
+          status: 401,
+          detectedAtMs: BASE_NOW_MS,
+        },
+      },
+      {
+        id: "test-id",
+        url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+        origin: "https://seller.shopee.co.id",
+        tab: {
+          id: 992,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+        },
+      },
+    );
+    expect(protoRelativeSpoof.response).toMatchObject({ ok: false });
+  });
+
+  it("re-arms schedule-boundary alarm and tierSchedules immediately when config changes via storage.onChanged", async () => {
+    const now = localTimeMs(2026, 11, 27, 13, 0);
+    const env = createFakeChromeEnvironment({
+      nowMs: () => now,
+      initialStorage: {
+        [STORAGE_KEYS.config]: makeConfig({
+          instantOrderEnabled: false,
+          sameDayEnabled: true,
+          sameDayScheduleEnabled: true,
+          sameDayScheduleDays: [0, 1, 2, 3, 4, 5, 6],
+          sameDayStartTime: "13:30",
+          sameDayEndTime: "14:00",
+        }),
+      },
+      initialTabs: [
+        {
+          id: 995,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          windowId: 1,
+          active: false,
+          autoDiscardable: false,
+        },
+      ],
+    });
+
+    const sw = initServiceWorker(env.deps);
+    handlesToDispose.push(sw);
+    await sw.ready;
+
+    expect(env.alarms.get(SCHEDULE_BOUNDARY_ALARM_NAME)?.scheduledTime).toBe(
+      localTimeMs(2026, 11, 27, 13, 30),
+    );
+
+    // Update Same Day Window start time to 13:45 via storage -> boundary alarm and healthStatus.tierSchedules update immediately.
+    await env.setStorageDirect({
+      [STORAGE_KEYS.config]: makeConfig({
+        instantOrderEnabled: false,
+        sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
+        sameDayScheduleDays: [0, 1, 2, 3, 4, 5, 6],
+        sameDayStartTime: "13:45",
+        sameDayEndTime: "14:15",
+      }),
+    });
+
+    await vi.waitFor(() => {
+      expect(env.alarms.get(SCHEDULE_BOUNDARY_ALARM_NAME)?.scheduledTime).toBe(
+        localTimeMs(2026, 11, 27, 13, 45),
+      );
+    });
+
+    const health = HealthStatusSchema.parse(env.store.get(STORAGE_KEYS.healthStatus));
+    expect(health.tierSchedules.sameDay.startTime).toBe("13:45");
+    expect(health.tierSchedules.sameDay.active).toBe(false);
+  });
+
+  it("[HYB-04] keeps Orders refresh alarm active 24/7 and dispatches Same Day alerts outside 13:30-14:00 when sameDayScheduleEnabled is false", async () => {
+    const now = localTimeMs(2026, 11, 27, 9, 15);
+    const env = createFakeChromeEnvironment({
+      nowMs: () => now,
+      initialStorage: {
+        [STORAGE_KEYS.config]: makeConfig({
+          instantOrderEnabled: false,
+          sameDayEnabled: true,
+          sameDayScheduleEnabled: false,
+          sameDayStartTime: "13:30",
+          sameDayEndTime: "14:00",
+          telegramEnabled: false,
+        }),
+      },
+      initialTabs: [
+        {
+          id: 996,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          windowId: 1,
+          active: false,
+          autoDiscardable: true,
+        },
+      ],
+    });
+
+    const sw = initServiceWorker(env.deps);
+    handlesToDispose.push(sw);
+    await sw.ready;
+
+    expect(env.alarms.has("orders-refresh:996")).toBe(true);
+    expect(env.alarms.has(SCHEDULE_BOUNDARY_ALARM_NAME)).toBe(false);
+
+    const health = HealthStatusSchema.parse(env.store.get(STORAGE_KEYS.healthStatus));
+    expect(health.tierSchedules.instant.mode).toBe("disabled");
+    expect(health.tierSchedules.sameDay.mode).toBe("always-on");
+    expect(health.tierSchedules.sameDay.active).toBe(true);
+
+    await env.dispatchRuntimeMessage(
+      {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
+        payload: {
+          url: "https://seller.shopee.co.id/api/v3/order/get_order_list?type=toship&source=to_process",
+          pageUrl: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          status: 200,
+          detectedAtMs: now,
+          body: {
+            code: 0,
+            data: {
+              order_list: [
+                {
+                  order_sn: "261127SW247SD",
+                  status: "to_ship",
+                  source: "to_process",
+                  is_paid: true,
+                  shipping_service: "GoSend Same Day",
+                },
+              ],
+            },
+          },
+        },
+      },
+      {
+        tab: {
+          id: 996,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+        },
+      },
+    );
+
+    expect(env.createdNotifications).toHaveLength(1);
+    expect(env.createdNotifications[0]?.title).toContain("ORDER SAME DAY");
   });
 });

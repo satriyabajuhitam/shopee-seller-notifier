@@ -1,15 +1,10 @@
 import { z } from "zod";
 import {
-  DetectionSourceSchema,
-  IncomingChatEventSchema,
-  SellerRegionIdSchema,
-  type DetectionSource,
   type DiagnosticLogEntry,
-  type ExtensionConfig,
-  type IncomingChatEvent,
   type InstantOrderEvent,
-  type SellerRegionId,
+  type SameDayOrderEvent,
 } from "./contracts.js";
+import { getLocalCalendarDateKey } from "./monitoring-schedule.js";
 
 /** 7 days in milliseconds (`7 * 24 * 60 * 60 * 1000`). */
 export const ORDER_DEDUP_TTL_MS = 604_800_000;
@@ -17,45 +12,26 @@ export const ORDER_DEDUP_TTL_MS = 604_800_000;
 /** Maximum number of `order_sn` records retained in persisted deduplication state. */
 export const ORDER_DEDUP_MAX_ENTRIES = 1_000;
 
+export const LOCAL_DATE_KEY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
 export const SeenOrderEntrySchema = z.object({
   orderSn: z.string().min(1),
   recordedAtMs: z.number().int().nonnegative(),
 });
 export type SeenOrderEntry = z.infer<typeof SeenOrderEntrySchema>;
 
+export const SeenSameDayOrderEntrySchema = z.object({
+  orderSn: z.string().min(1),
+  dateKey: z.string().regex(LOCAL_DATE_KEY_REGEX),
+});
+export type SeenSameDayOrderEntry = z.infer<typeof SeenSameDayOrderEntrySchema>;
+
 export const DedupStateSchema = z.object({
   ordersBaselineSeeded: z.boolean(),
   seenOrders: z.array(SeenOrderEntrySchema),
-  baselineUnreadCount: z.number().int().nonnegative().nullable(),
-  lastChatAlertAtMs: z.number().int().nonnegative().nullable(),
-  lastChatMessageId: z.string().min(1).nullable().optional(),
+  seenSameDayOrders: z.array(SeenSameDayOrderEntrySchema).default([]),
 });
 export type DedupState = z.infer<typeof DedupStateSchema>;
-
-export const ChatObservationSchema = z.object({
-  kind: z.literal("incoming-chat").optional(),
-  regionId: SellerRegionIdSchema,
-  conversationId: z.string().min(1).optional(),
-  messageId: z.string().min(1).optional(),
-  buyerName: z.string().min(1).optional(),
-  unreadCount: z.number().int().nonnegative(),
-  unreadDelta: z.number().int().positive().optional(),
-  detectedAtMs: z.number().int().nonnegative().optional(),
-  detectionSource: DetectionSourceSchema,
-});
-export interface ChatObservation {
-  kind?: "incoming-chat";
-  regionId: SellerRegionId;
-  conversationId?: string;
-  messageId?: string;
-  buyerName?: string;
-  unreadCount: number;
-  unreadDelta?: number;
-  detectedAtMs?: number;
-  detectionSource: DetectionSource;
-}
-
-export type ChatCooldownConfig = Pick<ExtensionConfig, "chatCooldownSeconds">;
 
 export interface OrdersBatchEvaluationResult {
   nextState: DedupState;
@@ -63,11 +39,16 @@ export interface OrdersBatchEvaluationResult {
   seededBaseline: boolean;
 }
 
-export interface ChatObservationEvaluationResult {
+export interface EvaluateSameDayOrdersOptions {
+  withinSameDayWindow: boolean;
+  nowMs: number;
+  localDateKey?: string;
+}
+
+export interface SameDayOrdersBatchEvaluationResult {
   nextState: DedupState;
-  event: IncomingChatEvent | null;
-  seededBaseline: boolean;
-  suppressedByCooldown: boolean;
+  events: SameDayOrderEvent[];
+  localDateKey: string;
 }
 
 export interface ParseDedupStateResult {
@@ -77,7 +58,7 @@ export interface ParseDedupStateResult {
 }
 
 function toNonNegativeInt(value: number): number {
-  if (!Number.isFinite(value) || value < 0) {
+  if (!Number.isFinite(value) || value <= 0) {
     return 0;
   }
   return Math.trunc(value);
@@ -113,6 +94,33 @@ function capSeenOrders(entries: readonly SeenOrderEntry[]): SeenOrderEntry[] {
   return sorted.slice(sorted.length - ORDER_DEDUP_MAX_ENTRIES);
 }
 
+function dedupeSameDayEntries(
+  entries: readonly SeenSameDayOrderEntry[],
+  onlyDateKey?: string,
+): SeenSameDayOrderEntry[] {
+  const deduped = new Map<string, SeenSameDayOrderEntry>();
+  for (const entry of entries) {
+    if (onlyDateKey !== undefined && entry.dateKey !== onlyDateKey) {
+      continue;
+    }
+    const compositeKey = `${entry.dateKey}\0${entry.orderSn}`;
+    if (!deduped.has(compositeKey)) {
+      deduped.set(compositeKey, {
+        orderSn: entry.orderSn,
+        dateKey: entry.dateKey,
+      });
+    }
+  }
+  return Array.from(deduped.values());
+}
+
+function resolveLocalDateKey(nowMs: number, explicitDateKey?: string): string {
+  if (explicitDateKey !== undefined && LOCAL_DATE_KEY_REGEX.test(explicitDateKey)) {
+    return explicitDateKey;
+  }
+  return getLocalCalendarDateKey(toNonNegativeInt(nowMs));
+}
+
 function buildRecoveryDiagnosticEntry(timestampMs: number): DiagnosticLogEntry {
   const safeTimestamp = toNonNegativeInt(timestampMs);
   return {
@@ -130,23 +138,19 @@ export function createEmptyDedupState(): DedupState {
   return {
     ordersBaselineSeeded: false,
     seenOrders: [],
-    baselineUnreadCount: null,
-    lastChatAlertAtMs: null,
-    lastChatMessageId: null,
+    seenSameDayOrders: [],
   };
 }
 
 /**
  * Resets session Baseline Snapshot markers when monitoring pauses and resumes
- * while retaining historical `seenOrders` records.
+ * while retaining historical `seenOrders` and daily `seenSameDayOrders` records.
  */
 export function resetSessionBaseline(state: DedupState): DedupState {
   return {
     ordersBaselineSeeded: false,
     seenOrders: state.seenOrders.map((entry) => ({ ...entry })),
-    baselineUnreadCount: null,
-    lastChatAlertAtMs: state.lastChatAlertAtMs,
-    lastChatMessageId: null,
+    seenSameDayOrders: state.seenSameDayOrders.map((entry) => ({ ...entry })),
   };
 }
 
@@ -178,14 +182,13 @@ export function parseDedupState(
   }
 
   const normalizedSeen = dedupeSeenEntries(parsed.data.seenOrders);
+  const normalizedSameDay = dedupeSameDayEntries(parsed.data.seenSameDayOrders);
 
   return {
     state: {
       ordersBaselineSeeded: parsed.data.ordersBaselineSeeded,
       seenOrders: capSeenOrders(Array.from(normalizedSeen.values())),
-      baselineUnreadCount: parsed.data.baselineUnreadCount,
-      lastChatAlertAtMs: parsed.data.lastChatAlertAtMs,
-      lastChatMessageId: parsed.data.lastChatMessageId ?? null,
+      seenSameDayOrders: normalizedSameDay,
     },
     recovered: false,
     diagnosticEntry: null,
@@ -227,9 +230,7 @@ export function evaluateOrdersBatch(
     nextState: {
       ordersBaselineSeeded: true,
       seenOrders: prunedEntries,
-      baselineUnreadCount: state.baselineUnreadCount,
-      lastChatAlertAtMs: state.lastChatAlertAtMs,
-      lastChatMessageId: state.lastChatMessageId ?? null,
+      seenSameDayOrders: state.seenSameDayOrders.map((entry) => ({ ...entry })),
     },
     events: alertableEvents,
     seededBaseline: isBaselineSeed,
@@ -237,125 +238,44 @@ export function evaluateOrdersBatch(
 }
 
 /**
- * Evaluates a Webchat observation against the tracked unread baseline and Alert Cooldown.
- * Seeds the first observation silently, tracks downward unread drops without alerting,
- * and collapses rapid bursts inside `[lastChatAlertAtMs, lastChatAlertAtMs + cooldownMs)`.
+ * Evaluates unprocessed Same Day Orders against daily `YYYY-MM-DD` deduplication state
+ * per ADR-0007. Outside the active Same Day Window, emits zero alerts and records nothing;
+ * inside the active window, bypasses Baseline Snapshot suppression, alerts at most once
+ * per `order_sn` per local calendar day, and prunes stale prior-day records.
  */
-export function evaluateChatObservation(
+export function evaluateSameDayOrdersBatch(
   state: DedupState,
-  chat: ChatObservation,
-  config: ChatCooldownConfig,
-  nowMs: number,
-): ChatObservationEvaluationResult {
-  const safeNowMs = toNonNegativeInt(nowMs);
-  const validatedChat = ChatObservationSchema.parse(chat);
-  const unreadCount = validatedChat.unreadCount;
-  const nextMessageId = validatedChat.messageId ?? state.lastChatMessageId ?? null;
-  const clonedOrders = state.seenOrders.map((entry) => ({ ...entry }));
+  orders: readonly SameDayOrderEvent[],
+  options: EvaluateSameDayOrdersOptions,
+): SameDayOrdersBatchEvaluationResult {
+  const todayDateKey = resolveLocalDateKey(options.nowMs, options.localDateKey);
+  const retainedToday = dedupeSameDayEntries(state.seenSameDayOrders, todayDateKey);
+  const seenTodayOrderSns = new Set<string>(
+    retainedToday.map((entry) => entry.orderSn),
+  );
+  const alertableEvents: SameDayOrderEvent[] = [];
 
-  if (state.baselineUnreadCount === null) {
-    return {
-      nextState: {
-        ordersBaselineSeeded: state.ordersBaselineSeeded,
-        seenOrders: clonedOrders,
-        baselineUnreadCount: unreadCount,
-        lastChatAlertAtMs: state.lastChatAlertAtMs,
-        lastChatMessageId: nextMessageId,
-      },
-      event: null,
-      seededBaseline: true,
-      suppressedByCooldown: false,
-    };
+  if (options.withinSameDayWindow) {
+    for (const order of orders) {
+      if (seenTodayOrderSns.has(order.orderSn)) {
+        continue;
+      }
+      seenTodayOrderSns.add(order.orderSn);
+      retainedToday.push({
+        orderSn: order.orderSn,
+        dateKey: todayDateKey,
+      });
+      alertableEvents.push(order);
+    }
   }
-
-  if (unreadCount < state.baselineUnreadCount) {
-    return {
-      nextState: {
-        ordersBaselineSeeded: state.ordersBaselineSeeded,
-        seenOrders: clonedOrders,
-        baselineUnreadCount: unreadCount,
-        lastChatAlertAtMs: state.lastChatAlertAtMs,
-        lastChatMessageId: nextMessageId,
-      },
-      event: null,
-      seededBaseline: false,
-      suppressedByCooldown: false,
-    };
-  }
-
-  const unreadIncrease = unreadCount - state.baselineUnreadCount;
-  const isNewMessageId =
-    validatedChat.messageId !== undefined &&
-    validatedChat.messageId !== state.lastChatMessageId &&
-    unreadCount > 0;
-
-  if (unreadIncrease <= 0 && !isNewMessageId) {
-    return {
-      nextState: {
-        ordersBaselineSeeded: state.ordersBaselineSeeded,
-        seenOrders: clonedOrders,
-        baselineUnreadCount: state.baselineUnreadCount,
-        lastChatAlertAtMs: state.lastChatAlertAtMs,
-        lastChatMessageId: nextMessageId,
-      },
-      event: null,
-      seededBaseline: false,
-      suppressedByCooldown: false,
-    };
-  }
-
-  const safeCooldownSeconds = Number.isFinite(config.chatCooldownSeconds)
-    ? Math.max(0, config.chatCooldownSeconds)
-    : 0;
-  const cooldownMs = safeCooldownSeconds * 1_000;
-  const inCooldown =
-    state.lastChatAlertAtMs !== null &&
-    safeNowMs >= state.lastChatAlertAtMs &&
-    safeNowMs - state.lastChatAlertAtMs < cooldownMs;
-
-  if (inCooldown) {
-    return {
-      nextState: {
-        ordersBaselineSeeded: state.ordersBaselineSeeded,
-        seenOrders: clonedOrders,
-        baselineUnreadCount: unreadCount,
-        lastChatAlertAtMs: state.lastChatAlertAtMs,
-        lastChatMessageId: nextMessageId,
-      },
-      event: null,
-      seededBaseline: false,
-      suppressedByCooldown: true,
-    };
-  }
-
-  const emittedEvent = IncomingChatEventSchema.parse({
-    kind: "incoming-chat",
-    regionId: validatedChat.regionId,
-    ...(validatedChat.conversationId !== undefined
-      ? { conversationId: validatedChat.conversationId }
-      : {}),
-    ...(validatedChat.messageId !== undefined
-      ? { messageId: validatedChat.messageId }
-      : {}),
-    ...(validatedChat.buyerName !== undefined
-      ? { buyerName: validatedChat.buyerName }
-      : {}),
-    unreadCount,
-    unreadDelta: unreadIncrease > 0 ? unreadIncrease : 1,
-    detectedAtMs: validatedChat.detectedAtMs ?? safeNowMs,
-    detectionSource: validatedChat.detectionSource,
-  });
 
   return {
     nextState: {
       ordersBaselineSeeded: state.ordersBaselineSeeded,
-      seenOrders: clonedOrders,
-      baselineUnreadCount: unreadCount,
-      lastChatAlertAtMs: safeNowMs,
-      lastChatMessageId: nextMessageId,
+      seenOrders: state.seenOrders.map((entry) => ({ ...entry })),
+      seenSameDayOrders: retainedToday,
     },
-    event: emittedEvent,
-    seededBaseline: false,
-    suppressedByCooldown: false,
+    events: alertableEvents,
+    localDateKey: todayDateKey,
   };
 }

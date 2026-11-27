@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_EXTENSION_CONFIG,
   type ExtensionConfig,
-  type IncomingChatEvent,
   type InstantOrderEvent,
+  type SameDayOrderEvent,
 } from "../src/core/contracts.js";
 import {
   decideAlertDispatch,
@@ -30,17 +30,17 @@ function makeOrder(
   };
 }
 
-function makeChat(
-  overrides: Partial<IncomingChatEvent> = {},
-): IncomingChatEvent {
+function makeSameDayOrder(
+  orderSn: string,
+  overrides: Partial<SameDayOrderEvent> = {},
+): SameDayOrderEvent {
   return {
-    kind: "incoming-chat",
+    kind: "same-day-order",
     regionId: "seller.shopee.co.id",
-    conversationId: "conv-901",
-    messageId: "msg-44",
-    buyerName: "budi_shopper",
-    unreadCount: 2,
-    unreadDelta: 1,
+    orderSn,
+    shippingService: "SPX Same Day",
+    pickupSla: "Atur pickup sebelum 15:00",
+    itemSummary: "Matcha Latte 1L (x1)",
     detectedAtMs: BASE_TIME_MS,
     detectionSource: "network-intercept",
     ...overrides,
@@ -54,7 +54,7 @@ function makeEnabledConfig(
     ...DEFAULT_EXTENSION_CONFIG,
     monitoringEnabled: true,
     instantOrderEnabled: true,
-    incomingChatEnabled: true,
+    sameDayEnabled: true,
     desktopNotificationsEnabled: true,
     audioAlertsEnabled: true,
     telegramEnabled: true,
@@ -100,69 +100,18 @@ describe("Alert Policy & Message Formatter", () => {
     expect(plan.telegram).toHaveLength(1);
     expect(plan.telegram[0]?.eventKind).toBe("instant-order");
     expect(plan.telegram[0]?.orderSns).toEqual(["261127D3T4TA0C"]);
-    expect(plan.telegram[0]?.text).toContain("🚨 PESANAN INSTANT BARU");
-    expect(plan.telegram[0]?.text).toContain("261127D3T4TA0C");
-    expect(plan.telegram[0]?.text).toContain("GoSend Instant");
-    expect(plan.telegram[0]?.text).toContain(
+    expect(plan.telegram[0]?.deepLinkUrl).toBe(
       "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
     );
-  });
-
-  it("[POL-02] suppresses Incoming Chat across Desktop, Audio, and Telegram while Webchat Monitored Tab is active and focused", () => {
-    const config = makeEnabledConfig({ notifyChatWhenTabActive: false });
-    const context: AlertDispatchContext = {
-      windowFocused: true,
-      activeTabKind: "webchat",
-      activeTabRegionId: "seller.shopee.co.id",
-      nowMs: BASE_TIME_MS,
-    };
-    const chat = makeChat();
-
-    const plan = decideAlertDispatch([chat], context, config);
-
-    expect(plan.desktop).toEqual([]);
-    expect(plan.audio).toEqual([]);
-    expect(plan.telegram).toEqual([]);
-    expect(plan.suppressed).toEqual([
-      { event: chat, reason: "active-webchat-tab-focused" },
-    ]);
-  });
-
-  it("[POL-03] routes Incoming Chat to all enabled Alert Channels when notifyChatWhenTabActive override is enabled", () => {
-    const config = makeEnabledConfig({ notifyChatWhenTabActive: true });
-    const context: AlertDispatchContext = {
-      windowFocused: true,
-      activeTabKind: "webchat",
-      activeTabRegionId: "seller.shopee.co.id",
-      nowMs: BASE_TIME_MS,
-    };
-    const chat = makeChat();
-
-    const plan = decideAlertDispatch([chat], context, config);
-
-    expect(plan.suppressed).toEqual([]);
-    expect(plan.desktop).toHaveLength(1);
-    expect(plan.desktop[0]?.eventKind).toBe("incoming-chat");
-    expect(plan.desktop[0]?.targetUrl).toBe(
-      "https://seller.shopee.co.id/webchat/conversations",
-    );
-
-    expect(plan.audio).toHaveLength(1);
-    expect(plan.audio[0]).toEqual({
-      eventKind: "incoming-chat",
-      asset: "incoming-chat",
-      volumePercent: 80,
-      volume: 0.8,
-      repeatCount: 1,
-    });
-
-    expect(plan.telegram).toHaveLength(1);
-    expect(plan.telegram[0]?.eventKind).toBe("incoming-chat");
-    expect(plan.telegram[0]?.text).toContain("💬 CHAT PEMBELI BARU");
-    expect(plan.telegram[0]?.text).toContain("budi_shopper");
+    expect(plan.telegram[0]?.text).toContain("🚨 ORDER INSTANT BARU");
+    expect(plan.telegram[0]?.text).toContain("- No. Pesanan: 261127D3T4TA0C");
+    expect(plan.telegram[0]?.text).toContain("- Kurir: GoSend Instant");
     expect(plan.telegram[0]?.text).toContain(
-      "https://seller.shopee.co.id/webchat/conversations",
+      "- Batas Pickup: Atur pickup dalam 58m 36d",
     );
+    expect(plan.telegram[0]?.text).toContain("- Produk: Kopi Arabika 250g (x2)");
+    expect(plan.telegram[0]?.text).not.toContain("Waktu:");
+    expect(plan.telegram[0]?.text).not.toContain("Buka Pesanan:");
   });
 
   it("[POL-04] coalesces three simultaneous Instant Orders into one PII-free Alert Batch Telegram DM with deep link", () => {
@@ -210,59 +159,238 @@ describe("Alert Policy & Message Formatter", () => {
       "https://seller.shopee.co.id",
     );
     expect(dm?.text).toBe(directFormatted);
-    expect(dm?.text).toContain("🚨 PESANAN INSTANT BARU");
-    expect(dm?.text).toContain("261127A00001");
-    expect(dm?.text).toContain("261127A00002");
-    expect(dm?.text).toContain("261127A00003");
-    expect(dm?.text).toContain("GoSend Instant");
-    expect(dm?.text).toContain("GrabExpress Instant");
-    expect(dm?.text).toContain("SPX Instant");
-    expect(dm?.text).toContain("Atur pickup dalam 58m");
-    expect(dm?.text).toContain("Kopi Arabika 250g (x2)");
-    expect(dm?.text).toContain("2024-11-27");
-    expect(dm?.text).toContain(
+    expect(dm?.deepLinkUrl).toBe(
       "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
     );
+    expect(dm?.text).toContain("🚨 ORDER INSTANT BARU (3 order)");
+    expect(dm?.text).toContain("- No. Pesanan: 261127A00001");
+    expect(dm?.text).toContain("- No. Pesanan: 261127A00002");
+    expect(dm?.text).toContain("- No. Pesanan: 261127A00003");
+    expect(dm?.text).toContain("- Kurir: GoSend Instant");
+    expect(dm?.text).toContain("- Kurir: GrabExpress Instant");
+    expect(dm?.text).toContain("- Kurir: SPX Instant");
+    expect(dm?.text).toContain("- Batas Pickup: Atur pickup dalam 58m");
+    expect(dm?.text).toContain("- Produk: Kopi Arabika 250g (x2)");
+    expect(dm?.text).toContain("\n\n- No. Pesanan: 261127A00002");
+    expect(dm?.text).toContain("\n\n- No. Pesanan: 261127A00003");
+    expect(dm?.text).not.toContain("Waktu:");
+    expect(dm?.text).not.toContain("Buka Pesanan:");
     expect(dm?.text).not.toContain("+628123456789");
     expect(dm?.text).not.toContain("Jl. Sudirman No. 10");
   });
 
-  it("[EDGE-POL-01] honors Master On/Off switch and per-event quick toggles before routing", () => {
+  it("[POL-05] delivers Same Day Orders across all enabled Alert Channels regardless of focus and coalesces into a separate PII-free Alert Batch", () => {
+    const config = makeEnabledConfig({
+      instantOrderVolume: 80,
+      instantOrderRepeats: 2,
+      sameDayOrderVolume: 65,
+      sameDayOrderRepeats: 1,
+    });
+    const context: AlertDispatchContext = {
+      windowFocused: true,
+      activeTabKind: "orders",
+      activeTabRegionId: "seller.shopee.co.id",
+      nowMs: BASE_TIME_MS,
+    };
+
+    const instantOrders: InstantOrderEvent[] = [
+      makeOrder("261127IN01", {
+        shippingService: "GoSend Instant",
+        pickupSla: "Atur pickup dalam 58m 36d",
+        itemSummary: "Kopi Arabika 250g (x2)",
+      }),
+      makeOrder("261127IN02", {
+        shippingService: "GrabExpress Instant",
+        pickupSla: "Atur pickup dalam 45m",
+        itemSummary: "Espresso Blend 500g (x1)",
+        detectedAtMs: BASE_TIME_MS + 1_000,
+      }),
+    ];
+
+    const sameDayOrders: SameDayOrderEvent[] = [
+      makeSameDayOrder("261127SD01", {
+        shippingService: "SPX Same Day",
+        pickupSla: "Atur pickup sebelum 15:00",
+        itemSummary: "Matcha Latte 1L (x1)",
+        detectedAtMs: BASE_TIME_MS + 2_000,
+      }),
+      makeSameDayOrder("261127SD02", {
+        shippingService: "GrabExpress Same Day",
+        pickupSla: "Atur pickup sebelum 16:00",
+        itemSummary: "Hojicha 250g (x2) Jl. Thamrin No. 88 +628111222333",
+        detectedAtMs: BASE_TIME_MS + 3_000,
+      }),
+    ];
+
+    const plan = decideAlertDispatch(
+      [...instantOrders, ...sameDayOrders],
+      context,
+      config,
+    );
+
+    expect(plan.suppressed).toEqual([]);
+    expect(plan.diagnostics).toEqual([]);
+    expect(plan.telegramSkippedReason).toBeNull();
+
+    expect(plan.desktop).toHaveLength(2);
+    expect(plan.desktop[0]).toEqual({
+      eventKind: "instant-order",
+      regionId: "seller.shopee.co.id",
+      title: "🚨 2 ORDER INSTANT BARU",
+      message: "Pesanan: 261127IN01, 261127IN02",
+      targetUrl:
+        "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
+      orderSns: ["261127IN01", "261127IN02"],
+    });
+    expect(plan.desktop[1]).toEqual({
+      eventKind: "same-day-order",
+      regionId: "seller.shopee.co.id",
+      title: "📦 2 ORDER SAME DAY",
+      message: "Pesanan: 261127SD01, 261127SD02",
+      targetUrl:
+        "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
+      orderSns: ["261127SD01", "261127SD02"],
+    });
+
+    expect(plan.audio).toEqual([
+      {
+        eventKind: "instant-order",
+        asset: "instant-order",
+        volumePercent: 80,
+        volume: 0.8,
+        repeatCount: 2,
+      },
+      {
+        eventKind: "same-day-order",
+        asset: "same-day-order",
+        volumePercent: 65,
+        volume: 0.65,
+        repeatCount: 1,
+      },
+    ]);
+
+    expect(plan.telegram).toHaveLength(2);
+    const instantBatch = plan.telegram[0];
+    const sameDayBatch = plan.telegram[1];
+
+    expect(instantBatch?.eventKind).toBe("instant-order");
+    expect(instantBatch?.orderSns).toEqual(["261127IN01", "261127IN02"]);
+    expect(instantBatch?.text).toContain("🚨 ORDER INSTANT BARU (2 order)");
+    expect(instantBatch?.text).toContain("- No. Pesanan: 261127IN01");
+    expect(instantBatch?.text).toContain("\n\n- No. Pesanan: 261127IN02");
+    expect(instantBatch?.text).not.toContain("ORDER SAME DAY");
+    expect(instantBatch?.text).not.toContain("261127SD01");
+    expect(instantBatch?.text).not.toContain("261127SD02");
+    expect(instantBatch?.text).not.toContain("Waktu:");
+    expect(instantBatch?.text).not.toContain("Buka Pesanan:");
+
+    expect(sameDayBatch?.eventKind).toBe("same-day-order");
+    expect(sameDayBatch?.orderSns).toEqual(["261127SD01", "261127SD02"]);
+    expect(sameDayBatch?.deepLinkUrl).toBe(
+      "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
+    );
+    expect(sameDayBatch?.text).toBe(
+      formatTelegramMessage(
+        { kind: "same-day-order", orders: sameDayOrders },
+        "https://seller.shopee.co.id",
+      ),
+    );
+    expect(sameDayBatch?.text).toContain("📦 ORDER SAME DAY (2 order)");
+    expect(sameDayBatch?.text).toContain("- No. Pesanan: 261127SD01");
+    expect(sameDayBatch?.text).toContain("\n\n- No. Pesanan: 261127SD02");
+    expect(sameDayBatch?.text).toContain("- Kurir: SPX Same Day");
+    expect(sameDayBatch?.text).toContain("- Kurir: GrabExpress Same Day");
+    expect(sameDayBatch?.text).toContain(
+      "- Batas Pickup: Atur pickup sebelum 15:00",
+    );
+    expect(sameDayBatch?.text).toContain("- Produk: Matcha Latte 1L (x1)");
+    expect(sameDayBatch?.text).not.toContain("Waktu:");
+    expect(sameDayBatch?.text).not.toContain("Buka Pesanan:");
+    expect(sameDayBatch?.text).not.toContain("ORDER INSTANT");
+    expect(sameDayBatch?.text).not.toContain("261127IN01");
+    expect(sameDayBatch?.text).not.toContain("+628111222333");
+    expect(sameDayBatch?.text).not.toContain("Jl. Thamrin No. 88");
+
+    const singleSameDayPlan = decideAlertDispatch(
+      [sameDayOrders[0]!],
+      context,
+      config,
+    );
+    expect(singleSameDayPlan.desktop[0]?.title).toBe("📦 ORDER SAME DAY");
+    expect(singleSameDayPlan.desktop[0]?.eventKind).toBe("same-day-order");
+    expect(singleSameDayPlan.telegram[0]?.text.split("\n")[0]).toBe(
+      "📦 ORDER SAME DAY",
+    );
+    expect(formatTelegramMessage([sameDayOrders[0]!])).toBe(
+      singleSameDayPlan.telegram[0]?.text,
+    );
+    expect(formatTelegramMessage({ kind: "same-day-order", orders: [] })).toBe("");
+  });
+
+  it("[EDGE-POL-01] honors Master On/Off switch and per-tier quick toggles symmetrically before routing", () => {
     const context: AlertDispatchContext = {
       windowFocused: false,
       activeTabKind: "none",
       nowMs: BASE_TIME_MS,
     };
-    const order = makeOrder("261127EDGE01");
-    const chat = makeChat();
+    const instantOrder = makeOrder("261127EDGE01");
+    const sameDayOrder = makeSameDayOrder("261127EDGE02");
 
-    const chatOffPlan = decideAlertDispatch(
-      [order, chat],
+    const sameDayOffPlan = decideAlertDispatch(
+      [instantOrder, sameDayOrder],
       context,
       makeEnabledConfig({
         monitoringEnabled: true,
         instantOrderEnabled: true,
-        incomingChatEnabled: false,
+        sameDayEnabled: false,
       }),
     );
 
-    expect(chatOffPlan.desktop).toHaveLength(1);
-    expect(chatOffPlan.desktop[0]?.eventKind).toBe("instant-order");
-    expect(chatOffPlan.audio).toHaveLength(1);
-    expect(chatOffPlan.audio[0]?.eventKind).toBe("instant-order");
-    expect(chatOffPlan.telegram).toHaveLength(1);
-    expect(chatOffPlan.telegram[0]?.eventKind).toBe("instant-order");
-    expect(chatOffPlan.suppressed).toEqual([
-      { event: chat, reason: "event-type-disabled" },
+    expect(sameDayOffPlan.desktop.map((d) => d.eventKind)).toEqual([
+      "instant-order",
+    ]);
+    expect(sameDayOffPlan.audio.map((a) => a.eventKind)).toEqual([
+      "instant-order",
+    ]);
+    expect(sameDayOffPlan.telegram.map((t) => t.eventKind)).toEqual([
+      "instant-order",
+    ]);
+    expect(sameDayOffPlan.telegram[0]?.orderSns).toEqual(["261127EDGE01"]);
+    expect(sameDayOffPlan.suppressed).toEqual([
+      { event: sameDayOrder, reason: "event-type-disabled" },
+    ]);
+
+    const instantOffPlan = decideAlertDispatch(
+      [instantOrder, sameDayOrder],
+      context,
+      makeEnabledConfig({
+        monitoringEnabled: true,
+        instantOrderEnabled: false,
+        sameDayEnabled: true,
+      }),
+    );
+
+    expect(instantOffPlan.desktop.map((d) => d.eventKind)).toEqual([
+      "same-day-order",
+    ]);
+    expect(instantOffPlan.audio.map((a) => a.eventKind)).toEqual([
+      "same-day-order",
+    ]);
+    expect(instantOffPlan.telegram.map((t) => t.eventKind)).toEqual([
+      "same-day-order",
+    ]);
+    expect(instantOffPlan.telegram[0]?.orderSns).toEqual(["261127EDGE02"]);
+    expect(instantOffPlan.suppressed).toEqual([
+      { event: instantOrder, reason: "event-type-disabled" },
     ]);
 
     const masterOffPlan = decideAlertDispatch(
-      [order, chat],
+      [instantOrder, sameDayOrder],
       context,
       makeEnabledConfig({
         monitoringEnabled: false,
         instantOrderEnabled: true,
-        incomingChatEnabled: true,
+        sameDayEnabled: true,
       }),
     );
 
@@ -270,30 +398,9 @@ describe("Alert Policy & Message Formatter", () => {
     expect(masterOffPlan.audio).toEqual([]);
     expect(masterOffPlan.telegram).toEqual([]);
     expect(masterOffPlan.suppressed).toEqual([
-      { event: order, reason: "monitoring-disabled" },
-      { event: chat, reason: "monitoring-disabled" },
+      { event: instantOrder, reason: "monitoring-disabled" },
+      { event: sameDayOrder, reason: "monitoring-disabled" },
     ]);
-  });
-
-  it("[EDGE-POL-02] delivers Incoming Chat alerts when Webchat tab is active inside an unfocused Chrome window", () => {
-    const config = makeEnabledConfig({ notifyChatWhenTabActive: false });
-    const context: AlertDispatchContext = {
-      windowFocused: false,
-      activeTabKind: "webchat",
-      activeTabRegionId: "seller.shopee.co.id",
-      nowMs: BASE_TIME_MS,
-    };
-    const chat = makeChat();
-
-    const plan = decideAlertDispatch([chat], context, config);
-
-    expect(plan.suppressed).toEqual([]);
-    expect(plan.desktop).toHaveLength(1);
-    expect(plan.desktop[0]?.eventKind).toBe("incoming-chat");
-    expect(plan.audio).toHaveLength(1);
-    expect(plan.audio[0]?.eventKind).toBe("incoming-chat");
-    expect(plan.telegram).toHaveLength(1);
-    expect(plan.telegram[0]?.eventKind).toBe("incoming-chat");
   });
 
   it("[ERR-POL-01] skips Telegram cleanly with a diagnostic warning when enabled without valid credentials while preserving Desktop and Audio", () => {
@@ -303,9 +410,10 @@ describe("Alert Policy & Message Formatter", () => {
       nowMs: BASE_TIME_MS,
     };
     const order = makeOrder("261127ERR01");
+    const sameDayOrder = makeSameDayOrder("261127ERR02");
 
     const emptyTokenPlan = decideAlertDispatch(
-      [order],
+      [order, sameDayOrder],
       context,
       makeEnabledConfig({
         telegramEnabled: true,
@@ -314,8 +422,11 @@ describe("Alert Policy & Message Formatter", () => {
       }),
     );
 
-    expect(emptyTokenPlan.desktop).toHaveLength(1);
-    expect(emptyTokenPlan.audio).toHaveLength(1);
+    expect(emptyTokenPlan.desktop).toHaveLength(2);
+    expect(emptyTokenPlan.audio.map((a) => a.asset)).toEqual([
+      "instant-order",
+      "same-day-order",
+    ]);
     expect(emptyTokenPlan.telegram).toEqual([]);
     expect(emptyTokenPlan.telegramSkippedReason).toBe("missing-credentials");
     expect(emptyTokenPlan.diagnostics).toHaveLength(1);
@@ -373,11 +484,11 @@ describe("Alert Policy & Message Formatter", () => {
     expect(groupChatPlan.diagnostics).toEqual([]);
   });
 
-  it("handles multi-region mixed batches, non-default SellerRegionId deep links, and cross-region active-tab chat suppression", () => {
-    const config = makeEnabledConfig({ notifyChatWhenTabActive: false });
+  it("handles multi-region mixed batches and non-default SellerRegionId deep links", () => {
+    const config = makeEnabledConfig();
     const context: AlertDispatchContext = {
       windowFocused: true,
-      activeTabKind: "webchat",
+      activeTabKind: "orders",
       activeTabRegionId: "seller.shopee.co.id",
       nowMs: BASE_TIME_MS,
     };
@@ -388,29 +499,16 @@ describe("Alert Policy & Message Formatter", () => {
       regionId: "seller.shopee.com.my",
       shippingService: "SPX Instant",
     });
-    const idChat = makeChat({
-      regionId: "seller.shopee.co.id",
-      conversationId: "conv-id",
-    });
-    const sgChat = makeChat({
-      regionId: "seller.shopee.sg",
-      conversationId: "conv-sg",
-      buyerName: "sg_buyer",
-      unreadCount: 4,
-      unreadDelta: 2,
-    });
 
     const plan = decideAlertDispatch(
-      [idOrder1, idOrder2, myOrder, idChat, sgChat],
+      [idOrder1, idOrder2, myOrder],
       context,
       config,
     );
 
-    expect(plan.suppressed).toEqual([
-      { event: idChat, reason: "active-webchat-tab-focused" },
-    ]);
+    expect(plan.suppressed).toEqual([]);
 
-    expect(plan.desktop).toHaveLength(3);
+    expect(plan.desktop).toHaveLength(2);
     expect(plan.desktop.map((d) => [d.regionId, d.eventKind, d.targetUrl])).toEqual([
       [
         "seller.shopee.co.id",
@@ -422,43 +520,24 @@ describe("Alert Policy & Message Formatter", () => {
         "instant-order",
         "https://seller.shopee.com.my/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
       ],
-      [
-        "seller.shopee.sg",
-        "incoming-chat",
-        "https://seller.shopee.sg/webchat/conversations",
-      ],
     ]);
 
-    expect(plan.audio).toHaveLength(2);
-    expect(plan.audio.map((a) => a.eventKind)).toEqual([
-      "instant-order",
-      "incoming-chat",
-    ]);
+    expect(plan.audio).toHaveLength(1);
+    expect(plan.audio.map((a) => a.eventKind)).toEqual(["instant-order"]);
 
-    expect(plan.telegram).toHaveLength(3);
+    expect(plan.telegram).toHaveLength(2);
     expect(plan.telegram[0]?.orderSns).toEqual(["261127ID001", "261127ID002"]);
     expect(plan.telegram[1]?.deepLinkUrl).toBe(
       "https://seller.shopee.com.my/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
-    );
-    expect(plan.telegram[2]?.deepLinkUrl).toBe(
-      "https://seller.shopee.sg/webchat/conversations",
     );
 
     const trailingSlashFormatted = formatTelegramMessage(
       [myOrder],
       "https://seller.shopee.com.my///",
     );
-    expect(trailingSlashFormatted).toContain(
-      "Buka Pesanan: https://seller.shopee.com.my/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
-    );
-
-    const fallbackRegionFormatted = formatTelegramMessage(
-      { kind: "incoming-chat", chats: [sgChat] },
-      "   ",
-    );
-    expect(fallbackRegionFormatted).toContain(
-      "Buka Chat: https://seller.shopee.sg/webchat/conversations",
-    );
+    expect(trailingSlashFormatted).toContain("🚨 ORDER INSTANT BARU");
+    expect(trailingSlashFormatted).toContain("- No. Pesanan: 261127MY001");
+    expect(trailingSlashFormatted).not.toContain("Buka Pesanan:");
   });
 
   it("scrubs multi-region buyer PII, normalizes embedded newlines, and omits empty scrubbed optional lines", () => {
@@ -467,11 +546,7 @@ describe("Alert Policy & Message Formatter", () => {
       shippingService: "GrabExpress Instant",
       pickupSla: "Pickup before 14:00\nTelp: +65 9123 4567",
       itemSummary:
-        "Matcha\n• No. Pesanan: SPOOF\tAddress: 123 Orchard Road | Komplek Melati Blok B2",
-    });
-    const chat = makeChat({
-      regionId: "seller.shopee.com.my",
-      buyerName: "buyer_my +60 12-345 6789",
+        "Matcha\n- No. Pesanan: SPOOF\tAddress: 123 Orchard Road | Komplek Melati Blok B2",
     });
 
     const orderText = formatTelegramMessage([order]);
@@ -479,12 +554,8 @@ describe("Alert Policy & Message Formatter", () => {
     expect(orderText).not.toContain("123 Orchard Road");
     expect(orderText).not.toContain("Komplek Melati Blok B2");
     expect(orderText).not.toContain("SPOOF\n");
-    expect(orderText).toContain("Batas Pickup: Pickup before 14:00 [REDACTED]");
-    expect(orderText).not.toContain("\n• No. Pesanan: SPOOF");
-
-    const chatText = formatTelegramMessage({ kind: "incoming-chat", chats: [chat] });
-    expect(chatText).not.toContain("+60 12-345 6789");
-    expect(chatText).toContain("buyer_my [REDACTED]");
+    expect(orderText).toContain("- Batas Pickup: Pickup before 14:00 [REDACTED]");
+    expect(orderText).not.toContain("\n- No. Pesanan: SPOOF");
 
     const whitespaceOptionalOrder = makeOrder("261127WS01", {
       pickupSla: "   ",
@@ -511,7 +582,7 @@ describe("Alert Policy & Message Formatter", () => {
     expect(emptyPlan.diagnostics).toEqual([]);
     expect(emptyPlan.telegramSkippedReason).toBeNull();
     expect(formatTelegramMessage([])).toBe("");
-    expect(formatTelegramMessage({ kind: "incoming-chat", chats: [] })).toBe("");
+    expect(formatTelegramMessage({ kind: "instant-order", orders: [] })).toBe("");
 
     const dupA = makeOrder("261127DUP01", {
       pickupSla: undefined,
@@ -524,24 +595,24 @@ describe("Alert Policy & Message Formatter", () => {
 
     const dupPlan = decideAlertDispatch([dupA, dupB], context, config);
     expect(dupPlan.desktop).toHaveLength(1);
-    expect(dupPlan.desktop[0]?.title).toBe("🚨 PESANAN INSTANT BARU");
+    expect(dupPlan.desktop[0]?.title).toBe("🚨 ORDER INSTANT BARU");
     expect(dupPlan.desktop[0]?.orderSns).toEqual(["261127DUP01"]);
     expect(dupPlan.telegram).toHaveLength(1);
     expect(dupPlan.telegram[0]?.orderSns).toEqual(["261127DUP01"]);
-    expect(dupPlan.telegram[0]?.text).toContain("Atur pickup dalam 20m");
-    expect(dupPlan.telegram[0]?.text).toContain("Waktu: -");
+    expect(dupPlan.telegram[0]?.text).toContain("- No. Pesanan: 261127DUP01");
+    expect(dupPlan.telegram[0]?.text).toContain("- Batas Pickup: Atur pickup dalam 20m");
+    expect(dupPlan.telegram[0]?.text).not.toContain("Waktu:");
+    expect(dupPlan.telegram[0]?.text).not.toContain("Buka Pesanan:");
   });
 
   it("respects individual channel toggles and does not emit missing-credentials warnings when all events are suppressed", () => {
     const order = makeOrder("261127TOG01");
-    const chat = makeChat();
 
     const orderOffPlan = decideAlertDispatch(
-      [order, chat],
+      [order],
       { windowFocused: true, activeTabKind: "orders", nowMs: BASE_TIME_MS },
       makeEnabledConfig({
         instantOrderEnabled: false,
-        incomingChatEnabled: true,
         desktopNotificationsEnabled: false,
         audioAlertsEnabled: true,
         telegramEnabled: false,
@@ -552,16 +623,15 @@ describe("Alert Policy & Message Formatter", () => {
       { event: order, reason: "event-type-disabled" },
     ]);
     expect(orderOffPlan.desktop).toEqual([]);
-    expect(orderOffPlan.audio).toHaveLength(1);
-    expect(orderOffPlan.audio[0]?.eventKind).toBe("incoming-chat");
+    expect(orderOffPlan.audio).toEqual([]);
     expect(orderOffPlan.telegram).toEqual([]);
     expect(orderOffPlan.telegramSkippedReason).toBe("disabled");
 
     const suppressedWithBadCredsPlan = decideAlertDispatch(
-      [chat],
-      { windowFocused: true, activeTabKind: "webchat", nowMs: BASE_TIME_MS },
+      [order],
+      { windowFocused: false, activeTabKind: "none", nowMs: BASE_TIME_MS },
       makeEnabledConfig({
-        notifyChatWhenTabActive: false,
+        instantOrderEnabled: false,
         telegramEnabled: true,
         telegramBotToken: "",
         telegramChatId: "",
@@ -569,7 +639,7 @@ describe("Alert Policy & Message Formatter", () => {
     );
 
     expect(suppressedWithBadCredsPlan.suppressed).toEqual([
-      { event: chat, reason: "active-webchat-tab-focused" },
+      { event: order, reason: "event-type-disabled" },
     ]);
     expect(suppressedWithBadCredsPlan.diagnostics).toEqual([]);
     expect(suppressedWithBadCredsPlan.telegramSkippedReason).toBeNull();

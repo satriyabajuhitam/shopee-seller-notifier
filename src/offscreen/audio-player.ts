@@ -7,7 +7,7 @@ import {
 
 export const AUDIO_ASSET_PATHS: Record<AudioCue, string> = {
   "instant-order": "audio/instant-order.wav",
-  "incoming-chat": "audio/incoming-chat.wav",
+  "same-day-order": "audio/same-day-order.wav",
 };
 
 export interface PlayableAudioElement {

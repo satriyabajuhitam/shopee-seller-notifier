@@ -39,7 +39,6 @@ export interface DomFallbackSnapshot {
   detectedAtMs: number;
   bannerText?: string;
   activeTab?: string;
-  chatUnreadCount?: number;
   rows?: Array<{
     orderSn?: string;
     shippingService?: string;
@@ -91,10 +90,11 @@ export interface BridgeWindowTarget {
 
 export interface BridgeElementLike {
   textContent: string | null;
+  innerText?: string | null;
 }
 
 export interface BridgeDocumentTarget {
-  body?: unknown;
+  body?: BridgeElementLike | unknown;
   addEventListener(
     type: string,
     listener: (event: unknown) => void,
@@ -146,13 +146,6 @@ const BANNER_SELECTORS = [
   "[role='alert']",
 ];
 
-const CHAT_BADGE_SELECTORS = [
-  "[data-testid*='chat-unread']",
-  "[data-testid*='unread-chat']",
-  "[class*='chat'] [class*='badge']",
-  "[class*='webchat'] [class*='unread']",
-];
-
 const ACTIVE_TAB_SELECTORS = [
   "[role='tab'][aria-selected='true']",
   ".eds-tabs__nav-tab.active",
@@ -165,6 +158,38 @@ const ORDER_ROW_SELECTORS = [
   ".order-item",
   ".order-list-item",
 ];
+
+const ORDER_ROW_FALLBACK_SELECTORS = [
+  "tr",
+  "[role='row']",
+  "[class*='order-item']",
+  "[class*='order-card']",
+  "[class*='eds-table__row']",
+];
+
+const DOM_ORDER_SN_CHECK_PATTERN = /(?:No\.?\s*Pesanan\s*:?\s*[A-Z0-9]{8,24}|\b\d{6}[A-Z0-9]{6,16}\b)/i;
+const DOM_ORDER_SN_COUNT_PATTERN = /No\.?\s*Pesanan\s*:?\s*[A-Z0-9]{8,24}/gi;
+
+function readElementText(el: unknown): string | undefined {
+  if (typeof el !== "object" || el === null) {
+    return undefined;
+  }
+  const innerText = Reflect.get(el, "innerText");
+  if (typeof innerText === "string") {
+    const trimmedInner = innerText.trim();
+    if (trimmedInner.length > 0) {
+      return trimmedInner;
+    }
+  }
+  const textContent = Reflect.get(el, "textContent");
+  if (typeof textContent === "string") {
+    const trimmedContent = textContent.trim();
+    if (trimmedContent.length > 0) {
+      return trimmedContent;
+    }
+  }
+  return undefined;
+}
 
 function defaultSendRuntimeMessage(message: IsolatedBridgeRuntimeMessage): Promise<unknown> {
   return chrome.runtime.sendMessage(message);
@@ -193,8 +218,8 @@ function readFirstMatchingText(
   for (const selector of selectors) {
     try {
       const el = doc.querySelector(selector);
-      const text = el?.textContent?.trim();
-      if (text && text.length > 0) {
+      const text = readElementText(el);
+      if (text) {
         return text;
       }
     } catch {
@@ -204,18 +229,6 @@ function readFirstMatchingText(
   return undefined;
 }
 
-function parseBadgeInteger(text: string | undefined): number | undefined {
-  if (!text) {
-    return undefined;
-  }
-  const match = /\b(\d+)\b/.exec(text);
-  if (!match || !match[1]) {
-    return undefined;
-  }
-  const parsed = Number.parseInt(match[1], 10);
-  return Number.isInteger(parsed) && parsed >= 0 ? parsed : undefined;
-}
-
 export function collectDomFallbackSnapshot(
   doc: BridgeDocumentTarget,
   pageUrl: string,
@@ -223,16 +236,14 @@ export function collectDomFallbackSnapshot(
 ): DomFallbackSnapshot | null {
   const bannerText = readFirstMatchingText(doc, BANNER_SELECTORS);
   const activeTab = readFirstMatchingText(doc, ACTIVE_TAB_SELECTORS);
-  const chatBadgeText = readFirstMatchingText(doc, CHAT_BADGE_SELECTORS);
-  const chatUnreadCount = parseBadgeInteger(chatBadgeText);
 
   const rows: Array<{ text: string }> = [];
   if (typeof doc.querySelectorAll === "function") {
     for (const selector of ORDER_ROW_SELECTORS) {
       try {
         for (const el of doc.querySelectorAll(selector)) {
-          const text = el.textContent?.trim();
-          if (text && text.length > 0) {
+          const text = readElementText(el);
+          if (text) {
             rows.push({ text });
           }
           if (rows.length >= 25) {
@@ -246,6 +257,44 @@ export function collectDomFallbackSnapshot(
         break;
       }
     }
+
+    if (rows.length === 0) {
+      const seenRowTexts = new Set<string>();
+      for (const selector of ORDER_ROW_FALLBACK_SELECTORS) {
+        try {
+          for (const el of doc.querySelectorAll(selector)) {
+            const text = readElementText(el);
+            if (!text || !DOM_ORDER_SN_CHECK_PATTERN.test(text)) {
+              continue;
+            }
+            const snMatches = text.match(DOM_ORDER_SN_COUNT_PATTERN);
+            if (snMatches && snMatches.length > 1) {
+              continue;
+            }
+            if (!seenRowTexts.has(text)) {
+              seenRowTexts.add(text);
+              rows.push({ text });
+            }
+            if (rows.length >= 25) {
+              break;
+            }
+          }
+        } catch {
+          // Ignore querySelectorAll errors.
+        }
+        if (rows.length > 0) {
+          break;
+        }
+      }
+    }
+  }
+
+  let pageText: string | undefined;
+  if (rows.length === 0 && doc.body) {
+    const rawBodyText = readElementText(doc.body);
+    if (rawBodyText && DOM_ORDER_SN_CHECK_PATTERN.test(rawBodyText)) {
+      pageText = rawBodyText.slice(0, 8_000);
+    }
   }
 
   const isSigninRoute = /\/account\/signin/i.test(pageUrl);
@@ -253,8 +302,8 @@ export function collectDomFallbackSnapshot(
     !isSigninRoute &&
     bannerText === undefined &&
     activeTab === undefined &&
-    chatUnreadCount === undefined &&
-    rows.length === 0
+    rows.length === 0 &&
+    pageText === undefined
   ) {
     return null;
   }
@@ -265,8 +314,8 @@ export function collectDomFallbackSnapshot(
     detectedAtMs,
     ...(bannerText !== undefined ? { bannerText } : {}),
     ...(activeTab !== undefined ? { activeTab } : {}),
-    ...(chatUnreadCount !== undefined ? { chatUnreadCount } : {}),
     ...(rows.length > 0 ? { rows } : {}),
+    ...(pageText !== undefined ? { pageText } : {}),
   };
 }
 
@@ -478,7 +527,6 @@ export function installIsolatedBridge(
     const signature = JSON.stringify({
       pageUrl: snapshot.pageUrl,
       activeTab: snapshot.activeTab,
-      chatUnreadCount: snapshot.chatUnreadCount,
       rows: snapshot.rows,
     });
     if (signature === lastSnapshotSignature) {
@@ -531,6 +579,7 @@ export function installIsolatedBridge(
   if (createObserver) {
     if (documentTarget.body) {
       attachObserverIfReady();
+      scanDomSnapshot();
     } else {
       documentTarget.addEventListener("DOMContentLoaded", onDomContentLoaded);
     }

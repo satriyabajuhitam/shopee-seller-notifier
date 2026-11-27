@@ -6,7 +6,7 @@ import { CONFIG_BOUNDS, type ExtensionConfig } from "../core/contracts.js";
 export const OFFSCREEN_AUDIO_MESSAGE_TYPE = "ssn:offscreen-play-audio" as const;
 export const OFFSCREEN_DOCUMENT_PATH = "src/offscreen/offscreen.html" as const;
 
-export const AudioCueSchema = z.enum(["instant-order", "incoming-chat"]);
+export const AudioCueSchema = z.enum(["instant-order", "same-day-order"]);
 export type AudioCue = z.infer<typeof AudioCueSchema>;
 
 export const OffscreenPlayAudioCommandSchema = z.object({
@@ -49,8 +49,8 @@ export type AudioAlertConfigSlice = Pick<
   | "audioAlertsEnabled"
   | "instantOrderVolume"
   | "instantOrderRepeats"
-  | "incomingChatVolume"
-  | "incomingChatRepeats"
+  | "sameDayOrderVolume"
+  | "sameDayOrderRepeats"
 >;
 
 export interface AudioPlaybackResult {
@@ -261,9 +261,9 @@ export function createOffscreenAudioController(
     }
 
     const volumePercent =
-      cue === "instant-order" ? config.instantOrderVolume : config.incomingChatVolume;
+      cue === "same-day-order" ? config.sameDayOrderVolume : config.instantOrderVolume;
     const repeatCount =
-      cue === "instant-order" ? config.instantOrderRepeats : config.incomingChatRepeats;
+      cue === "same-day-order" ? config.sameDayOrderRepeats : config.instantOrderRepeats;
 
     return playCue({
       cue,

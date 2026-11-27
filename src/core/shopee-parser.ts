@@ -1,13 +1,11 @@
 import { z } from "zod";
 import {
   DEFAULT_SELLER_REGION_ID,
-  IncomingChatEventSchema,
   InstantOrderEventSchema,
   isPlainRecord,
+  SameDayOrderEventSchema,
   scrubPiiText,
   SellerRegionIdSchema,
-  type IncomingChatEvent,
-  type InstantOrderEvent,
   type MonitoredEvent,
   type SellerRegionId,
 } from "./contracts.js";
@@ -18,33 +16,15 @@ export interface ParseDiagnostic {
   message: string;
 }
 
-export interface ChatUnreadState {
-  unreadCount: number | null;
-  lastMessageId?: string | null;
-}
-
-export function createChatUnreadState(
-  initialUnreadCount: number | null = null,
-  initialLastMessageId: string | null = null,
-): ChatUnreadState {
-  return {
-    unreadCount: initialUnreadCount,
-    lastMessageId: initialLastMessageId,
-  };
-}
-
 export interface ParsePayloadResult {
   events: MonitoredEvent[];
   diagnostics: ParseDiagnostic[];
   sessionExpired: boolean;
   sessionAuthenticated?: boolean;
-  trackedUnreadCount?: number | null;
 }
 
 export interface ParserOptions {
   nowMs?: () => number;
-  previousUnreadCount?: number | null;
-  chatUnreadState?: ChatUnreadState;
 }
 
 export const INSTANT_SHIPPING_SERVICES = [
@@ -56,9 +36,28 @@ export const INSTANT_SHIPPING_SERVICES = [
 ] as const;
 
 const INSTANT_SERVICE_PATTERN =
-  /\b(gosend\s+instant|grab\s*express\s+instant|spx\s+instant|shopee\s+express\s+instant|instant\s+2\s*jam|instant\s+car)\b/i;
+  /\b(gosend\s+instant|go-send\s+instant|grab\s*express\s+instant|spx\s+instant|shopee\s+express\s+instant|instant\s+2\s*jam|instant\s+car)\b/i;
 
-const SAME_DAY_EXCLUSION_PATTERN = /\bsame\s*day\b/i;
+const SAME_DAY_SERVICE_PATTERN = /\bsame[\s-]*day\b/i;
+
+const KNOWN_COURIER_PREFIX =
+  "(?:gosend|go-send|grab\\s*express|spx|shopee\\s*express|anteraja|paxel|ninja(?:\\s*xpress)?|lalamove|j&t|jne|sicepat|id\\s*express|kurir\\s*toko)";
+
+const EXACT_SAME_DAY_SEGMENT_PATTERN = new RegExp(
+  `^(?:${KNOWN_COURIER_PREFIX}\\s+same[\\s-]*day|same[\\s-]*day)$`,
+  "i",
+);
+
+const EXACT_INSTANT_SEGMENT_PATTERN =
+  /^(?:(?:gosend|go-send|grab\s*express|spx|shopee\s*express)\s+instant|instant\s+2\s*jam|instant\s+car|instant)$/i;
+
+const SAME_DAY_COURIER_TEXT_PATTERN = new RegExp(
+  `\\b(${KNOWN_COURIER_PREFIX}\\s+same[\\s-]*day)\\b`,
+  "i",
+);
+
+const STANDARD_COURIER_SEGMENT_PATTERN =
+  /^(?:jne|spx|shopee\s*express|j&t|sicepat|anteraja|pos(?:\s*indonesia)?|id\s*express|ninja(?:\s*xpress)?)\s+(?:reg(?:uler)?|standard|hemat|kargo|cargo|eco|express|next\s*day|oke|yes)\b/i;
 
 const DISQUALIFIED_STATUS_VALUES = new Set([
   "processed",
@@ -71,11 +70,15 @@ const DISQUALIFIED_STATUS_VALUES = new Set([
   "unpaid",
   "belum_bayar",
   "belum bayar",
+  "menunggu_pembayaran",
+  "menunggu pembayaran",
   "to_pay",
   "pending_payment",
   "cancelled",
   "canceled",
+  "dibatalkan",
   "completed",
+  "selesai",
   "shipped",
   "shipping",
   "to_receive",
@@ -91,6 +94,17 @@ const QUALIFIED_SOURCE_VALUES = new Set([
   "awaiting_pickup_arrangement",
 ]);
 
+const QUALIFIED_ACTIVE_TAB_VALUES = new Set([
+  ...QUALIFIED_SOURCE_VALUES,
+  "perlu dikirim",
+  "perlu_dikirim",
+  "to ship",
+  "to_ship",
+  "toship",
+  "semua",
+  "all",
+]);
+
 const InterceptedEnvelopeSchema = z.object({
   url: z.string().optional(),
   pageUrl: z.string().optional(),
@@ -103,85 +117,85 @@ const InterceptedEnvelopeSchema = z.object({
 });
 
 const RawLogisticsNestedSchema = z.object({
-  channel_name: z.string().optional(),
-  channelName: z.string().optional(),
-  service_name: z.string().optional(),
-  serviceName: z.string().optional(),
-  shipping_carrier: z.string().optional(),
-  shippingCarrier: z.string().optional(),
-  shipping_service: z.string().optional(),
-  shippingService: z.string().optional(),
+  channel_name: z.string().nullish(),
+  channelName: z.string().nullish(),
+  service_name: z.string().nullish(),
+  serviceName: z.string().nullish(),
+  shipping_carrier: z.string().nullish(),
+  shippingCarrier: z.string().nullish(),
+  shipping_service: z.string().nullish(),
+  shippingService: z.string().nullish(),
 });
 
 const RawOrderItemSchema = z.object({
-  name: z.string().optional(),
-  item_name: z.string().optional(),
-  product_name: z.string().optional(),
-  quantity: z.number().int().positive().optional(),
-  amount: z.number().int().positive().optional(),
-  model_quantity: z.number().int().positive().optional(),
+  name: z.string().nullish(),
+  item_name: z.string().nullish(),
+  product_name: z.string().nullish(),
+  quantity: z.number().int().nonnegative().nullish(),
+  amount: z.number().int().nonnegative().nullish(),
+  model_quantity: z.number().int().nonnegative().nullish(),
 });
 
 const RawShopeeOrderSchema = z.object({
-  order_sn: z.string().optional(),
-  orderSn: z.string().optional(),
-  order_id: z.union([z.string(), z.number()]).optional(),
-  status: z.union([z.string(), z.number()]).optional(),
-  order_status: z.union([z.string(), z.number()]).optional(),
-  list_type: z.union([z.string(), z.number()]).optional(),
-  sub_status: z.string().optional(),
-  tab: z.string().optional(),
-  source: z.string().optional(),
-  process_status: z.string().optional(),
-  fulfillment_status: z.string().optional(),
-  shipment_status: z.string().optional(),
-  logistics_status: z.string().optional(),
-  payment_status: z.string().optional(),
-  pay_status: z.union([z.string(), z.number()]).optional(),
-  is_paid: z.boolean().optional(),
-  paid: z.boolean().optional(),
-  is_unpaid: z.boolean().optional(),
-  status_text: z.string().optional(),
-  is_processed: z.boolean().optional(),
-  processed: z.boolean().optional(),
-  pickup_arranged: z.boolean().optional(),
-  is_pickup_arranged: z.boolean().optional(),
-  shipping_arranged: z.boolean().optional(),
-  has_arranged_shipment: z.boolean().optional(),
-  arranged: z.boolean().optional(),
-  shipping_service: z.string().optional(),
-  shippingService: z.string().optional(),
-  shipping_carrier: z.string().optional(),
-  shippingCarrier: z.string().optional(),
-  logistics_channel: z.string().optional(),
-  logisticsChannel: z.string().optional(),
-  channel_name: z.string().optional(),
-  channelName: z.string().optional(),
-  shipping_method: z.string().optional(),
-  shippingMethod: z.string().optional(),
-  courier_name: z.string().optional(),
-  courierName: z.string().optional(),
-  carrier_name: z.string().optional(),
-  carrierName: z.string().optional(),
-  delivery_type: z.string().optional(),
-  logistics: RawLogisticsNestedSchema.optional(),
-  shipping: RawLogisticsNestedSchema.optional(),
-  shipment: RawLogisticsNestedSchema.optional(),
-  package_list: z.array(RawLogisticsNestedSchema).optional(),
-  pickup_sla: z.string().optional(),
-  pickupSla: z.string().optional(),
-  sla_text: z.string().optional(),
-  slaText: z.string().optional(),
-  ship_by_text: z.string().optional(),
-  shipByText: z.string().optional(),
-  pickup_deadline_text: z.string().optional(),
-  item_summary: z.string().optional(),
-  itemSummary: z.string().optional(),
-  product_summary: z.string().optional(),
-  productSummary: z.string().optional(),
-  items: z.array(RawOrderItemSchema).optional(),
-  order_items: z.array(RawOrderItemSchema).optional(),
-  item_list: z.array(RawOrderItemSchema).optional(),
+  order_sn: z.string().nullish(),
+  orderSn: z.string().nullish(),
+  order_id: z.union([z.string(), z.number()]).nullish(),
+  status: z.union([z.string(), z.number()]).nullish(),
+  order_status: z.union([z.string(), z.number()]).nullish(),
+  list_type: z.union([z.string(), z.number()]).nullish(),
+  sub_status: z.string().nullish(),
+  tab: z.string().nullish(),
+  source: z.string().nullish(),
+  process_status: z.string().nullish(),
+  fulfillment_status: z.string().nullish(),
+  shipment_status: z.string().nullish(),
+  logistics_status: z.string().nullish(),
+  payment_status: z.string().nullish(),
+  pay_status: z.union([z.string(), z.number()]).nullish(),
+  is_paid: z.boolean().nullish(),
+  paid: z.boolean().nullish(),
+  is_unpaid: z.boolean().nullish(),
+  status_text: z.string().nullish(),
+  is_processed: z.boolean().nullish(),
+  processed: z.boolean().nullish(),
+  pickup_arranged: z.boolean().nullish(),
+  is_pickup_arranged: z.boolean().nullish(),
+  shipping_arranged: z.boolean().nullish(),
+  has_arranged_shipment: z.boolean().nullish(),
+  arranged: z.boolean().nullish(),
+  shipping_service: z.string().nullish(),
+  shippingService: z.string().nullish(),
+  shipping_carrier: z.string().nullish(),
+  shippingCarrier: z.string().nullish(),
+  logistics_channel: z.string().nullish(),
+  logisticsChannel: z.string().nullish(),
+  channel_name: z.string().nullish(),
+  channelName: z.string().nullish(),
+  shipping_method: z.string().nullish(),
+  shippingMethod: z.string().nullish(),
+  courier_name: z.string().nullish(),
+  courierName: z.string().nullish(),
+  carrier_name: z.string().nullish(),
+  carrierName: z.string().nullish(),
+  delivery_type: z.string().nullish(),
+  logistics: RawLogisticsNestedSchema.nullish(),
+  shipping: RawLogisticsNestedSchema.nullish(),
+  shipment: RawLogisticsNestedSchema.nullish(),
+  package_list: z.array(RawLogisticsNestedSchema).nullish(),
+  pickup_sla: z.string().nullish(),
+  pickupSla: z.string().nullish(),
+  sla_text: z.string().nullish(),
+  slaText: z.string().nullish(),
+  ship_by_text: z.string().nullish(),
+  shipByText: z.string().nullish(),
+  pickup_deadline_text: z.string().nullish(),
+  item_summary: z.string().nullish(),
+  itemSummary: z.string().nullish(),
+  product_summary: z.string().nullish(),
+  productSummary: z.string().nullish(),
+  items: z.array(RawOrderItemSchema).nullish(),
+  order_items: z.array(RawOrderItemSchema).nullish(),
+  item_list: z.array(RawOrderItemSchema).nullish(),
 });
 
 type RawShopeeOrder = z.infer<typeof RawShopeeOrderSchema>;
@@ -190,15 +204,111 @@ function normalizeToken(value: string): string {
   return value.trim().replace(/\s+/g, " ").toLowerCase();
 }
 
+type OrderTierKind = MonitoredEvent["kind"];
+
 export function isInstantShippingService(service: string): boolean {
   const trimmed = service.trim();
   if (trimmed.length === 0) {
     return false;
   }
-  if (SAME_DAY_EXCLUSION_PATTERN.test(trimmed)) {
+  if (SAME_DAY_SERVICE_PATTERN.test(trimmed)) {
     return false;
   }
   return INSTANT_SERVICE_PATTERN.test(trimmed);
+}
+
+export function isSameDayShippingService(service: string): boolean {
+  const trimmed = service.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  return SAME_DAY_SERVICE_PATTERN.test(trimmed);
+}
+
+function classifyShippingService(service: string): OrderTierKind | null {
+  if (isInstantShippingService(service)) {
+    return "instant-order";
+  }
+  if (isSameDayShippingService(service)) {
+    return "same-day-order";
+  }
+  return null;
+}
+
+const EXTRA_LABELED_PII_PATTERN =
+  /\b(?:telp|telepon|no\.?\s*hp|hp|phone|wa|whatsapp|alamat|address)\s*(?:[:=]\s*[^|\n;•·]+|\b(?=\s*(?:\+?\d|\(\s*0)))/gi;
+const EXTRA_PHONE_PII_PATTERN =
+  /(?<!\w)(?:\+?\s*62|\(\s*0\d{1,4}\s*\)|0\d)[\s().-]*(?:\(\s*\d{1,4}\s*\)[\s().-]*)?\d[\d\s().-]{4,22}\d(?!\w)/g;
+const EXTRA_ADDRESS_PII_PATTERN =
+  /\b(?:RT\.?\s*\d{1,3}(?:\s*\/\s*(?:RW\.?\s*)?\d{1,3})?(?:\s+RW\.?\s*\d{1,3})?|RW\.?\s*\d{1,3}|Dusun|Ds\.|Prov\.|Provinsi)\b[^\n;|•·]*/gi;
+const ADDRESS_HOUSE_NO_PATTERN =
+  /,\s*No\.?\s*\d+[A-Za-z]?(?=\s*(?:,|\/|\b(?:RT|RW|Jl|Jalan|Gg|Gang|Blok|Kav|Kel|Kec|Kab|Kota|Kode\s*Pos)|$))/gi;
+
+function scrubShippingServicePii(service: string): string {
+  return service
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(EXTRA_LABELED_PII_PATTERN, " ")
+    .replace(EXTRA_PHONE_PII_PATTERN, " ")
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, " ")
+    .replace(/[|;]+/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/^[\s,•·-]+|[\s,•·-]+$/g, "")
+    .trim();
+}
+
+function buildOrderEvent(params: {
+  kind: OrderTierKind;
+  regionId: SellerRegionId;
+  orderSn: string;
+  shippingService: string;
+  pickupSla: string | undefined;
+  itemSummary: string | undefined;
+  detectedAtMs: number;
+  detectionSource: "network-intercept" | "dom-fallback";
+}): MonitoredEvent | null {
+  const sanitizedService = scrubShippingServicePii(params.shippingService);
+  const payload = {
+    kind: params.kind,
+    regionId: params.regionId,
+    orderSn: params.orderSn,
+    shippingService: sanitizedService,
+    pickupSla: params.pickupSla,
+    itemSummary: params.itemSummary,
+    detectedAtMs: params.detectedAtMs,
+    detectionSource: params.detectionSource,
+  };
+  if (params.kind === "instant-order") {
+    const parsed = InstantOrderEventSchema.safeParse(payload);
+    return parsed.success ? parsed.data : null;
+  }
+  const parsed = SameDayOrderEventSchema.safeParse(payload);
+  return parsed.success ? parsed.data : null;
+}
+
+function cleanDanglingBrackets(value: string): string {
+  let result = value.replace(/\(\s*\)/g, " ");
+  // Remove unmatched opening '(' left when trailing address/phone inside parens was scrubbed
+  let depth = 0;
+  let lastUnmatchedOpen = -1;
+  for (let i = 0; i < result.length; i += 1) {
+    if (result[i] === "(") {
+      if (depth === 0) {
+        lastUnmatchedOpen = i;
+      }
+      depth += 1;
+    } else if (result[i] === ")") {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0) {
+          lastUnmatchedOpen = -1;
+        }
+      }
+    }
+  }
+  if (depth > 0 && lastUnmatchedOpen !== -1) {
+    result = result.slice(0, lastUnmatchedOpen);
+  }
+  return result;
 }
 
 export function scrubBuyerPii(raw: string | undefined): string | undefined {
@@ -206,11 +316,22 @@ export function scrubBuyerPii(raw: string | undefined): string | undefined {
     return undefined;
   }
 
-  let text = scrubPiiText(raw, { replacement: " ", broadPhone: true })
-    .replace(/\(\s*\)/g, " ")
-    .replace(/[|;]+/g, " ")
+  const preScrubbed = raw
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(EXTRA_LABELED_PII_PATTERN, " ")
+    .replace(EXTRA_PHONE_PII_PATTERN, " ")
+    .replace(EXTRA_ADDRESS_PII_PATTERN, " ")
+    .replace(ADDRESS_HOUSE_NO_PATTERN, " ");
+
+  let text = scrubPiiText(preScrubbed, {
+    replacement: " ",
+    broadPhone: true,
+    includeBuyerAndEmail: true,
+  }).replace(/[|;•·]+/g, " ");
+
+  text = cleanDanglingBrackets(text)
     .replace(/\s+/g, " ")
-    .replace(/^[\s,-]+|[\s,-]+$/g, "")
+    .replace(/^[\s,.:-]+|[\s,:-]+$/g, "")
     .trim();
 
   if (text.length === 0) {
@@ -218,7 +339,7 @@ export function scrubBuyerPii(raw: string | undefined): string | undefined {
   }
 
   // Re-trim trailing dangling punctuation left after scrubbing
-  text = text.replace(/[\s,-]+$/g, "").trim();
+  text = text.replace(/[\s,:-]+$/g, "").trim();
   return text.length > 0 ? text : undefined;
 }
 
@@ -384,8 +505,19 @@ function isUrlDisqualifiedForToProcess(urls: ReadonlyArray<string | undefined>):
     }
     try {
       const parsed = new URL(candidateUrl, "https://seller.shopee.co.id");
+      const isApiPath = /\/api\//i.test(parsed.pathname);
       const source = parsed.searchParams.get("source");
       const type = parsed.searchParams.get("type");
+
+      if (isApiPath) {
+        if (source !== null && DISQUALIFIED_STATUS_VALUES.has(normalizeToken(source))) {
+          return true;
+        }
+        if (type !== null && DISQUALIFIED_STATUS_VALUES.has(normalizeToken(type))) {
+          return true;
+        }
+        continue;
+      }
 
       if (source !== null && !QUALIFIED_SOURCE_VALUES.has(normalizeToken(source))) {
         return true;
@@ -416,11 +548,11 @@ function hasDisqualifiedStatus(order: RawShopeeOrder): boolean {
     return true;
   }
 
-  if (order.pay_status === 0) {
+  if (order.pay_status === 0 || order.pay_status === "0") {
     return true;
   }
 
-  if (order.source !== undefined) {
+  if (typeof order.source === "string") {
     const normalizedSource = normalizeToken(order.source);
     if (!QUALIFIED_SOURCE_VALUES.has(normalizedSource)) {
       return true;
@@ -455,7 +587,7 @@ function hasDisqualifiedStatus(order: RawShopeeOrder): boolean {
 }
 
 function firstNonEmptyString(
-  candidates: ReadonlyArray<string | undefined>,
+  candidates: ReadonlyArray<string | null | undefined>,
 ): string | undefined {
   for (const candidate of candidates) {
     if (typeof candidate === "string") {
@@ -546,7 +678,8 @@ function extractItemSummary(order: RawShopeeOrder): string | undefined {
     return undefined;
   }
   const qty = first.quantity ?? first.amount ?? first.model_quantity;
-  const formatted = qty !== undefined ? `${itemName} (x${qty})` : itemName;
+  const formatted =
+    typeof qty === "number" && qty > 0 ? `${itemName} (x${qty})` : itemName;
   const suffix = itemList.length > 1 ? ` (+${itemList.length - 1})` : "";
   return scrubBuyerPii(`${formatted}${suffix}`);
 }
@@ -782,792 +915,6 @@ function unwrapInterceptedEnvelope(
   };
 }
 
-const EXCLUDED_CHAT_CATEGORIES = new Set([
-  "system",
-  "system_notification",
-  "system_message",
-  "sys",
-  "platform_announcement",
-  "announcement",
-  "platform",
-  "promotion",
-  "promotions",
-  "promo",
-  "marketing",
-  "campaign",
-  "shopee_official",
-  "official",
-  "shopee_system",
-  "shopee_admin",
-  "admin",
-  "bot",
-  "chatbot",
-]);
-
-const EXCLUDED_CHAT_SENDERS = new Set([
-  ...EXCLUDED_CHAT_CATEGORIES,
-  "seller",
-  "shop",
-  "merchant",
-  "self",
-  "me",
-  "store",
-  "auto_reply",
-  "autoreply",
-]);
-
-const QUALIFIED_CHAT_SENDERS = new Set(["buyer", "customer", "user", "shopper"]);
-
-const NonNegativeIntSchema = z.number().int().nonnegative();
-const IdLikeSchema = z.union([z.string(), z.number().int().nonnegative()]);
-
-const RawChatNestedUserSchema = z.object({
-  name: z.string().optional(),
-  username: z.string().optional(),
-  user_name: z.string().optional(),
-  nickname: z.string().optional(),
-  buyer_name: z.string().optional(),
-  buyerName: z.string().optional(),
-  role: z.string().optional(),
-  sender_type: z.string().optional(),
-  senderType: z.string().optional(),
-  type: z.string().optional(),
-});
-
-const RawChatNestedMessageSchema = z.object({
-  id: IdLikeSchema.optional(),
-  message_id: IdLikeSchema.optional(),
-  messageId: IdLikeSchema.optional(),
-  msg_id: IdLikeSchema.optional(),
-  msgId: IdLikeSchema.optional(),
-  sender_type: z.string().optional(),
-  senderType: z.string().optional(),
-  from_type: z.string().optional(),
-  fromType: z.string().optional(),
-  type: z.string().optional(),
-  category: z.string().optional(),
-  is_from_buyer: z.boolean().optional(),
-  is_seller: z.boolean().optional(),
-  from_seller: z.boolean().optional(),
-});
-
-const RawChatNestedConversationSchema = z.object({
-  id: IdLikeSchema.optional(),
-  conversation_id: IdLikeSchema.optional(),
-  conversationId: IdLikeSchema.optional(),
-  unread_count: NonNegativeIntSchema.optional(),
-  unreadCount: NonNegativeIntSchema.optional(),
-  buyer_name: z.string().optional(),
-  buyerName: z.string().optional(),
-});
-
-const RawShopeeChatItemSchema = z.object({
-  conversation_id: IdLikeSchema.optional(),
-  conversationId: IdLikeSchema.optional(),
-  chat_id: IdLikeSchema.optional(),
-  chatId: IdLikeSchema.optional(),
-  thread_id: IdLikeSchema.optional(),
-  threadId: IdLikeSchema.optional(),
-  message_id: IdLikeSchema.optional(),
-  messageId: IdLikeSchema.optional(),
-  msg_id: IdLikeSchema.optional(),
-  msgId: IdLikeSchema.optional(),
-  sender_type: z.string().optional(),
-  senderType: z.string().optional(),
-  from_type: z.string().optional(),
-  fromType: z.string().optional(),
-  sender_role: z.string().optional(),
-  senderRole: z.string().optional(),
-  author_type: z.string().optional(),
-  authorType: z.string().optional(),
-  role: z.string().optional(),
-  category: z.string().optional(),
-  chat_category: z.string().optional(),
-  chatCategory: z.string().optional(),
-  conversation_category: z.string().optional(),
-  conversationCategory: z.string().optional(),
-  notification_category: z.string().optional(),
-  notificationCategory: z.string().optional(),
-  type: z.string().optional(),
-  chat_type: z.string().optional(),
-  chatType: z.string().optional(),
-  conversation_type: z.string().optional(),
-  conversationType: z.string().optional(),
-  notification_type: z.string().optional(),
-  notificationType: z.string().optional(),
-  msg_type: z.string().optional(),
-  msgType: z.string().optional(),
-  message_type: z.string().optional(),
-  messageType: z.string().optional(),
-  channel_type: z.string().optional(),
-  channelType: z.string().optional(),
-  biz_type: z.string().optional(),
-  bizType: z.string().optional(),
-  source_type: z.string().optional(),
-  sourceType: z.string().optional(),
-  buyer_name: z.string().optional(),
-  buyerName: z.string().optional(),
-  user_name: z.string().optional(),
-  userName: z.string().optional(),
-  username: z.string().optional(),
-  customer_name: z.string().optional(),
-  customerName: z.string().optional(),
-  nickname: z.string().optional(),
-  sender_name: z.string().optional(),
-  senderName: z.string().optional(),
-  unread_count: NonNegativeIntSchema.optional(),
-  unreadCount: NonNegativeIntSchema.optional(),
-  unread_cnt: NonNegativeIntSchema.optional(),
-  unreadCnt: NonNegativeIntSchema.optional(),
-  buyer_unread_count: NonNegativeIntSchema.optional(),
-  buyerUnreadCount: NonNegativeIntSchema.optional(),
-  total_unread_count: NonNegativeIntSchema.optional(),
-  totalUnreadCount: NonNegativeIntSchema.optional(),
-  chat_unread_count: NonNegativeIntSchema.optional(),
-  chatUnreadCount: NonNegativeIntSchema.optional(),
-  badge_count: NonNegativeIntSchema.optional(),
-  badgeCount: NonNegativeIntSchema.optional(),
-  is_seller: z.boolean().optional(),
-  from_seller: z.boolean().optional(),
-  is_from_seller: z.boolean().optional(),
-  is_self: z.boolean().optional(),
-  is_from_buyer: z.boolean().optional(),
-  is_system: z.boolean().optional(),
-  is_official: z.boolean().optional(),
-  is_promotion: z.boolean().optional(),
-  is_announcement: z.boolean().optional(),
-  from_user: RawChatNestedUserSchema.optional(),
-  buyer: RawChatNestedUserSchema.optional(),
-  user: RawChatNestedUserSchema.optional(),
-  last_message: RawChatNestedMessageSchema.optional(),
-  latest_message: RawChatNestedMessageSchema.optional(),
-  message: RawChatNestedMessageSchema.optional(),
-  conversation: RawChatNestedConversationSchema.optional(),
-});
-
-type RawShopeeChatItem = z.infer<typeof RawShopeeChatItemSchema>;
-
-const CHAT_ARRAY_FIELD_NAMES = [
-  "conversations",
-  "conversation_list",
-  "chats",
-  "chat_list",
-  "messages",
-  "message_list",
-  "notifications",
-  "notification_list",
-  "list",
-  "items",
-] as const;
-
-const CHAT_SIGNAL_KEYS = new Set<string>([
-  ...CHAT_ARRAY_FIELD_NAMES,
-  "conversation_id",
-  "conversationId",
-  "chat_id",
-  "chatId",
-  "thread_id",
-  "threadId",
-  "message_id",
-  "messageId",
-  "msg_id",
-  "msgId",
-  "sender_type",
-  "senderType",
-  "from_type",
-  "fromType",
-  "buyer_name",
-  "buyerName",
-  "unread_count",
-  "unreadCount",
-  "unread_cnt",
-  "unreadCnt",
-  "buyer_unread_count",
-  "buyerUnreadCount",
-  "total_unread_count",
-  "totalUnreadCount",
-  "chat_unread_count",
-  "chatUnreadCount",
-  "badge_count",
-  "badgeCount",
-  "category",
-  "chat_category",
-  "chatCategory",
-  "notification_type",
-  "notificationType",
-  "last_message",
-  "latest_message",
-  "conversation",
-]);
-
-const CHAT_URL_PATTERN = /\/(webchat|chat|notifications?|im|mini_chat|conversations?)\b/i;
-const ORDER_URL_PATTERN = /\/order\b|[?&](type=toship|source=to_process)\b/i;
-
-function normalizeCategoryToken(value: string): string {
-  return value.trim().toLowerCase().replace(/[\s-]+/g, "_");
-}
-
-function extractIdString(
-  candidates: ReadonlyArray<string | number | undefined>,
-): string | undefined {
-  for (const candidate of candidates) {
-    if (typeof candidate === "string") {
-      const trimmed = candidate.trim();
-      if (trimmed.length > 0) {
-        return trimmed;
-      }
-    } else if (typeof candidate === "number" && Number.isFinite(candidate)) {
-      return String(candidate);
-    }
-  }
-  return undefined;
-}
-
-function firstDefinedNumber(
-  candidates: ReadonlyArray<number | undefined>,
-): number | undefined {
-  for (const candidate of candidates) {
-    if (candidate !== undefined) {
-      return candidate;
-    }
-  }
-  return undefined;
-}
-
-function extractChatArrayField(
-  payload: Record<string, unknown>,
-): { found: boolean; rawArray: unknown; fieldName: string } {
-  for (const field of CHAT_ARRAY_FIELD_NAMES) {
-    if (field in payload) {
-      return { found: true, rawArray: payload[field], fieldName: field };
-    }
-  }
-
-  const nestedData = payload["data"];
-  if (isPlainRecord(nestedData)) {
-    for (const field of CHAT_ARRAY_FIELD_NAMES) {
-      if (field in nestedData) {
-        return { found: true, rawArray: nestedData[field], fieldName: `data.${field}` };
-      }
-    }
-  }
-
-  return { found: false, rawArray: undefined, fieldName: "" };
-}
-
-function hasAnyChatSignalKey(record: Record<string, unknown>): boolean {
-  for (const key of Object.keys(record)) {
-    if (CHAT_SIGNAL_KEYS.has(key)) {
-      return true;
-    }
-  }
-  const nestedData = record["data"];
-  if (isPlainRecord(nestedData)) {
-    for (const key of Object.keys(nestedData)) {
-      if (CHAT_SIGNAL_KEYS.has(key)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-function isExcludedChatItem(item: RawShopeeChatItem): boolean {
-  if (
-    item.is_seller === true ||
-    item.from_seller === true ||
-    item.is_from_seller === true ||
-    item.is_self === true ||
-    item.is_from_buyer === false ||
-    item.is_system === true ||
-    item.is_official === true ||
-    item.is_promotion === true ||
-    item.is_announcement === true
-  ) {
-    return true;
-  }
-
-  const nestedMsg = item.last_message ?? item.latest_message ?? item.message;
-  if (
-    nestedMsg?.is_seller === true ||
-    nestedMsg?.from_seller === true ||
-    nestedMsg?.is_from_buyer === false
-  ) {
-    return true;
-  }
-
-  const categoryValues = [
-    item.category,
-    item.chat_category,
-    item.chatCategory,
-    item.conversation_category,
-    item.conversationCategory,
-    item.notification_category,
-    item.notificationCategory,
-    item.type,
-    item.chat_type,
-    item.chatType,
-    item.conversation_type,
-    item.conversationType,
-    item.notification_type,
-    item.notificationType,
-    item.msg_type,
-    item.msgType,
-    item.message_type,
-    item.messageType,
-    item.channel_type,
-    item.channelType,
-    item.biz_type,
-    item.bizType,
-    item.source_type,
-    item.sourceType,
-    nestedMsg?.category,
-    nestedMsg?.type,
-  ];
-
-  for (const value of categoryValues) {
-    if (value && EXCLUDED_CHAT_CATEGORIES.has(normalizeCategoryToken(value))) {
-      return true;
-    }
-  }
-
-  const senderValues = [
-    item.sender_type,
-    item.senderType,
-    item.from_type,
-    item.fromType,
-    item.sender_role,
-    item.senderRole,
-    item.author_type,
-    item.authorType,
-    item.role,
-    item.from_user?.sender_type,
-    item.from_user?.senderType,
-    item.from_user?.role,
-    item.from_user?.type,
-    nestedMsg?.sender_type,
-    nestedMsg?.senderType,
-    nestedMsg?.from_type,
-    nestedMsg?.fromType,
-  ];
-
-  for (const value of senderValues) {
-    if (value && EXCLUDED_CHAT_SENDERS.has(normalizeCategoryToken(value))) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
-function isExplicitBuyerSender(item: RawShopeeChatItem): boolean {
-  if (item.is_from_buyer === true) {
-    return true;
-  }
-  const nestedMsg = item.last_message ?? item.latest_message ?? item.message;
-  if (nestedMsg?.is_from_buyer === true) {
-    return true;
-  }
-
-  const senderValues = [
-    item.sender_type,
-    item.senderType,
-    item.from_type,
-    item.fromType,
-    item.sender_role,
-    item.senderRole,
-    item.author_type,
-    item.authorType,
-    item.role,
-    item.from_user?.sender_type,
-    item.from_user?.senderType,
-    item.from_user?.role,
-    nestedMsg?.sender_type,
-    nestedMsg?.senderType,
-    nestedMsg?.from_type,
-    nestedMsg?.fromType,
-  ];
-
-  return senderValues.some(
-    (value) => value !== undefined && QUALIFIED_CHAT_SENDERS.has(normalizeCategoryToken(value)),
-  );
-}
-
-function extractChatFields(item: RawShopeeChatItem): {
-  conversationId: string | undefined;
-  messageId: string | undefined;
-  buyerName: string | undefined;
-  unreadCount: number | undefined;
-} {
-  const nestedMsg = item.last_message ?? item.latest_message ?? item.message;
-  const conversationId = extractIdString([
-    item.conversation_id,
-    item.conversationId,
-    item.chat_id,
-    item.chatId,
-    item.thread_id,
-    item.threadId,
-    item.conversation?.conversation_id,
-    item.conversation?.conversationId,
-    item.conversation?.id,
-  ]);
-  const messageId = extractIdString([
-    item.message_id,
-    item.messageId,
-    item.msg_id,
-    item.msgId,
-    nestedMsg?.message_id,
-    nestedMsg?.messageId,
-    nestedMsg?.msg_id,
-    nestedMsg?.msgId,
-    nestedMsg?.id,
-  ]);
-  const buyerName = scrubBuyerPii(
-    firstNonEmptyString([
-      item.buyer_name,
-      item.buyerName,
-      item.buyer?.buyer_name,
-      item.buyer?.buyerName,
-      item.buyer?.name,
-      item.buyer?.username,
-      item.buyer?.nickname,
-      item.from_user?.buyer_name,
-      item.from_user?.buyerName,
-      item.from_user?.name,
-      item.from_user?.username,
-      item.from_user?.nickname,
-      item.user?.buyer_name,
-      item.user?.name,
-      item.user?.username,
-      item.customer_name,
-      item.customerName,
-      item.user_name,
-      item.userName,
-      item.username,
-      item.nickname,
-      item.sender_name,
-      item.senderName,
-      item.conversation?.buyer_name,
-      item.conversation?.buyerName,
-    ]),
-  );
-  const unreadCount = firstDefinedNumber([
-    item.unread_count,
-    item.unreadCount,
-    item.unread_cnt,
-    item.unreadCnt,
-    item.buyer_unread_count,
-    item.buyerUnreadCount,
-    item.chat_unread_count,
-    item.chatUnreadCount,
-    item.total_unread_count,
-    item.totalUnreadCount,
-    item.badge_count,
-    item.badgeCount,
-    item.conversation?.unread_count,
-    item.conversation?.unreadCount,
-  ]);
-
-  return { conversationId, messageId, buyerName, unreadCount };
-}
-
-function resolveBaselineOption(options: ParserOptions): number | null {
-  if (options.chatUnreadState !== undefined) {
-    return options.chatUnreadState.unreadCount;
-  }
-  return options.previousUnreadCount ?? null;
-}
-
-function updateChatUnreadState(
-  options: ParserOptions,
-  nextUnreadCount: number,
-  nextMessageId?: string,
-): void {
-  if (options.chatUnreadState !== undefined) {
-    options.chatUnreadState.unreadCount = nextUnreadCount;
-    if (nextMessageId !== undefined) {
-      options.chatUnreadState.lastMessageId = nextMessageId;
-    }
-  }
-}
-
-interface ExtractedChatCandidate {
-  conversationId: string | undefined;
-  messageId: string | undefined;
-  buyerName: string | undefined;
-  unreadCount: number;
-  isNewBuyerMessage: boolean;
-}
-
-function extractRawChatCandidate(
-  item: RawShopeeChatItem,
-  baseline: number | null,
-  lastMessageId: string | null | undefined,
-): ExtractedChatCandidate | null {
-  if (isExcludedChatItem(item)) {
-    return null;
-  }
-
-  const { conversationId, messageId, buyerName, unreadCount } = extractChatFields(item);
-  const buyerSignal = isExplicitBuyerSender(item);
-
-  if (unreadCount === undefined) {
-    if (!conversationId || (!messageId && !buyerSignal)) {
-      return null;
-    }
-    return {
-      conversationId,
-      messageId,
-      buyerName,
-      unreadCount: (baseline ?? 0) + 1,
-      isNewBuyerMessage: true,
-    };
-  }
-
-  if (unreadCount === 0 && !conversationId) {
-    if (baseline !== null && baseline > 0) {
-      return {
-        conversationId: undefined,
-        messageId,
-        buyerName,
-        unreadCount: 0,
-        isNewBuyerMessage: false,
-      };
-    }
-    return null;
-  }
-
-  const isNewBuyerMessage =
-    unreadCount > 0 &&
-    buyerSignal &&
-    messageId !== undefined &&
-    lastMessageId !== undefined &&
-    lastMessageId !== null &&
-    messageId !== lastMessageId;
-
-  return {
-    conversationId,
-    messageId,
-    buyerName,
-    unreadCount,
-    isNewBuyerMessage,
-  };
-}
-
-function finalizeChatCandidates(
-  candidates: readonly ExtractedChatCandidate[],
-  regionId: SellerRegionId,
-  detectedAtMs: number,
-  diagnostics: ParseDiagnostic[],
-  options: ParserOptions,
-): ParsePayloadResult {
-  const baseline = resolveBaselineOption(options);
-  const events: IncomingChatEvent[] = [];
-
-  if (candidates.length === 0) {
-    return {
-      events,
-      diagnostics,
-      sessionExpired: false,
-      trackedUnreadCount: baseline,
-    };
-  }
-
-  const totalQualifiedUnread = candidates.reduce((sum, item) => sum + item.unreadCount, 0);
-
-  if (baseline === null) {
-    for (const candidate of candidates) {
-      if (candidate.unreadCount <= 0) {
-        continue;
-      }
-      const built = IncomingChatEventSchema.safeParse({
-        kind: "incoming-chat",
-        regionId,
-        conversationId: candidate.conversationId,
-        messageId: candidate.messageId,
-        buyerName: candidate.buyerName,
-        unreadCount: candidate.unreadCount,
-        unreadDelta: candidate.unreadCount,
-        detectedAtMs,
-        detectionSource: "network-intercept",
-      });
-      if (built.success) {
-        events.push(built.data);
-      } else {
-        diagnostics.push({
-          level: "warn",
-          code: "INVALID_EVENT_OUTPUT",
-          message: "Emitted IncomingChatEvent failed schema validation.",
-        });
-      }
-    }
-    const [primary] = candidates;
-    updateChatUnreadState(options, totalQualifiedUnread, primary?.messageId);
-    return {
-      events,
-      diagnostics,
-      sessionExpired: false,
-      trackedUnreadCount: totalQualifiedUnread,
-    };
-  }
-
-  if (totalQualifiedUnread < baseline) {
-    const [primary] = candidates;
-    updateChatUnreadState(options, totalQualifiedUnread, primary?.messageId);
-    return {
-      events,
-      diagnostics,
-      sessionExpired: false,
-      trackedUnreadCount: totalQualifiedUnread,
-    };
-  }
-
-  const unreadDelta =
-    totalQualifiedUnread > baseline
-      ? totalQualifiedUnread - baseline
-      : candidates.some((c) => c.isNewBuyerMessage)
-        ? 1
-        : 0;
-
-  if (unreadDelta > 0) {
-    const primary = candidates.find((c) => c.unreadCount > 0) ?? candidates[0];
-    if (primary) {
-      const built = IncomingChatEventSchema.safeParse({
-        kind: "incoming-chat",
-        regionId,
-        conversationId: primary.conversationId,
-        messageId: primary.messageId,
-        buyerName: primary.buyerName,
-        unreadCount: totalQualifiedUnread,
-        unreadDelta,
-        detectedAtMs,
-        detectionSource: "network-intercept",
-      });
-      if (built.success) {
-        events.push(built.data);
-      } else {
-        diagnostics.push({
-          level: "warn",
-          code: "INVALID_EVENT_OUTPUT",
-          message: "Emitted IncomingChatEvent failed schema validation.",
-        });
-      }
-      updateChatUnreadState(options, totalQualifiedUnread, primary.messageId);
-    }
-  }
-
-  return {
-    events,
-    diagnostics,
-    sessionExpired: false,
-    trackedUnreadCount: totalQualifiedUnread,
-  };
-}
-
-interface ChatParseContext {
-  rawPayload: Record<string, unknown>;
-  urls: ReadonlyArray<string | undefined>;
-  explicitRegion: unknown;
-  detectedAtMs: number;
-  diagnostics: ParseDiagnostic[];
-  options: ParserOptions;
-}
-
-function parseChatFromRecord(context: ChatParseContext): ParsePayloadResult {
-  const {
-    rawPayload,
-    urls,
-    explicitRegion,
-    detectedAtMs,
-    diagnostics,
-    options,
-  } = context;
-  const regionId = extractRegionId(explicitRegion, urls);
-  const baseline = resolveBaselineOption(options);
-  const lastMessageId = options.chatUnreadState?.lastMessageId;
-
-  const rootCheck = RawShopeeChatItemSchema.safeParse(rawPayload);
-  if (rootCheck.success && isExcludedChatItem(rootCheck.data)) {
-    return {
-      events: [],
-      diagnostics,
-      sessionExpired: false,
-      trackedUnreadCount: baseline,
-    };
-  }
-
-  const chatArrayResult = extractChatArrayField(rawPayload);
-  if (chatArrayResult.found) {
-    const arrayValidation = z.array(z.unknown()).safeParse(chatArrayResult.rawArray);
-    if (!arrayValidation.success) {
-      diagnostics.push({
-        level: "warn",
-        code: "INVALID_CHAT_LIST",
-        message: `Field '${chatArrayResult.fieldName}' failed Zod array validation.`,
-      });
-      return { events: [], diagnostics, sessionExpired: false, trackedUnreadCount: baseline };
-    }
-
-    const candidates: ExtractedChatCandidate[] = [];
-    for (const [index, rawItem] of arrayValidation.data.entries()) {
-      if (!isPlainRecord(rawItem)) {
-        diagnostics.push({
-          level: "warn",
-          code: "INVALID_CHAT_ITEM",
-          message: `Chat item at index ${index} was not an object.`,
-        });
-        continue;
-      }
-
-      const parsedItem = RawShopeeChatItemSchema.safeParse(rawItem);
-      if (!parsedItem.success) {
-        diagnostics.push({
-          level: "warn",
-          code: "INVALID_CHAT_ITEM",
-          message: `Chat item at index ${index} failed Zod validation.`,
-        });
-        continue;
-      }
-
-      const candidate = extractRawChatCandidate(parsedItem.data, baseline, lastMessageId);
-      if (candidate !== null) {
-        candidates.push(candidate);
-      }
-    }
-
-    return finalizeChatCandidates(candidates, regionId, detectedAtMs, diagnostics, options);
-  }
-
-  const candidateObject = isPlainRecord(rawPayload["data"]) ? rawPayload["data"] : rawPayload;
-  if (!hasAnyChatSignalKey(rawPayload) && !hasAnyChatSignalKey(candidateObject)) {
-    diagnostics.push({
-      level: "warn",
-      code: "UNRECOGNIZED_CHAT_SCHEMA",
-      message: "No recognizable chat or conversation fields found in intercepted Webchat payload.",
-    });
-    return { events: [], diagnostics, sessionExpired: false, trackedUnreadCount: baseline };
-  }
-
-  const parsedSingle = RawShopeeChatItemSchema.safeParse(candidateObject);
-  if (!parsedSingle.success) {
-    diagnostics.push({
-      level: "warn",
-      code: "INVALID_CHAT_PAYLOAD",
-      message: "Intercepted chat payload failed Zod validation.",
-    });
-    return { events: [], diagnostics, sessionExpired: false, trackedUnreadCount: baseline };
-  }
-
-  const candidate = extractRawChatCandidate(parsedSingle.data, baseline, lastMessageId);
-  return finalizeChatCandidates(
-    candidate ? [candidate] : [],
-    regionId,
-    detectedAtMs,
-    diagnostics,
-    options,
-  );
-}
-
 function withAuthSignal(
   result: ParsePayloadResult,
   sessionAuthenticated: boolean,
@@ -1579,81 +926,6 @@ function withAuthSignal(
     ...result,
     sessionAuthenticated: true,
   };
-}
-
-export function parseIncomingChatPayload(
-  envelope: unknown,
-  options: ParserOptions = {},
-): ParsePayloadResult {
-  const unwrapped = unwrapInterceptedEnvelope(envelope, options);
-  if (unwrapped.kind === "done") {
-    return unwrapped.result;
-  }
-
-  return withAuthSignal(
-    parseChatFromRecord({
-      rawPayload: unwrapped.rawPayload,
-      urls: unwrapped.urls,
-      explicitRegion: unwrapped.explicitRegion,
-      detectedAtMs: unwrapped.detectedAtMs,
-      diagnostics: unwrapped.diagnostics,
-      options,
-    }),
-    unwrapped.sessionAuthenticated,
-  );
-}
-
-function shouldRouteInterceptedPayloadToChat(
-  rawPayload: Record<string, unknown>,
-  urls: ReadonlyArray<string | undefined>,
-): boolean {
-  const hasExplicitOrderArray =
-    "order_list" in rawPayload ||
-    "orders" in rawPayload ||
-    (isPlainRecord(rawPayload["data"]) &&
-      ("order_list" in rawPayload["data"] || "orders" in rawPayload["data"]));
-
-  if (hasExplicitOrderArray) {
-    return false;
-  }
-
-  const isChatUrl = urls.some((u) => typeof u === "string" && CHAT_URL_PATTERN.test(u));
-  if (isChatUrl) {
-    return true;
-  }
-
-  const isOrderUrl = urls.some((u) => typeof u === "string" && ORDER_URL_PATTERN.test(u));
-  const nestedData = isPlainRecord(rawPayload["data"]) ? rawPayload["data"] : undefined;
-
-  const hasSpecificChatArray = CHAT_ARRAY_FIELD_NAMES.some(
-    (field) =>
-      field !== "list" &&
-      field !== "items" &&
-      (field in rawPayload || (nestedData !== undefined && field in nestedData)),
-  );
-  if (hasSpecificChatArray) {
-    return true;
-  }
-
-  const listCandidate =
-    rawPayload["list"] ??
-    rawPayload["items"] ??
-    nestedData?.["list"] ??
-    nestedData?.["items"];
-
-  if (Array.isArray(listCandidate) && listCandidate.length > 0) {
-    const first = listCandidate[0];
-    if (isPlainRecord(first) && hasAnyChatSignalKey(first)) {
-      return true;
-    }
-    return false;
-  }
-
-  if (!isOrderUrl && hasAnyChatSignalKey(rawPayload)) {
-    return true;
-  }
-
-  return false;
 }
 
 export function parseInterceptedPayload(
@@ -1673,20 +945,6 @@ export function parseInterceptedPayload(
     diagnostics,
     sessionAuthenticated,
   } = unwrapped;
-
-  if (shouldRouteInterceptedPayloadToChat(rawPayload, urls)) {
-    return withAuthSignal(
-      parseChatFromRecord({
-        rawPayload,
-        urls,
-        explicitRegion,
-        detectedAtMs,
-        diagnostics,
-        options,
-      }),
-      sessionAuthenticated,
-    );
-  }
 
   if (isUrlDisqualifiedForToProcess(urls)) {
     diagnostics.push({
@@ -1727,7 +985,7 @@ export function parseInterceptedPayload(
   }
 
   const regionId = extractRegionId(explicitRegion, urls);
-  const events: InstantOrderEvent[] = [];
+  const events: MonitoredEvent[] = [];
 
   for (const [index, rawItem] of arrayValidation.data.entries()) {
     if (!isPlainRecord(rawItem)) {
@@ -1755,7 +1013,8 @@ export function parseInterceptedPayload(
     }
 
     const shippingService = extractShippingService(order);
-    if (!shippingService || !isInstantShippingService(shippingService)) {
+    const orderKind = shippingService ? classifyShippingService(shippingService) : null;
+    if (!shippingService || !orderKind) {
       continue;
     }
 
@@ -1781,8 +1040,8 @@ export function parseInterceptedPayload(
     const pickupSla = scrubBuyerPii(rawPickupSla);
     const itemSummary = extractItemSummary(order);
 
-    const candidateEvent = InstantOrderEventSchema.safeParse({
-      kind: "instant-order",
+    const builtEvent = buildOrderEvent({
+      kind: orderKind,
       regionId,
       orderSn,
       shippingService,
@@ -1792,13 +1051,13 @@ export function parseInterceptedPayload(
       detectionSource: "network-intercept",
     });
 
-    if (candidateEvent.success) {
-      events.push(candidateEvent.data);
+    if (builtEvent) {
+      events.push(builtEvent);
     } else {
       diagnostics.push({
         level: "warn",
         code: "INVALID_EVENT_OUTPUT",
-        message: `Emitted InstantOrderEvent failed schema validation for order '${orderSn}'.`,
+        message: `Emitted ${orderKind} failed schema validation for order '${orderSn}'.`,
       });
     }
   }
@@ -1814,196 +1073,97 @@ export function parseInterceptedPayload(
 }
 
 const DomOrderRowSchema = z.object({
-  orderSn: z.string().optional(),
-  shippingService: z.string().optional(),
-  pickupSla: z.string().optional(),
-  itemSummary: z.string().optional(),
-  statusText: z.string().optional(),
-  text: z.string().optional(),
+  orderSn: z.string().nullish(),
+  shippingService: z.string().nullish(),
+  pickupSla: z.string().nullish(),
+  itemSummary: z.string().nullish(),
+  statusText: z.string().nullish(),
+  text: z.string().nullish(),
 });
 
 const DomFallbackSnapshotSchema = z.object({
-  url: z.string().optional(),
-  pageUrl: z.string().optional(),
-  regionId: z.string().optional(),
-  detectedAtMs: z.number().int().nonnegative().optional(),
-  bannerText: z.string().optional(),
-  topBannerText: z.string().optional(),
-  activeTab: z.string().optional(),
-  rows: z.array(z.unknown()).optional(),
-  orders: z.array(z.unknown()).optional(),
-  pageText: z.string().optional(),
-});
-
-const DomChatFallbackSchema = z.object({
-  chatUnreadCount: NonNegativeIntSchema.optional(),
-  chat_unread_count: NonNegativeIntSchema.optional(),
-  unreadChatCount: NonNegativeIntSchema.optional(),
-  unread_chat_count: NonNegativeIntSchema.optional(),
-  buyerChatUnreadCount: NonNegativeIntSchema.optional(),
-  buyer_chat_unread_count: NonNegativeIntSchema.optional(),
-  chatBadgeCount: NonNegativeIntSchema.optional(),
-  chat_badge_count: NonNegativeIntSchema.optional(),
-  unreadCount: NonNegativeIntSchema.optional(),
-  unread_count: NonNegativeIntSchema.optional(),
-  previousChatUnreadCount: NonNegativeIntSchema.optional(),
-  previous_chat_unread_count: NonNegativeIntSchema.optional(),
-  previousUnreadCount: NonNegativeIntSchema.optional(),
-  previous_unread_count: NonNegativeIntSchema.optional(),
-  prevUnreadCount: NonNegativeIntSchema.optional(),
-  prev_unread_count: NonNegativeIntSchema.optional(),
-  chatCategory: z.string().optional(),
-  category: z.string().optional(),
-  chatSenderType: z.string().optional(),
-  senderType: z.string().optional(),
-  sender_type: z.string().optional(),
-  chatBuyerName: z.string().optional(),
-  buyerName: z.string().optional(),
-  buyer_name: z.string().optional(),
-  chatConversationId: IdLikeSchema.optional(),
-  conversationId: IdLikeSchema.optional(),
-  conversation_id: IdLikeSchema.optional(),
+  url: z.string().nullish(),
+  pageUrl: z.string().nullish(),
+  regionId: z.string().nullish(),
+  detectedAtMs: z.number().int().nonnegative().nullish(),
+  bannerText: z.string().nullish(),
+  topBannerText: z.string().nullish(),
+  activeTab: z.string().nullish(),
+  rows: z.array(z.unknown()).nullish(),
+  orders: z.array(z.unknown()).nullish(),
+  pageText: z.string().nullish(),
 });
 
 const ORDER_SN_LABEL_PATTERN = /No\.?\s*Pesanan\s*:?\s*([A-Z0-9]{8,24})/i;
 const ORDER_SN_TOKEN_PATTERN = /\b(\d{6}[A-Z0-9]{6,16})\b/;
-const PICKUP_SLA_TEXT_PATTERN = /\b(Atur\s+pickup\s+dalam\s+[^|\n;]+)/i;
+const PICKUP_SLA_TEXT_PATTERN = /\b(Atur\s+pickup\s+(?:dalam|sebelum)\s+[^|\n;]+)/i;
 const DOM_DISQUALIFIED_ROW_PATTERN =
   /\b(telah\s+diproses|belum\s+bayar|menunggu\s+pembayaran|dibatalkan|selesai|processed|unpaid)\b/i;
 
-function extractDomChatEvents(
-  snapshot: Record<string, unknown>,
-  regionId: SellerRegionId,
-  detectedAtMs: number,
-  diagnostics: ParseDiagnostic[],
-  options: ParserOptions,
-): { events: IncomingChatEvent[]; trackedUnreadCount: number | null; handledChatFields: boolean } {
-  const baseline = resolveBaselineOption(options);
-  const parsedChat = DomChatFallbackSchema.safeParse(snapshot);
-  if (!parsedChat.success) {
-    diagnostics.push({
-      level: "warn",
-      code: "INVALID_DOM_CHAT_SNAPSHOT",
-      message: "DOM fallback chat badge observation failed Zod validation.",
-    });
-    return { events: [], trackedUnreadCount: baseline, handledChatFields: true };
+function normalizeSpaces(value: string): string {
+  return value.replace(/\s+/g, " ").trim();
+}
+
+function isLikelyProductLine(segment: string): boolean {
+  return /\(\s*x\d+\s*\)\s*$/i.test(segment.trim());
+}
+
+function extractDomServiceFromText(
+  rawText: string,
+  itemSummary?: string,
+): { kind: OrderTierKind; shippingService: string } | null {
+  let candidateText = rawText;
+  if (itemSummary && itemSummary.trim().length > 0) {
+    candidateText = candidateText.split(itemSummary.trim()).join(" ");
   }
 
-  const chat = parsedChat.data;
-  const unreadCount = firstDefinedNumber([
-    chat.chatUnreadCount,
-    chat.chat_unread_count,
-    chat.unreadChatCount,
-    chat.unread_chat_count,
-    chat.buyerChatUnreadCount,
-    chat.buyer_chat_unread_count,
-    chat.chatBadgeCount,
-    chat.chat_badge_count,
-    chat.unreadCount,
-    chat.unread_count,
-  ]);
+  const segments = candidateText
+    .split(/[|\n;•·]+/)
+    .map((segment) => normalizeSpaces(segment))
+    .filter((segment) => segment.length > 0);
 
-  const snapshotPrevious = firstDefinedNumber([
-    chat.previousChatUnreadCount,
-    chat.previous_chat_unread_count,
-    chat.previousUnreadCount,
-    chat.previous_unread_count,
-    chat.prevUnreadCount,
-    chat.prev_unread_count,
-  ]);
+  // Pass 1: exact standalone shipping-service segment (immune to product-name overlap in other segments)
+  for (const segment of segments) {
+    if (EXACT_SAME_DAY_SEGMENT_PATTERN.test(segment)) {
+      return { kind: "same-day-order", shippingService: segment };
+    }
+    if (EXACT_INSTANT_SEGMENT_PATTERN.test(segment)) {
+      return { kind: "instant-order", shippingService: segment };
+    }
+  }
 
-  const conversationId = extractIdString([
-    chat.chatConversationId,
-    chat.conversationId,
-    chat.conversation_id,
-  ]);
-  const buyerName = scrubBuyerPii(
-    firstNonEmptyString([chat.chatBuyerName, chat.buyerName, chat.buyer_name]),
+  const hasStandardCourierSegment = segments.some((segment) =>
+    STANDARD_COURIER_SEGMENT_PATTERN.test(segment),
   );
 
-  const hasChatFields =
-    unreadCount !== undefined ||
-    snapshotPrevious !== undefined ||
-    conversationId !== undefined ||
-    buyerName !== undefined ||
-    chat.chatCategory !== undefined ||
-    chat.category !== undefined ||
-    chat.chatSenderType !== undefined ||
-    chat.senderType !== undefined ||
-    chat.sender_type !== undefined;
-
-  if (!hasChatFields) {
-    return { events: [], trackedUnreadCount: baseline, handledChatFields: false };
-  }
-
-  for (const cat of [chat.chatCategory, chat.category]) {
-    if (cat && EXCLUDED_CHAT_CATEGORIES.has(normalizeCategoryToken(cat))) {
-      return { events: [], trackedUnreadCount: baseline, handledChatFields: true };
+  // Pass 2: courier-prefixed shipping service inside non-product segments
+  for (const segment of segments) {
+    if (isLikelyProductLine(segment) || STANDARD_COURIER_SEGMENT_PATTERN.test(segment)) {
+      continue;
     }
-  }
-  for (const sender of [chat.chatSenderType, chat.senderType, chat.sender_type]) {
-    if (sender && EXCLUDED_CHAT_SENDERS.has(normalizeCategoryToken(sender))) {
-      return { events: [], trackedUnreadCount: baseline, handledChatFields: true };
-    }
-  }
-
-  if (unreadCount === undefined) {
-    return { events: [], trackedUnreadCount: baseline, handledChatFields: true };
-  }
-
-  const effectiveBaseline = baseline ?? snapshotPrevious ?? null;
-
-  if (effectiveBaseline === null) {
-    if (unreadCount > 0) {
-      const built = IncomingChatEventSchema.safeParse({
-        kind: "incoming-chat",
-        regionId,
-        conversationId,
-        buyerName,
-        unreadCount,
-        unreadDelta: unreadCount,
-        detectedAtMs,
-        detectionSource: "dom-fallback",
-      });
-      updateChatUnreadState(options, unreadCount);
+    const courierSameDay = SAME_DAY_COURIER_TEXT_PATTERN.exec(segment);
+    if (courierSameDay?.[1]) {
       return {
-        events: built.success ? [built.data] : [],
-        trackedUnreadCount: unreadCount,
-        handledChatFields: true,
+        kind: "same-day-order",
+        shippingService: normalizeSpaces(courierSameDay[1]),
       };
     }
-    updateChatUnreadState(options, 0);
-    return { events: [], trackedUnreadCount: 0, handledChatFields: true };
-  }
-
-  if (unreadCount <= effectiveBaseline) {
-    if (unreadCount < effectiveBaseline) {
-      updateChatUnreadState(options, unreadCount);
+    if (!hasStandardCourierSegment) {
+      const instantMatch =
+        segment.match(INSTANT_SERVICE_PATTERN) ??
+        segment.match(
+          /(gosend\s+instant|go-send\s+instant|grab\s*express\s+instant|spx\s+instant|shopee\s+express\s+instant|instant\s+2\s*jam|instant\s+car)/i,
+        );
+      if (instantMatch?.[0] && !SAME_DAY_SERVICE_PATTERN.test(segment)) {
+        return {
+          kind: "instant-order",
+          shippingService: normalizeSpaces(instantMatch[0]),
+        };
+      }
     }
-    return {
-      events: [],
-      trackedUnreadCount: unreadCount < effectiveBaseline ? unreadCount : effectiveBaseline,
-      handledChatFields: true,
-    };
   }
 
-  const unreadDelta = unreadCount - effectiveBaseline;
-  const built = IncomingChatEventSchema.safeParse({
-    kind: "incoming-chat",
-    regionId,
-    conversationId,
-    buyerName,
-    unreadCount,
-    unreadDelta,
-    detectedAtMs,
-    detectionSource: "dom-fallback",
-  });
-  updateChatUnreadState(options, unreadCount);
-  return {
-    events: built.success ? [built.data] : [],
-    trackedUnreadCount: unreadCount,
-    handledChatFields: true,
-  };
+  return null;
 }
 
 export function parseDomFallbackSnapshot(
@@ -2033,9 +1193,9 @@ export function parseDomFallbackSnapshot(
   }
 
   const data = parsedSnapshot.data;
-  const urls = [data.url, data.pageUrl];
+  const urls = [data.url ?? undefined, data.pageUrl ?? undefined];
 
-  if (hasInvalidNonShopeeOrigin([data.url], data.pageUrl)) {
+  if (hasInvalidNonShopeeOrigin([data.url ?? undefined], data.pageUrl ?? undefined)) {
     diagnostics.push({
       level: "info",
       code: "NON_SHOPEE_ORIGIN",
@@ -2052,26 +1212,7 @@ export function parseDomFallbackSnapshot(
   const detectedAtMs = data.detectedAtMs ?? now();
   const events: MonitoredEvent[] = [];
 
-  const chatOutcome = extractDomChatEvents(
-    snapshot,
-    regionId,
-    detectedAtMs,
-    diagnostics,
-    options,
-  );
-  events.push(...chatOutcome.events);
-
   const rawRows = data.rows ?? data.orders;
-  const hasOrderSource = rawRows !== undefined || data.pageText !== undefined;
-
-  if (!hasOrderSource && chatOutcome.handledChatFields) {
-    return {
-      events,
-      diagnostics,
-      sessionExpired: false,
-      trackedUnreadCount: chatOutcome.trackedUnreadCount,
-    };
-  }
 
   if (isUrlDisqualifiedForToProcess(urls)) {
     diagnostics.push({
@@ -2083,17 +1224,14 @@ export function parseDomFallbackSnapshot(
       events,
       diagnostics,
       sessionExpired: false,
-      ...(chatOutcome.handledChatFields
-        ? { trackedUnreadCount: chatOutcome.trackedUnreadCount }
-        : {}),
     };
   }
 
-  if (data.activeTab !== undefined) {
-    const normalizedTab = normalizeToken(data.activeTab);
+  if (typeof data.activeTab === "string") {
+    const normalizedTab = normalizeToken(data.activeTab.replace(/\s*\(\d+\)\s*$/, ""));
     if (
       DISQUALIFIED_STATUS_VALUES.has(normalizedTab) ||
-      (normalizedTab.length > 0 && !QUALIFIED_SOURCE_VALUES.has(normalizedTab))
+      (normalizedTab.length > 0 && !QUALIFIED_ACTIVE_TAB_VALUES.has(normalizedTab))
     ) {
       diagnostics.push({
         level: "info",
@@ -2104,9 +1242,6 @@ export function parseDomFallbackSnapshot(
         events,
         diagnostics,
         sessionExpired: false,
-        ...(chatOutcome.handledChatFields
-          ? { trackedUnreadCount: chatOutcome.trackedUnreadCount }
-          : {}),
       };
     }
   }
@@ -2131,20 +1266,24 @@ export function parseDomFallbackSnapshot(
         continue;
       }
 
+      let orderKind: OrderTierKind;
       let shippingService = firstNonEmptyString([row.shippingService]);
       if (shippingService) {
-        if (!isInstantShippingService(shippingService)) {
+        const classified = classifyShippingService(shippingService);
+        if (!classified) {
           continue;
         }
+        orderKind = classified;
       } else if (row.text) {
-        if (SAME_DAY_EXCLUSION_PATTERN.test(row.text)) {
+        const extractedService = extractDomServiceFromText(
+          row.text,
+          row.itemSummary ?? undefined,
+        );
+        if (!extractedService) {
           continue;
         }
-        const serviceMatch = row.text.match(INSTANT_SERVICE_PATTERN);
-        if (!serviceMatch?.[0]) {
-          continue;
-        }
-        shippingService = serviceMatch[0].replace(/\s+/g, " ").trim();
+        orderKind = extractedService.kind;
+        shippingService = extractedService.shippingService;
       } else {
         continue;
       }
@@ -2156,6 +1295,11 @@ export function parseDomFallbackSnapshot(
         orderSn = labelMatch?.[1] ?? tokenMatch?.[1];
       }
       if (!orderSn) {
+        diagnostics.push({
+          level: "warn",
+          code: "MISSING_ORDER_SN",
+          message: `DOM row at index ${index} lacked a valid orderSn.`,
+        });
         continue;
       }
 
@@ -2165,8 +1309,8 @@ export function parseDomFallbackSnapshot(
       const pickupSla = scrubBuyerPii(rawPickupSla);
       const itemSummary = scrubBuyerPii(firstNonEmptyString([row.itemSummary]));
 
-      const candidateEvent = InstantOrderEventSchema.safeParse({
-        kind: "instant-order",
+      const builtEvent = buildOrderEvent({
+        kind: orderKind,
         regionId,
         orderSn,
         shippingService,
@@ -2176,33 +1320,30 @@ export function parseDomFallbackSnapshot(
         detectionSource: "dom-fallback",
       });
 
-      if (candidateEvent.success) {
-        events.push(candidateEvent.data);
+      if (builtEvent) {
+        events.push(builtEvent);
       }
     }
   } else if (data.pageText) {
-    if (
-      !DOM_DISQUALIFIED_ROW_PATTERN.test(data.pageText) &&
-      !SAME_DAY_EXCLUSION_PATTERN.test(data.pageText)
-    ) {
-      const serviceMatch = data.pageText.match(INSTANT_SERVICE_PATTERN);
+    if (!DOM_DISQUALIFIED_ROW_PATTERN.test(data.pageText)) {
+      const extractedService = extractDomServiceFromText(data.pageText);
       const snMatch =
         data.pageText.match(ORDER_SN_LABEL_PATTERN) ??
         data.pageText.match(ORDER_SN_TOKEN_PATTERN);
-      if (serviceMatch?.[0] && snMatch?.[1]) {
+      if (extractedService && snMatch?.[1]) {
         const slaMatch = data.pageText.match(PICKUP_SLA_TEXT_PATTERN);
-        const candidateEvent = InstantOrderEventSchema.safeParse({
-          kind: "instant-order",
+        const builtEvent = buildOrderEvent({
+          kind: extractedService.kind,
           regionId,
           orderSn: snMatch[1],
-          shippingService: serviceMatch[0].replace(/\s+/g, " ").trim(),
+          shippingService: extractedService.shippingService,
           pickupSla: scrubBuyerPii(slaMatch?.[1]),
           itemSummary: undefined,
           detectedAtMs,
           detectionSource: "dom-fallback",
         });
-        if (candidateEvent.success) {
-          events.push(candidateEvent.data);
+        if (builtEvent) {
+          events.push(builtEvent);
         }
       }
     }
@@ -2212,8 +1353,5 @@ export function parseDomFallbackSnapshot(
     events,
     diagnostics,
     sessionExpired: false,
-    ...(chatOutcome.handledChatFields
-      ? { trackedUnreadCount: chatOutcome.trackedUnreadCount }
-      : {}),
   };
 }
