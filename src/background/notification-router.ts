@@ -65,14 +65,14 @@ const ORDER_NOTIFICATION_TITLES: Record<
   { single: string; multiPrefix: string; multiSuffix: string }
 > = {
   "instant-order": {
-    single: "🚨 PESANAN INSTANT BARU",
+    single: "🚨 ORDER INSTANT BARU",
     multiPrefix: "🚨",
-    multiSuffix: "PESANAN INSTANT BARU",
+    multiSuffix: "ORDER INSTANT BARU",
   },
   "same-day-order": {
-    single: "📦 PESANAN SAME DAY",
+    single: "📦 ORDER SAME DAY",
     multiPrefix: "📦",
-    multiSuffix: "PESANAN SAME DAY",
+    multiSuffix: "ORDER SAME DAY",
   },
 };
 

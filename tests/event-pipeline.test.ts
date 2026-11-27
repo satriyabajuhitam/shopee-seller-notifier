@@ -1007,7 +1007,7 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
     ]);
     expect(channels.telegramPlans).toHaveLength(1);
     expect(channels.telegramPlans[0]?.eventKind).toBe("same-day-order");
-    expect(channels.telegramPlans[0]?.text).toContain("📦 PESANAN SAME DAY");
+    expect(channels.telegramPlans[0]?.text).toContain("📦 ORDER SAME DAY");
     expect(channels.telegramPlans[0]?.orderSns).toEqual([
       "261127AM001",
       "261127AM002",
@@ -1386,9 +1386,9 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
     ]);
     expect(channels.telegramPlans).toHaveLength(2);
     expect(channels.telegramPlans[0]?.eventKind).toBe("instant-order");
-    expect(channels.telegramPlans[0]?.text).toContain("🚨 PESANAN INSTANT BARU");
+    expect(channels.telegramPlans[0]?.text).toContain("🚨 ORDER INSTANT BARU");
     expect(channels.telegramPlans[1]?.eventKind).toBe("same-day-order");
-    expect(channels.telegramPlans[1]?.text).toContain("📦 PESANAN SAME DAY");
+    expect(channels.telegramPlans[1]?.text).toContain("📦 ORDER SAME DAY");
 
     const health = HealthStatusSchema.parse(fakeStorage.store.get(STORAGE_KEYS.healthStatus));
     expect(health.tierSchedules.instant.active).toBe(true);

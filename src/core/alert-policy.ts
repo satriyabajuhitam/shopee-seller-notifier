@@ -67,9 +67,6 @@ export type TelegramMessageBatch =
   | readonly InstantOrderEvent[]
   | readonly SameDayOrderEvent[];
 
-const ORDERS_DEEP_LINK_PATH =
-  "/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc";
-
 const ORDER_TIER_TEMPLATES: Record<
   OrderAlertKind,
   {
@@ -80,43 +77,21 @@ const ORDER_TIER_TEMPLATES: Record<
   }
 > = {
   "instant-order": {
-    telegramTitle: "🚨 PESANAN INSTANT BARU",
-    desktopSingleTitle: "🚨 PESANAN INSTANT BARU",
+    telegramTitle: "🚨 ORDER INSTANT BARU",
+    desktopSingleTitle: "🚨 ORDER INSTANT BARU",
     desktopMultiPrefix: "🚨",
-    desktopMultiSuffix: "PESANAN INSTANT BARU",
+    desktopMultiSuffix: "ORDER INSTANT BARU",
   },
   "same-day-order": {
-    telegramTitle: "📦 PESANAN SAME DAY",
-    desktopSingleTitle: "📦 PESANAN SAME DAY",
+    telegramTitle: "📦 ORDER SAME DAY",
+    desktopSingleTitle: "📦 ORDER SAME DAY",
     desktopMultiPrefix: "📦",
-    desktopMultiSuffix: "PESANAN SAME DAY",
+    desktopMultiSuffix: "ORDER SAME DAY",
   },
 };
 
 function scrubTextPii(value: string): string {
   return scrubPiiText(value, { replacement: "[REDACTED]" });
-}
-
-function formatTimestamp(detectedAtMs: number): string {
-  if (!Number.isFinite(detectedAtMs) || detectedAtMs < 0) {
-    return "-";
-  }
-  const date = new Date(detectedAtMs);
-  if (Number.isNaN(date.getTime())) {
-    return "-";
-  }
-  return date.toISOString();
-}
-
-function normalizeBaseUrl(
-  regionBaseUrl: string | undefined,
-  regionId: SellerRegionId,
-): string {
-  const candidate =
-    regionBaseUrl && regionBaseUrl.trim().length > 0
-      ? regionBaseUrl.trim()
-      : SELLER_REGIONS[regionId].baseUrl;
-  return candidate.replace(/\/+$/, "");
 }
 
 function deduplicateOrdersBySn<T extends MonitoredEvent>(
@@ -145,7 +120,6 @@ function deduplicateOrdersBySn<T extends MonitoredEvent>(
 function formatOrdersTelegram(
   kind: OrderAlertKind,
   orders: readonly MonitoredEvent[],
-  regionBaseUrl?: string,
 ): string {
   const uniqueOrders = deduplicateOrdersBySn(orders);
   const firstOrder = uniqueOrders[0];
@@ -154,40 +128,34 @@ function formatOrdersTelegram(
   }
 
   const template = ORDER_TIER_TEMPLATES[kind];
-  const baseUrl = normalizeBaseUrl(regionBaseUrl, firstOrder.regionId);
-  const deepLink = `${baseUrl}${ORDERS_DEEP_LINK_PATH}`;
   const header =
     uniqueOrders.length > 1
-      ? `${template.telegramTitle} (${uniqueOrders.length} pesanan)`
+      ? `${template.telegramTitle} (${uniqueOrders.length} order)`
       : template.telegramTitle;
 
-  const lines: string[] = [header];
-  for (const order of uniqueOrders) {
+  const orderBlocks = uniqueOrders.map((order) => {
     const courier =
       scrubTextPii(order.shippingService) || order.shippingService.trim();
-    lines.push(`• No. Pesanan: ${order.orderSn}`);
-    lines.push(`  Kurir: ${courier}`);
+    const blockLines = [
+      `- No. Pesanan: ${order.orderSn}`,
+      `- Kurir: ${courier}`,
+    ];
     if (order.pickupSla) {
       const sla = scrubTextPii(order.pickupSla);
       if (sla.length > 0) {
-        lines.push(`  Batas Pickup: ${sla}`);
+        blockLines.push(`- Batas Pickup: ${sla}`);
       }
     }
     if (order.itemSummary) {
       const summary = scrubTextPii(order.itemSummary);
       if (summary.length > 0) {
-        lines.push(`  Produk: ${summary}`);
+        blockLines.push(`- Produk: ${summary}`);
       }
     }
-  }
+    return blockLines.join("\n");
+  });
 
-  const latestDetectedMs = uniqueOrders.reduce(
-    (max, order) => (order.detectedAtMs > max ? order.detectedAtMs : max),
-    firstOrder.detectedAtMs,
-  );
-  lines.push(`Waktu: ${formatTimestamp(latestDetectedMs)}`);
-  lines.push(`Buka Pesanan: ${deepLink}`);
-  return lines.join("\n");
+  return `${header}\n${orderBlocks.join("\n\n")}`;
 }
 
 function isOrderArray(
@@ -198,7 +166,7 @@ function isOrderArray(
 
 export function formatTelegramMessage(
   batch: TelegramMessageBatch,
-  regionBaseUrl?: string,
+  _regionBaseUrl?: string,
 ): string {
   if (isOrderArray(batch)) {
     const firstOrder = batch[0];
@@ -207,9 +175,9 @@ export function formatTelegramMessage(
     }
     const kind: OrderAlertKind =
       firstOrder.kind === "same-day-order" ? "same-day-order" : "instant-order";
-    return formatOrdersTelegram(kind, batch, regionBaseUrl);
+    return formatOrdersTelegram(kind, batch);
   }
-  return formatOrdersTelegram(batch.kind, batch.orders, regionBaseUrl);
+  return formatOrdersTelegram(batch.kind, batch.orders);
 }
 
 function hasValidTelegramCredentials(config: ExtensionConfig): boolean {
@@ -339,7 +307,7 @@ function appendTierDispatchPlans(
       telegram.push({
         eventKind: kind,
         regionId,
-        text: formatOrdersTelegram(kind, orders, region.baseUrl),
+        text: formatOrdersTelegram(kind, orders),
         orderSns: orders.map((order) => order.orderSn),
         deepLinkUrl: region.ordersUrl,
       });

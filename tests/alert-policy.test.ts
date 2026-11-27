@@ -100,12 +100,18 @@ describe("Alert Policy & Message Formatter", () => {
     expect(plan.telegram).toHaveLength(1);
     expect(plan.telegram[0]?.eventKind).toBe("instant-order");
     expect(plan.telegram[0]?.orderSns).toEqual(["261127D3T4TA0C"]);
-    expect(plan.telegram[0]?.text).toContain("🚨 PESANAN INSTANT BARU");
-    expect(plan.telegram[0]?.text).toContain("261127D3T4TA0C");
-    expect(plan.telegram[0]?.text).toContain("GoSend Instant");
-    expect(plan.telegram[0]?.text).toContain(
+    expect(plan.telegram[0]?.deepLinkUrl).toBe(
       "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
     );
+    expect(plan.telegram[0]?.text).toContain("🚨 ORDER INSTANT BARU");
+    expect(plan.telegram[0]?.text).toContain("- No. Pesanan: 261127D3T4TA0C");
+    expect(plan.telegram[0]?.text).toContain("- Kurir: GoSend Instant");
+    expect(plan.telegram[0]?.text).toContain(
+      "- Batas Pickup: Atur pickup dalam 58m 36d",
+    );
+    expect(plan.telegram[0]?.text).toContain("- Produk: Kopi Arabika 250g (x2)");
+    expect(plan.telegram[0]?.text).not.toContain("Waktu:");
+    expect(plan.telegram[0]?.text).not.toContain("Buka Pesanan:");
   });
 
   it("[POL-04] coalesces three simultaneous Instant Orders into one PII-free Alert Batch Telegram DM with deep link", () => {
@@ -153,19 +159,22 @@ describe("Alert Policy & Message Formatter", () => {
       "https://seller.shopee.co.id",
     );
     expect(dm?.text).toBe(directFormatted);
-    expect(dm?.text).toContain("🚨 PESANAN INSTANT BARU (3 pesanan)");
-    expect(dm?.text).toContain("261127A00001");
-    expect(dm?.text).toContain("261127A00002");
-    expect(dm?.text).toContain("261127A00003");
-    expect(dm?.text).toContain("GoSend Instant");
-    expect(dm?.text).toContain("GrabExpress Instant");
-    expect(dm?.text).toContain("SPX Instant");
-    expect(dm?.text).toContain("Atur pickup dalam 58m");
-    expect(dm?.text).toContain("Kopi Arabika 250g (x2)");
-    expect(dm?.text).toContain("2024-11-27");
-    expect(dm?.text).toContain(
+    expect(dm?.deepLinkUrl).toBe(
       "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
     );
+    expect(dm?.text).toContain("🚨 ORDER INSTANT BARU (3 order)");
+    expect(dm?.text).toContain("- No. Pesanan: 261127A00001");
+    expect(dm?.text).toContain("- No. Pesanan: 261127A00002");
+    expect(dm?.text).toContain("- No. Pesanan: 261127A00003");
+    expect(dm?.text).toContain("- Kurir: GoSend Instant");
+    expect(dm?.text).toContain("- Kurir: GrabExpress Instant");
+    expect(dm?.text).toContain("- Kurir: SPX Instant");
+    expect(dm?.text).toContain("- Batas Pickup: Atur pickup dalam 58m");
+    expect(dm?.text).toContain("- Produk: Kopi Arabika 250g (x2)");
+    expect(dm?.text).toContain("\n\n- No. Pesanan: 261127A00002");
+    expect(dm?.text).toContain("\n\n- No. Pesanan: 261127A00003");
+    expect(dm?.text).not.toContain("Waktu:");
+    expect(dm?.text).not.toContain("Buka Pesanan:");
     expect(dm?.text).not.toContain("+628123456789");
     expect(dm?.text).not.toContain("Jl. Sudirman No. 10");
   });
@@ -227,7 +236,7 @@ describe("Alert Policy & Message Formatter", () => {
     expect(plan.desktop[0]).toEqual({
       eventKind: "instant-order",
       regionId: "seller.shopee.co.id",
-      title: "🚨 2 PESANAN INSTANT BARU",
+      title: "🚨 2 ORDER INSTANT BARU",
       message: "Pesanan: 261127IN01, 261127IN02",
       targetUrl:
         "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
@@ -236,7 +245,7 @@ describe("Alert Policy & Message Formatter", () => {
     expect(plan.desktop[1]).toEqual({
       eventKind: "same-day-order",
       regionId: "seller.shopee.co.id",
-      title: "📦 2 PESANAN SAME DAY",
+      title: "📦 2 ORDER SAME DAY",
       message: "Pesanan: 261127SD01, 261127SD02",
       targetUrl:
         "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
@@ -266,10 +275,14 @@ describe("Alert Policy & Message Formatter", () => {
 
     expect(instantBatch?.eventKind).toBe("instant-order");
     expect(instantBatch?.orderSns).toEqual(["261127IN01", "261127IN02"]);
-    expect(instantBatch?.text).toContain("🚨 PESANAN INSTANT BARU (2 pesanan)");
-    expect(instantBatch?.text).not.toContain("PESANAN SAME DAY");
+    expect(instantBatch?.text).toContain("🚨 ORDER INSTANT BARU (2 order)");
+    expect(instantBatch?.text).toContain("- No. Pesanan: 261127IN01");
+    expect(instantBatch?.text).toContain("\n\n- No. Pesanan: 261127IN02");
+    expect(instantBatch?.text).not.toContain("ORDER SAME DAY");
     expect(instantBatch?.text).not.toContain("261127SD01");
     expect(instantBatch?.text).not.toContain("261127SD02");
+    expect(instantBatch?.text).not.toContain("Waktu:");
+    expect(instantBatch?.text).not.toContain("Buka Pesanan:");
 
     expect(sameDayBatch?.eventKind).toBe("same-day-order");
     expect(sameDayBatch?.orderSns).toEqual(["261127SD01", "261127SD02"]);
@@ -282,18 +295,18 @@ describe("Alert Policy & Message Formatter", () => {
         "https://seller.shopee.co.id",
       ),
     );
-    expect(sameDayBatch?.text).toContain("📦 PESANAN SAME DAY (2 pesanan)");
-    expect(sameDayBatch?.text).toContain("261127SD01");
-    expect(sameDayBatch?.text).toContain("261127SD02");
-    expect(sameDayBatch?.text).toContain("SPX Same Day");
-    expect(sameDayBatch?.text).toContain("GrabExpress Same Day");
-    expect(sameDayBatch?.text).toContain("Atur pickup sebelum 15:00");
-    expect(sameDayBatch?.text).toContain("Matcha Latte 1L (x1)");
-    expect(sameDayBatch?.text).toContain("2024-11-27");
+    expect(sameDayBatch?.text).toContain("📦 ORDER SAME DAY (2 order)");
+    expect(sameDayBatch?.text).toContain("- No. Pesanan: 261127SD01");
+    expect(sameDayBatch?.text).toContain("\n\n- No. Pesanan: 261127SD02");
+    expect(sameDayBatch?.text).toContain("- Kurir: SPX Same Day");
+    expect(sameDayBatch?.text).toContain("- Kurir: GrabExpress Same Day");
     expect(sameDayBatch?.text).toContain(
-      "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
+      "- Batas Pickup: Atur pickup sebelum 15:00",
     );
-    expect(sameDayBatch?.text).not.toContain("PESANAN INSTANT");
+    expect(sameDayBatch?.text).toContain("- Produk: Matcha Latte 1L (x1)");
+    expect(sameDayBatch?.text).not.toContain("Waktu:");
+    expect(sameDayBatch?.text).not.toContain("Buka Pesanan:");
+    expect(sameDayBatch?.text).not.toContain("ORDER INSTANT");
     expect(sameDayBatch?.text).not.toContain("261127IN01");
     expect(sameDayBatch?.text).not.toContain("+628111222333");
     expect(sameDayBatch?.text).not.toContain("Jl. Thamrin No. 88");
@@ -303,10 +316,10 @@ describe("Alert Policy & Message Formatter", () => {
       context,
       config,
     );
-    expect(singleSameDayPlan.desktop[0]?.title).toBe("📦 PESANAN SAME DAY");
+    expect(singleSameDayPlan.desktop[0]?.title).toBe("📦 ORDER SAME DAY");
     expect(singleSameDayPlan.desktop[0]?.eventKind).toBe("same-day-order");
     expect(singleSameDayPlan.telegram[0]?.text.split("\n")[0]).toBe(
-      "📦 PESANAN SAME DAY",
+      "📦 ORDER SAME DAY",
     );
     expect(formatTelegramMessage([sameDayOrders[0]!])).toBe(
       singleSameDayPlan.telegram[0]?.text,
@@ -522,9 +535,9 @@ describe("Alert Policy & Message Formatter", () => {
       [myOrder],
       "https://seller.shopee.com.my///",
     );
-    expect(trailingSlashFormatted).toContain(
-      "Buka Pesanan: https://seller.shopee.com.my/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
-    );
+    expect(trailingSlashFormatted).toContain("🚨 ORDER INSTANT BARU");
+    expect(trailingSlashFormatted).toContain("- No. Pesanan: 261127MY001");
+    expect(trailingSlashFormatted).not.toContain("Buka Pesanan:");
   });
 
   it("scrubs multi-region buyer PII, normalizes embedded newlines, and omits empty scrubbed optional lines", () => {
@@ -533,7 +546,7 @@ describe("Alert Policy & Message Formatter", () => {
       shippingService: "GrabExpress Instant",
       pickupSla: "Pickup before 14:00\nTelp: +65 9123 4567",
       itemSummary:
-        "Matcha\n• No. Pesanan: SPOOF\tAddress: 123 Orchard Road | Komplek Melati Blok B2",
+        "Matcha\n- No. Pesanan: SPOOF\tAddress: 123 Orchard Road | Komplek Melati Blok B2",
     });
 
     const orderText = formatTelegramMessage([order]);
@@ -541,8 +554,8 @@ describe("Alert Policy & Message Formatter", () => {
     expect(orderText).not.toContain("123 Orchard Road");
     expect(orderText).not.toContain("Komplek Melati Blok B2");
     expect(orderText).not.toContain("SPOOF\n");
-    expect(orderText).toContain("Batas Pickup: Pickup before 14:00 [REDACTED]");
-    expect(orderText).not.toContain("\n• No. Pesanan: SPOOF");
+    expect(orderText).toContain("- Batas Pickup: Pickup before 14:00 [REDACTED]");
+    expect(orderText).not.toContain("\n- No. Pesanan: SPOOF");
 
     const whitespaceOptionalOrder = makeOrder("261127WS01", {
       pickupSla: "   ",
@@ -582,12 +595,14 @@ describe("Alert Policy & Message Formatter", () => {
 
     const dupPlan = decideAlertDispatch([dupA, dupB], context, config);
     expect(dupPlan.desktop).toHaveLength(1);
-    expect(dupPlan.desktop[0]?.title).toBe("🚨 PESANAN INSTANT BARU");
+    expect(dupPlan.desktop[0]?.title).toBe("🚨 ORDER INSTANT BARU");
     expect(dupPlan.desktop[0]?.orderSns).toEqual(["261127DUP01"]);
     expect(dupPlan.telegram).toHaveLength(1);
     expect(dupPlan.telegram[0]?.orderSns).toEqual(["261127DUP01"]);
-    expect(dupPlan.telegram[0]?.text).toContain("Atur pickup dalam 20m");
-    expect(dupPlan.telegram[0]?.text).toContain("Waktu: -");
+    expect(dupPlan.telegram[0]?.text).toContain("- No. Pesanan: 261127DUP01");
+    expect(dupPlan.telegram[0]?.text).toContain("- Batas Pickup: Atur pickup dalam 20m");
+    expect(dupPlan.telegram[0]?.text).not.toContain("Waktu:");
+    expect(dupPlan.telegram[0]?.text).not.toContain("Buka Pesanan:");
   });
 
   it("respects individual channel toggles and does not emit missing-credentials warnings when all events are suppressed", () => {

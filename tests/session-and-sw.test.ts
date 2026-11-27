@@ -2162,7 +2162,7 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
     );
 
     expect(env.createdNotifications).toHaveLength(1);
-    expect(env.createdNotifications[0]?.title).toContain("PESANAN SAME DAY");
+    expect(env.createdNotifications[0]?.title).toContain("ORDER SAME DAY");
     expect(env.offscreenCommands).toEqual([
       {
         type: OFFSCREEN_AUDIO_MESSAGE_TYPE,
@@ -2172,7 +2172,7 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
       },
     ]);
     expect(env.fetchCalls).toHaveLength(1);
-    expect(env.fetchCalls[0]?.bodyText).toContain("PESANAN SAME DAY");
+    expect(env.fetchCalls[0]?.bodyText).toContain("ORDER SAME DAY");
     expect(env.fetchCalls[0]?.bodyText).toContain("261127WAKEUP1");
   });
 
@@ -2372,6 +2372,6 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
     );
 
     expect(env.createdNotifications).toHaveLength(1);
-    expect(env.createdNotifications[0]?.title).toContain("PESANAN SAME DAY");
+    expect(env.createdNotifications[0]?.title).toContain("ORDER SAME DAY");
   });
 });

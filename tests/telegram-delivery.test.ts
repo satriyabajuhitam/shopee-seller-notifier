@@ -194,15 +194,15 @@ describe("Telegram Direct Bot API Client, Retry Dispatcher & Fail-Fast Diagnosti
     );
     expect(orderPayload.chat_id).toBe(TEST_CHAT_ID);
     expect(orderPayload.parse_mode).toBeUndefined();
-    expect(orderPayload.text).toContain("🚨 PESANAN INSTANT BARU");
-    expect(orderPayload.text).toContain("261127D3T4TA0C");
-    expect(orderPayload.text).toContain("GoSend Instant");
-    expect(orderPayload.text).toContain("Atur pickup dalam 58m 36d");
-    expect(orderPayload.text).toContain("Kopi Arabika 250g (x2)");
-    expect(orderPayload.text).toContain("2024-11-27");
+    expect(orderPayload.text).toContain("🚨 ORDER INSTANT BARU");
+    expect(orderPayload.text).toContain("- No. Pesanan: 261127D3T4TA0C");
+    expect(orderPayload.text).toContain("- Kurir: GoSend Instant");
     expect(orderPayload.text).toContain(
-      "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
+      "- Batas Pickup: Atur pickup dalam 58m 36d",
     );
+    expect(orderPayload.text).toContain("- Produk: Kopi Arabika 250g (x2)");
+    expect(orderPayload.text).not.toContain("Waktu:");
+    expect(orderPayload.text).not.toContain("Buka Pesanan:");
     expect(orderPayload.text).not.toContain("+628123456789");
     expect(orderPayload.text).not.toContain("Jl. Sudirman No. 10");
 
@@ -946,15 +946,15 @@ describe("Telegram Direct Bot API Client, Retry Dispatcher & Fail-Fast Diagnosti
     const batchPayload = TelegramSendBodySchema.parse(
       JSON.parse(fetchCalls[0]?.body ?? "{}"),
     );
-    expect(batchPayload.text).toContain("📦 PESANAN SAME DAY");
-    expect(batchPayload.text).toContain("261127SD0001");
-    expect(batchPayload.text).toContain("SPX Same Day");
-    expect(batchPayload.text).toContain("Atur pickup sebelum 15:00");
-    expect(batchPayload.text).toContain("Matcha Latte 1L (x1)");
-    expect(batchPayload.text).toContain("2024-11-27");
+    expect(batchPayload.text).toContain("📦 ORDER SAME DAY");
+    expect(batchPayload.text).toContain("- No. Pesanan: 261127SD0001");
+    expect(batchPayload.text).toContain("- Kurir: SPX Same Day");
     expect(batchPayload.text).toContain(
-      "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
+      "- Batas Pickup: Atur pickup sebelum 15:00",
     );
+    expect(batchPayload.text).toContain("- Produk: Matcha Latte 1L (x1)");
+    expect(batchPayload.text).not.toContain("Waktu:");
+    expect(batchPayload.text).not.toContain("Buka Pesanan:");
     expect(batchPayload.text).not.toContain("+6281299988877");
     expect(batchPayload.text).not.toContain("Jl. Thamrin No. 5");
 
@@ -971,8 +971,8 @@ describe("Telegram Direct Bot API Client, Retry Dispatcher & Fail-Fast Diagnosti
     const sameDayPlanPayload = TelegramSendBodySchema.parse(
       JSON.parse(fetchCalls[2]?.body ?? "{}"),
     );
-    expect(sameDayPlanPayload.text).toContain("📦 PESANAN SAME DAY");
-    expect(sameDayPlanPayload.text).toContain("261127SD0002");
+    expect(sameDayPlanPayload.text).toContain("📦 ORDER SAME DAY");
+    expect(sameDayPlanPayload.text).toContain("- No. Pesanan: 261127SD0002");
 
     const health = HealthStatusSchema.parse(
       fakeStorage.store.get(STORAGE_KEYS.healthStatus),
@@ -1169,7 +1169,7 @@ describe("Telegram Direct Bot API Client, Retry Dispatcher & Fail-Fast Diagnosti
       alarmName: "telegram-retry:tg-instant-1",
       eventKind: "instant-order",
       regionId: "seller.shopee.co.id",
-      text: "🚨 PESANAN INSTANT BARU",
+      text: "🚨 ORDER INSTANT BARU",
       attempt: 1,
       maxAttempts: 3,
       createdAtMs: BASE_NOW_MS,
@@ -1181,7 +1181,7 @@ describe("Telegram Direct Bot API Client, Retry Dispatcher & Fail-Fast Diagnosti
       id: "tg-sameday-1",
       alarmName: "telegram-retry:tg-sameday-1",
       eventKind: "same-day-order",
-      text: "📦 PESANAN SAME DAY",
+      text: "📦 ORDER SAME DAY",
     };
     const validTestJob = {
       ...validInstantJob,
@@ -1277,11 +1277,13 @@ describe("Telegram Direct Bot API Client, Retry Dispatcher & Fail-Fast Diagnosti
     const results = await dispatchPlans(plan);
     expect(results.map((r) => r.outcome)).toEqual(["sent"]);
     expect(sentTexts).toHaveLength(1);
-    expect(sentTexts[0]).toContain("📦 PESANAN SAME DAY");
-    expect(sentTexts[0]).toContain("261127SDNOOPT");
-    expect(sentTexts[0]).toContain("SPX Same Day");
+    expect(sentTexts[0]).toContain("📦 ORDER SAME DAY");
+    expect(sentTexts[0]).toContain("- No. Pesanan: 261127SDNOOPT");
+    expect(sentTexts[0]).toContain("- Kurir: SPX Same Day");
     expect(sentTexts[0]).not.toContain("Batas Pickup:");
     expect(sentTexts[0]).not.toContain("Produk:");
+    expect(sentTexts[0]).not.toContain("Waktu:");
+    expect(sentTexts[0]).not.toContain("Buka Pesanan:");
   });
 
   it("[ERR-TG-02] handles Same Day Order HTML HTTP 502 and HTTP 429 without retry_after via bounded backoff and redacts Bot Token", async () => {

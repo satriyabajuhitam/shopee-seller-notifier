@@ -210,7 +210,7 @@ describe("Desktop Notification Click Router & MV3 Offscreen Audio Player", () =>
 
     const orderPayload = fakeNotifications.created.get(orderNotificationId);
     expect(orderPayload).toBeDefined();
-    expect(orderPayload?.title).toBe("🚨 PESANAN INSTANT BARU");
+    expect(orderPayload?.title).toBe("🚨 ORDER INSTANT BARU");
     expect(orderPayload?.message).toContain("261127D3T4TA0C");
     expect(orderPayload?.message).toContain("GoSend Instant");
     expect(orderPayload?.message).not.toMatch(/\+62|Jl\./i);
@@ -230,7 +230,7 @@ describe("Desktop Notification Click Router & MV3 Offscreen Audio Player", () =>
 
     const sameDayNotificationId = await router.notifySameDayOrder(buildSameDayOrder());
     const sameDayPayload = fakeNotifications.created.get(sameDayNotificationId);
-    expect(sameDayPayload?.title).toBe("📦 PESANAN SAME DAY");
+    expect(sameDayPayload?.title).toBe("📦 ORDER SAME DAY");
     expect(sameDayPayload?.message).toContain("261127SD0001");
     expect(sameDayPayload?.message).toContain("SPX Same Day");
     expect(sameDayPayload?.message).not.toMatch(/\+62|Jl\./i);
@@ -250,7 +250,7 @@ describe("Desktop Notification Click Router & MV3 Offscreen Audio Player", () =>
     const sameDayBatchPayload = sameDayBatchId
       ? fakeNotifications.created.get(sameDayBatchId)
       : undefined;
-    expect(sameDayBatchPayload?.title).toBe("📦 2 PESANAN SAME DAY");
+    expect(sameDayBatchPayload?.title).toBe("📦 2 ORDER SAME DAY");
     expect(sameDayBatchPayload?.message).toContain("261127SD0001, 261127SD0002");
 
     if (sameDayBatchId) {
@@ -906,7 +906,7 @@ describe("Desktop Notification Click Router & MV3 Offscreen Audio Player", () =>
     const singleBatchId = await router.notifySameDayOrderBatch([buildSameDayOrder()]);
     expect(singleBatchId).not.toBeNull();
     if (singleBatchId) {
-      expect(fakeNotifications.created.get(singleBatchId)?.title).toBe("📦 PESANAN SAME DAY");
+      expect(fakeNotifications.created.get(singleBatchId)?.title).toBe("📦 ORDER SAME DAY");
     }
 
     const largeBatchId = await router.notifySameDayOrderBatch([
@@ -918,14 +918,14 @@ describe("Desktop Notification Click Router & MV3 Offscreen Audio Player", () =>
     expect(largeBatchId).not.toBeNull();
     if (largeBatchId) {
       const largePayload = fakeNotifications.created.get(largeBatchId);
-      expect(largePayload?.title).toBe("📦 4 PESANAN SAME DAY");
+      expect(largePayload?.title).toBe("📦 4 ORDER SAME DAY");
       expect(largePayload?.message).toBe("Orders: SD-1, SD-2, SD-3 (+1 lainnya)");
     }
 
     const planId = await router.notifyDesktopPlan({
       eventKind: "same-day-order",
       regionId: "seller.shopee.com.my",
-      title: "📦 PESANAN SAME DAY",
+      title: "📦 ORDER SAME DAY",
       message: "261127SD0001 (SPX Same Day)",
       targetUrl:
         "https://seller.shopee.com.my/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
