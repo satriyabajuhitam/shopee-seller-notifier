@@ -364,12 +364,31 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
         lastSuccessAtMs: BASE_NOW_MS - 5_000,
         lastErrorMessage: null,
       },
+      tierSchedules: {
+        instant: {
+          enabled: true,
+          active: true,
+          mode: "always-on",
+          startTime: "08:00",
+          endTime: "17:00",
+          nextBoundaryMs: null,
+        },
+        sameDay: {
+          enabled: true,
+          active: false,
+          mode: "outside-window",
+          startTime: "13:30",
+          endTime: "14:00",
+          nextBoundaryMs: BASE_NOW_MS + 3_600_000,
+        },
+      },
     };
 
     const env = createPopupEnv({
       initialConfig: {
         monitoringEnabled: true,
         instantOrderEnabled: false,
+        sameDayEnabled: true,
       },
       sendMessageImpl: async (message) => {
         const type =
@@ -423,19 +442,33 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
       type: GET_HEALTH_STATUS_MESSAGE_TYPE,
     });
 
-    // 1. Verify Master On/Off and Instant Order quick toggles reflect loaded config
+    // 1. Verify Master On/Off, Instant Order, and Same Day Order quick toggles reflect loaded config with zero chat toggle
     const masterToggle = env.fakeDom.byId("toggle-monitoring");
     const orderToggle = env.fakeDom.byId("toggle-instant-order");
+    const sameDayToggle = env.fakeDom.byId("toggle-same-day-order");
 
     expect(masterToggle.checked).toBe(true);
     expect(orderToggle.checked).toBe(false);
+    expect(sameDayToggle.checked).toBe(true);
+    expect(env.fakeDom.doc.getElementById("toggle-incoming-chat")).toBeNull();
+    expect(env.fakeDom.root.textContent).not.toContain("Incoming Chat");
 
-    // 2. Verify real-time Health Status fields
+    // 2. Verify real-time Health Status fields (including per-tier schedules and zero Webchat row)
     expect(env.fakeDom.byId("health-status-section").getAttribute("data-health-mode")).toBe("live");
+    expect(env.fakeDom.doc.getElementById("status-webchat-tab")).toBeNull();
+    expect(env.fakeDom.root.textContent).not.toContain("Webchat");
     expect(env.fakeDom.byId("status-orders-tab").textContent).toContain("Open");
     expect(env.fakeDom.byId("status-session-state").textContent?.toLowerCase()).toContain(
       "authenticated",
     );
+    const instantScheduleEl = env.fakeDom.byId("status-instant-schedule");
+    expect(instantScheduleEl.textContent).toContain("Aktif");
+    expect(instantScheduleEl.textContent).toContain("24/7");
+    expect(instantScheduleEl.getAttribute("data-schedule-mode")).toBe("always-on");
+    const sameDayScheduleEl = env.fakeDom.byId("status-same-day-schedule");
+    expect(sameDayScheduleEl.textContent).toContain("Di luar jadwal");
+    expect(sameDayScheduleEl.textContent).toContain("13:30–14:00");
+    expect(sameDayScheduleEl.getAttribute("data-schedule-mode")).toBe("outside-window");
     expect(env.fakeDom.byId("status-last-check").textContent).not.toBe("Never");
     expect(env.fakeDom.byId("status-telegram").textContent?.toLowerCase()).toContain("healthy");
 
@@ -496,14 +529,20 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
       expect(env.getOpenOptionsPageCount()).toBe(1);
     });
 
-    // 7. Verify toggling switches persists updated configuration to chrome.storage.local
+    // 7. Verify toggling switches persists updated configuration and updates live tier schedules
     orderToggle.toggle(true);
+    sameDayToggle.toggle(false);
     masterToggle.toggle(false);
     const storageAdapter = createChromeLocalStorageAdapter(env.fakeStorage.area);
     await vi.waitFor(async () => {
       const saved = await loadValidatedConfig(storageAdapter);
       expect(saved.instantOrderEnabled).toBe(true);
+      expect(saved.sameDayEnabled).toBe(false);
       expect(saved.monitoringEnabled).toBe(false);
+      expect(env.fakeDom.byId("status-same-day-schedule").getAttribute("data-schedule-mode")).toBe(
+        "disabled",
+      );
+      expect(env.fakeDom.byId("status-same-day-schedule").textContent).toContain("Nonaktif");
     });
   });
 
@@ -611,21 +650,34 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
     const degradedBanner = env.fakeDom.byId("health-degraded-banner");
     expect(degradedBanner.hidden).toBe(false);
     expect(degradedBanner.textContent?.toLowerCase()).toContain("degraded");
+    expect(env.fakeDom.byId("status-instant-schedule").textContent).toContain("Unavailable");
+    expect(env.fakeDom.byId("status-instant-schedule").getAttribute("data-schedule-mode")).toBe(
+      "degraded",
+    );
+    expect(env.fakeDom.byId("status-same-day-schedule").textContent).toContain("Unavailable");
+    expect(env.fakeDom.byId("status-same-day-schedule").getAttribute("data-schedule-mode")).toBe(
+      "degraded",
+    );
 
     // Quick toggles remain preserved and interactive
     const masterToggle = env.fakeDom.byId("toggle-monitoring");
     const orderToggle = env.fakeDom.byId("toggle-instant-order");
+    const sameDayToggle = env.fakeDom.byId("toggle-same-day-order");
 
     expect(masterToggle.disabled).toBe(false);
     expect(orderToggle.disabled).toBe(false);
+    expect(sameDayToggle.disabled).toBe(false);
     expect(masterToggle.checked).toBe(true);
     expect(orderToggle.checked).toBe(false);
+    expect(sameDayToggle.checked).toBe(true);
 
     orderToggle.toggle(true);
+    sameDayToggle.toggle(false);
     const storageAdapter = createChromeLocalStorageAdapter(env.fakeStorage.area);
     await vi.waitFor(async () => {
       const saved = await loadValidatedConfig(storageAdapter);
       expect(saved.instantOrderEnabled).toBe(true);
+      expect(saved.sameDayEnabled).toBe(false);
     });
 
     // "Buka Daftar Pesanan" button remains preserved with the exact Shopee Orders target
@@ -946,5 +998,156 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
       expect(controller.getCurrentConfig().monitoringEnabled).toBe(false);
       expect(env.fakeDom.byId("toggle-feedback").hidden).toBe(true);
     });
+  });
+
+  it("[UI-01] renders in-window/disabled tier schedule statuses and keeps manual tests functional when both tiers are outside scheduled hours", async () => {
+    let currentTierSchedules: HealthStatus["tierSchedules"] = {
+      instant: {
+        enabled: true,
+        active: true,
+        mode: "in-window",
+        startTime: "08:00",
+        endTime: "17:00",
+        nextBoundaryMs: BASE_NOW_MS + 3_600_000,
+      },
+      sameDay: {
+        enabled: true,
+        active: true,
+        mode: "in-window",
+        startTime: "13:30",
+        endTime: "14:00",
+        nextBoundaryMs: BASE_NOW_MS + 900_000,
+      },
+    };
+
+    const env = createPopupEnv({
+      initialConfig: {
+        monitoringEnabled: true,
+        instantOrderEnabled: true,
+        instantScheduleEnabled: true,
+        instantScheduleStartTime: "08:00",
+        instantScheduleEndTime: "17:00",
+        sameDayEnabled: true,
+        sameDayStartTime: "13:30",
+        sameDayEndTime: "14:00",
+      },
+      sendMessageImpl: async (message) => {
+        const type =
+          typeof message === "object" && message !== null
+            ? Reflect.get(message, "type")
+            : undefined;
+        if (type === GET_HEALTH_STATUS_MESSAGE_TYPE) {
+          return {
+            ok: true,
+            healthStatus: {
+              monitoringEnabled: true,
+              ordersTabOpen: true,
+              sessionState: "authenticated",
+              lastCheckAtMs: BASE_NOW_MS,
+              lastRefreshDeferredByIdleGuard: false,
+              telegram: {
+                status: "healthy",
+                lastAttemptAtMs: BASE_NOW_MS,
+                lastSuccessAtMs: BASE_NOW_MS,
+                lastErrorMessage: null,
+              },
+              tierSchedules: currentTierSchedules,
+            },
+          };
+        }
+        if (type === TEST_DESKTOP_AUDIO_MESSAGE_TYPE) {
+          return { ok: true, notificationId: "notif-offhours-1", audioResult: { ok: true } };
+        }
+        if (type === TEST_TELEGRAM_MESSAGE_TYPE) {
+          return {
+            ok: true,
+            result: {
+              outcome: "sent",
+              attempt: 1,
+              messageId: 77,
+            },
+          };
+        }
+        return { ok: false };
+      },
+    });
+
+    const controller = await initPopupController({
+      document: env.fakeDom.doc,
+      root: env.fakeDom.root,
+      storageLocal: env.fakeStorage.area,
+      runtime: env.runtime,
+      tabs: env.tabs,
+      windows: env.windows,
+      nowMs: () => BASE_NOW_MS,
+    });
+
+    expect(env.fakeDom.byId("status-instant-schedule").textContent).toBe("Aktif (08:00–17:00)");
+    expect(env.fakeDom.byId("status-instant-schedule").getAttribute("data-schedule-mode")).toBe(
+      "in-window",
+    );
+    expect(env.fakeDom.byId("status-same-day-schedule").textContent).toBe("Aktif (13:30–14:00)");
+    expect(env.fakeDom.byId("status-same-day-schedule").getAttribute("data-schedule-mode")).toBe(
+      "in-window",
+    );
+
+    // Transition both tiers outside scheduled hours and verify manual test buttons remain enabled and functional.
+    currentTierSchedules = {
+      instant: {
+        enabled: true,
+        active: false,
+        mode: "outside-window",
+        startTime: "08:00",
+        endTime: "17:00",
+        nextBoundaryMs: BASE_NOW_MS + 18_000_000,
+      },
+      sameDay: {
+        enabled: true,
+        active: false,
+        mode: "outside-window",
+        startTime: "13:30",
+        endTime: "14:00",
+        nextBoundaryMs: BASE_NOW_MS + 36_000_000,
+      },
+    };
+    await controller.refreshHealthStatus();
+
+    expect(env.fakeDom.byId("status-instant-schedule").textContent).toContain("Di luar jadwal");
+    expect(env.fakeDom.byId("status-instant-schedule").textContent).toContain("08:00–17:00");
+    expect(env.fakeDom.byId("status-same-day-schedule").textContent).toContain("Di luar jadwal");
+    expect(env.fakeDom.byId("status-same-day-schedule").textContent).toContain("13:30–14:00");
+
+    const desktopBtn = env.fakeDom.byId("test-desktop-audio-btn");
+    const telegramBtn = env.fakeDom.byId("test-telegram-btn");
+    expect(desktopBtn.disabled).toBe(false);
+    expect(telegramBtn.disabled).toBe(false);
+
+    desktopBtn.click();
+    telegramBtn.click();
+
+    await vi.waitFor(() => {
+      expect(env.fakeDom.byId("test-desktop-audio-feedback").getAttribute("data-status")).toBe(
+        "pass",
+      );
+      expect(env.fakeDom.byId("test-telegram-feedback").getAttribute("data-status")).toBe("pass");
+    });
+
+    // Disabled Instant tier renders Nonaktif cleanly.
+    currentTierSchedules = {
+      ...currentTierSchedules,
+      instant: {
+        enabled: false,
+        active: false,
+        mode: "disabled",
+        startTime: "08:00",
+        endTime: "17:00",
+        nextBoundaryMs: null,
+      },
+    };
+    await controller.refreshHealthStatus();
+    expect(env.fakeDom.byId("status-instant-schedule").textContent).toBe("Nonaktif");
+    expect(env.fakeDom.byId("status-instant-schedule").getAttribute("data-schedule-mode")).toBe(
+      "disabled",
+    );
   });
 });
