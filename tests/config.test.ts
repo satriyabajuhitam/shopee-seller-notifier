@@ -4,12 +4,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import {
   createSellerRegionPermissionsAdapter,
+  createWhatsAppGatewayPermissionsAdapter,
+  extractWhatsAppGatewayOriginPattern,
   type ChromePermissionsApi,
   type ChromeScriptingApi,
   type RegisteredContentScriptDescriptor,
 } from "../src/adapters/chrome-permissions.js";
 import { createChromeLocalStorageAdapter } from "../src/adapters/chrome-storage.js";
 import {
+  appendDiagnosticLog,
   loadDiagnosticLog,
   loadValidatedConfig,
   parseConfigWithRecovery,
@@ -18,15 +21,26 @@ import {
 } from "../src/core/config.js";
 import {
   classifySellerCenterTabUrl,
+  collectWhatsAppSecretTokens,
+  DEFAULT_EXTENSION_CONFIG,
   DEFAULT_HEALTH_STATUS,
   DEFAULT_SELLER_REGION_ID,
+  DiagnosticLogCategorySchema,
+  encodeUtf8Base64,
+  extractWhatsAppGatewayOriginPattern as extractWhatsAppOriginFromContracts,
+  hasValidWhatsAppSettings,
   HealthStatusSchema,
   MonitoredEventSchema,
+  normalizeWhatsAppGatewayUrl,
   OPTIONAL_SELLER_REGION_IDS,
+  redactWhatsAppSecrets,
   SameDayOrderEventSchema,
   SELLER_REGIONS,
   STORAGE_KEYS,
   TELEGRAM_API_ORIGIN_PATTERN,
+  TestWhatsAppResponseSchema,
+  WHATSAPP_OPTIONAL_HOST_PERMISSIONS,
+  WhatsAppDeliveryHealthSchema,
 } from "../src/core/contracts.js";
 
 function createFakeStorageArea(initial: Record<string, unknown> = {}) {
@@ -93,6 +107,17 @@ describe("Configuration Contracts, Storage Isolation & Seller Region Permissions
       telegramEnabled: false,
       telegramBotToken: "",
       telegramChatId: "",
+      whatsappEnabled: false,
+      whatsappGatewayUrl: "",
+      whatsappUsername: "",
+      whatsappPassword: "",
+      whatsappTargetPhone: "",
+    });
+    expect(DEFAULT_HEALTH_STATUS.whatsapp).toEqual({
+      status: "unconfigured",
+      lastAttemptAtMs: null,
+      lastSuccessAtMs: null,
+      lastErrorMessage: null,
     });
     expect("webchatTabOpen" in DEFAULT_HEALTH_STATUS).toBe(false);
     expect(DEFAULT_HEALTH_STATUS.tierSchedules).toEqual({
@@ -505,9 +530,10 @@ describe("Configuration Contracts, Storage Isolation & Seller Region Permissions
       SELLER_REGIONS[DEFAULT_SELLER_REGION_ID].originPattern,
       TELEGRAM_API_ORIGIN_PATTERN,
     ]);
-    expect(manifest.optional_host_permissions).toEqual(
-      OPTIONAL_SELLER_REGION_IDS.map((regionId) => SELLER_REGIONS[regionId].originPattern),
-    );
+    expect(manifest.optional_host_permissions).toEqual([
+      ...OPTIONAL_SELLER_REGION_IDS.map((regionId) => SELLER_REGIONS[regionId].originPattern),
+      ...WHATSAPP_OPTIONAL_HOST_PERMISSIONS,
+    ]);
     expect(manifest.background.service_worker).toBe("background/service-worker.js");
     expect(manifest.action.default_popup).toBe("src/ui/popup/popup.html");
     expect(manifest.options_page).toBe("src/ui/options/options.html");
@@ -776,5 +802,604 @@ describe("Configuration Contracts, Storage Isolation & Seller Region Permissions
     });
 
     expect(MonitoredEventSchema.parse(parsedSameDay)).toEqual(parsedSameDay);
+  });
+
+  it("[CONF-03] normalizes valid remote HTTPS and local dev WhatsApp Gateway URLs, validates targets, and accepts paired Basic Auth", async () => {
+    const fake = createFakeStorageArea();
+    const storage = createChromeLocalStorageAdapter(fake.area);
+    const defaults = await loadValidatedConfig(storage);
+
+    expect(defaults.whatsappEnabled).toBe(false);
+    expect(defaults.whatsappGatewayUrl).toBe("");
+    expect(defaults.whatsappUsername).toBe("");
+    expect(defaults.whatsappPassword).toBe("");
+    expect(defaults.whatsappTargetPhone).toBe("");
+    expect(DEFAULT_HEALTH_STATUS.whatsapp.status).toBe("unconfigured");
+
+    expect(normalizeWhatsAppGatewayUrl("https://gateway.example.com/api/send/message/")).toBe(
+      "https://gateway.example.com/api",
+    );
+    expect(normalizeWhatsAppGatewayUrl("https://gateway.example.com/send/message")).toBe(
+      "https://gateway.example.com",
+    );
+    expect(normalizeWhatsAppGatewayUrl("https://gateway.example.com/api///")).toBe(
+      "https://gateway.example.com/api",
+    );
+    expect(normalizeWhatsAppGatewayUrl("http://localhost:3000///")).toBe(
+      "http://localhost:3000",
+    );
+    expect(normalizeWhatsAppGatewayUrl("http://127.0.0.1:8080/v1/send/message")).toBe(
+      "http://127.0.0.1:8080/v1",
+    );
+    expect(normalizeWhatsAppGatewayUrl("https://gateway.example.com:8443/my-send/message")).toBe(
+      "https://gateway.example.com:8443/my-send/message",
+    );
+
+    const remoteWithAuth = validateConfigUpdate({
+      whatsappEnabled: true,
+      whatsappGatewayUrl: "https://gateway.example.com/api/send/message/",
+      whatsappUsername: "admin",
+      whatsappPassword: "secret-pass-123",
+      whatsappTargetPhone: "120363000000000000@g.us",
+    });
+    expect(remoteWithAuth.ok).toBe(true);
+    if (remoteWithAuth.ok) {
+      expect(remoteWithAuth.config.whatsappEnabled).toBe(true);
+      expect(remoteWithAuth.config.whatsappGatewayUrl).toBe("https://gateway.example.com/api");
+      expect(remoteWithAuth.config.whatsappUsername).toBe("admin");
+      expect(remoteWithAuth.config.whatsappPassword).toBe("secret-pass-123");
+      expect(remoteWithAuth.config.whatsappTargetPhone).toBe("120363000000000000@g.us");
+    }
+
+    const localLegacyGroup = validateConfigUpdate({
+      whatsappEnabled: true,
+      whatsappGatewayUrl: "http://localhost:3000///",
+      whatsappUsername: "",
+      whatsappPassword: "",
+      whatsappTargetPhone: "628123456789-1600000000@g.us",
+    });
+    expect(localLegacyGroup.ok).toBe(true);
+    if (localLegacyGroup.ok) {
+      expect(localLegacyGroup.config.whatsappGatewayUrl).toBe("http://localhost:3000");
+      expect(localLegacyGroup.config.whatsappTargetPhone).toBe("628123456789-1600000000@g.us");
+    }
+
+    const loopbackPersonalJid = validateConfigUpdate({
+      whatsappEnabled: true,
+      whatsappGatewayUrl: "http://127.0.0.1:8080",
+      whatsappTargetPhone: "628123456789@s.whatsapp.net",
+    });
+    expect(loopbackPersonalJid.ok).toBe(true);
+
+    const numericPhone = validateConfigUpdate({
+      whatsappEnabled: true,
+      whatsappGatewayUrl: "https://gateway.example.com",
+      whatsappTargetPhone: "+628123456789",
+    });
+    expect(numericPhone.ok).toBe(true);
+
+    expect(DiagnosticLogCategorySchema.parse("whatsapp")).toBe("whatsapp");
+    expect(STORAGE_KEYS.pendingWhatsAppJobs).toBe("pendingWhatsAppJobs");
+    expect(
+      WhatsAppDeliveryHealthSchema.parse({
+        status: "healthy",
+        lastAttemptAtMs: 1_700_000_000_000,
+        lastSuccessAtMs: 1_700_000_000_000,
+        lastErrorMessage: null,
+      }).status,
+    ).toBe("healthy");
+    expect(
+      TestWhatsAppResponseSchema.parse({
+        ok: true,
+        result: { outcome: "sent" },
+      }).ok,
+    ).toBe(true);
+  });
+
+  it("[CONF-04] requests and checks strictly port-stripped MV3 host permission patterns for WhatsApp Gateway without touching content scripts", async () => {
+    expect(extractWhatsAppGatewayOriginPattern("https://gateway.example.com:8443/api/send/message")).toBe(
+      "https://gateway.example.com/*",
+    );
+    expect(extractWhatsAppOriginFromContracts("http://localhost:3000/send/message")).toBe(
+      "http://localhost/*",
+    );
+    expect(extractWhatsAppGatewayOriginPattern("http://127.0.0.1:8080/v1")).toBe(
+      "http://127.0.0.1/*",
+    );
+    expect(extractWhatsAppGatewayOriginPattern("http://gateway.example.com")).toBeNull();
+    expect(extractWhatsAppGatewayOriginPattern("http://localhost.evil.com")).toBeNull();
+
+    const grantedOrigins = new Set<string>();
+    const requestedBatches: string[][] = [];
+    const containsBatches: string[][] = [];
+    let allowGrant = true;
+
+    const permissionsApi: ChromePermissionsApi = {
+      async request({ origins }) {
+        requestedBatches.push(origins);
+        if (!allowGrant) {
+          return false;
+        }
+        for (const origin of origins) {
+          grantedOrigins.add(origin);
+        }
+        return true;
+      },
+      async contains({ origins }) {
+        containsBatches.push(origins);
+        return origins.every((origin) => grantedOrigins.has(origin));
+      },
+      async getAll() {
+        return { origins: [...grantedOrigins] };
+      },
+    };
+
+    const registerContentScriptsSpy = vi.fn(async () => undefined);
+    vi.stubGlobal("chrome", {
+      scripting: {
+        registerContentScripts: registerContentScriptsSpy,
+      },
+    });
+
+    const adapter = createWhatsAppGatewayPermissionsAdapter({ permissions: permissionsApi });
+
+    expect(
+      await adapter.hasWhatsAppGatewayOrigin("https://gateway.example.com:8443/api/send/message"),
+    ).toBe(false);
+    expect(containsBatches).toEqual([["https://gateway.example.com/*"]]);
+
+    const granted = await adapter.requestWhatsAppGatewayOrigin(
+      "https://gateway.example.com:8443/api/send/message",
+    );
+    expect(granted).toEqual({
+      granted: true,
+      originPattern: "https://gateway.example.com/*",
+    });
+    expect(requestedBatches).toEqual([["https://gateway.example.com/*"]]);
+    expect(
+      await adapter.hasWhatsAppGatewayOrigin("https://gateway.example.com/api"),
+    ).toBe(true);
+
+    allowGrant = false;
+    const denied = await adapter.requestWhatsAppGatewayOrigin("http://localhost:3000/send/message");
+    expect(denied).toEqual({
+      granted: false,
+      originPattern: "http://localhost/*",
+    });
+    expect(requestedBatches[1]).toEqual(["http://localhost/*"]);
+
+    const invalid = await adapter.requestWhatsAppGatewayOrigin("http://gateway.example.com");
+    expect(invalid).toEqual({ granted: false, originPattern: null });
+    expect(requestedBatches).toHaveLength(2);
+    expect(registerContentScriptsSpy).not.toHaveBeenCalled();
+  });
+
+  it("[ERR-CONF-03] rejects insecure URLs, embedded credentials, half-filled Basic Auth, invalid target phones, and incomplete enabled WhatsApp config without leaking secrets", async () => {
+    const fake = createFakeStorageArea();
+    const storage = createChromeLocalStorageAdapter(fake.area);
+
+    const badRemoteHttp = validateConfigUpdate({ whatsappGatewayUrl: "http://gateway.example.com" });
+    expect(badRemoteHttp.ok).toBe(false);
+    if (!badRemoteHttp.ok) {
+      expect(badRemoteHttp.errors.whatsappGatewayUrl).toBeTruthy();
+    }
+
+    const badLookalikeHttp = validateConfigUpdate({ whatsappGatewayUrl: "http://localhost.evil.com" });
+    expect(badLookalikeHttp.ok).toBe(false);
+    if (!badLookalikeHttp.ok) {
+      expect(badLookalikeHttp.errors.whatsappGatewayUrl).toBeTruthy();
+    }
+
+    const malformedUrl = validateConfigUpdate({ whatsappGatewayUrl: "not a url" });
+    expect(malformedUrl.ok).toBe(false);
+    if (!malformedUrl.ok) {
+      expect(malformedUrl.errors.whatsappGatewayUrl).toBeTruthy();
+    }
+
+    const embeddedCredsUrl = "https://admin:secret-pass-123@gateway.example.com";
+    const embeddedResult = await updateValidatedConfig(
+      storage,
+      {
+        whatsappEnabled: true,
+        whatsappGatewayUrl: embeddedCredsUrl,
+        whatsappUsername: "admin",
+        whatsappPassword: "",
+        whatsappTargetPhone: "120363 0000@g.us",
+      },
+      { nowMs: () => 1_700_000_001_000 },
+    );
+    expect(embeddedResult.ok).toBe(false);
+    if (!embeddedResult.ok) {
+      expect(embeddedResult.errors.whatsappGatewayUrl).toBeTruthy();
+      expect(embeddedResult.errors.whatsappPassword).toBeTruthy();
+      expect(embeddedResult.errors.whatsappTargetPhone).toBeTruthy();
+    }
+
+    const passwordWithoutUsername = validateConfigUpdate({
+      whatsappUsername: "",
+      whatsappPassword: "secret-pass-123",
+    });
+    expect(passwordWithoutUsername.ok).toBe(false);
+    if (!passwordWithoutUsername.ok) {
+      expect(passwordWithoutUsername.errors.whatsappUsername).toBeTruthy();
+    }
+
+    for (const badPhone of ["120363 0000@g.us", "abc@invalid", "123", " 628123456789"]) {
+      const invalidPhone = validateConfigUpdate({ whatsappTargetPhone: badPhone });
+      expect(invalidPhone.ok).toBe(false);
+      if (!invalidPhone.ok) {
+        expect(invalidPhone.errors.whatsappTargetPhone).toBeTruthy();
+      }
+    }
+
+    const enabledMissingUrlAndPhone = await updateValidatedConfig(
+      storage,
+      {
+        whatsappEnabled: true,
+        whatsappGatewayUrl: "",
+        whatsappTargetPhone: "",
+      },
+      { nowMs: () => 1_700_000_001_100 },
+    );
+    expect(enabledMissingUrlAndPhone.ok).toBe(false);
+    if (!enabledMissingUrlAndPhone.ok) {
+      expect(enabledMissingUrlAndPhone.errors.whatsappGatewayUrl).toBeTruthy();
+      expect(enabledMissingUrlAndPhone.errors.whatsappTargetPhone).toBeTruthy();
+    }
+
+    expect(fake.store.has(STORAGE_KEYS.config)).toBe(false);
+
+    const diagnostics = await loadDiagnosticLog(storage);
+    for (const entry of diagnostics) {
+      expect(entry.message).not.toContain("secret-pass-123");
+      expect(entry.message).not.toContain("admin:secret-pass-123");
+      expect(entry.message).not.toContain(embeddedCredsUrl);
+    }
+  });
+
+  it("[EDGE-CONF-04] loads pre-WhatsApp configs and healthStatus cleanly with zero recovery warnings and isolates WhatsApp credentials to chrome.storage.local", async () => {
+    const validToken = "123456789:PreWhatsAppToken_012345";
+    const validChatId = "-1001234567890";
+    const preWhatsAppConfig = {
+      monitoringEnabled: true,
+      instantOrderEnabled: true,
+      instantScheduleEnabled: true,
+      instantScheduleDays: [1, 2, 3, 4, 5],
+      instantScheduleStartTime: "08:30",
+      instantScheduleEndTime: "16:30",
+      sameDayEnabled: true,
+      sameDayScheduleEnabled: true,
+      sameDayScheduleDays: [1, 2, 3, 4, 5],
+      sameDayStartTime: "13:00",
+      sameDayEndTime: "14:30",
+      enabledRegions: ["seller.shopee.co.id"],
+      refreshIntervalSeconds: 45,
+      idleGuardSeconds: 20,
+      desktopNotificationsEnabled: true,
+      audioAlertsEnabled: true,
+      instantOrderVolume: 75,
+      instantOrderRepeats: 2,
+      sameDayOrderVolume: 65,
+      sameDayOrderRepeats: 1,
+      telegramEnabled: true,
+      telegramBotToken: validToken,
+      telegramChatId: validChatId,
+    };
+
+    const recovery = parseConfigWithRecovery(preWhatsAppConfig, () => 1_700_000_001_200);
+    expect(recovery.recoveredFields).toEqual([]);
+    expect(recovery.diagnosticEntry).toBeNull();
+    expect(recovery.config.telegramEnabled).toBe(true);
+    expect(recovery.config.telegramBotToken).toBe(validToken);
+    expect(recovery.config.telegramChatId).toBe(validChatId);
+    expect(recovery.config.refreshIntervalSeconds).toBe(45);
+    expect(recovery.config.instantScheduleEnabled).toBe(true);
+    expect(recovery.config.sameDayScheduleEnabled).toBe(true);
+    expect(recovery.config.whatsappEnabled).toBe(false);
+    expect(recovery.config.whatsappGatewayUrl).toBe("");
+    expect(recovery.config.whatsappUsername).toBe("");
+    expect(recovery.config.whatsappPassword).toBe("");
+    expect(recovery.config.whatsappTargetPhone).toBe("");
+
+    const preWhatsAppHealth = HealthStatusSchema.parse({
+      monitoringEnabled: true,
+      ordersTabOpen: true,
+      sessionState: "authenticated",
+      lastCheckAtMs: 1_700_000_001_200,
+      lastRefreshDeferredByIdleGuard: false,
+      telegram: {
+        status: "healthy",
+        lastAttemptAtMs: 1_700_000_001_200,
+        lastSuccessAtMs: 1_700_000_001_200,
+        lastErrorMessage: null,
+      },
+    });
+    expect(preWhatsAppHealth.whatsapp).toEqual({
+      status: "unconfigured",
+      lastAttemptAtMs: null,
+      lastSuccessAtMs: null,
+      lastErrorMessage: null,
+    });
+
+    const fake = createFakeStorageArea({
+      [STORAGE_KEYS.config]: preWhatsAppConfig,
+    });
+    const syncGet = vi.fn(async () => ({}));
+    const syncSet = vi.fn(async () => undefined);
+    const syncRemove = vi.fn(async () => undefined);
+    vi.stubGlobal("chrome", {
+      storage: {
+        local: fake.area,
+        sync: {
+          get: syncGet,
+          set: syncSet,
+          remove: syncRemove,
+        },
+      },
+    });
+
+    const storage = createChromeLocalStorageAdapter();
+    const saved = await updateValidatedConfig(storage, {
+      whatsappEnabled: true,
+      whatsappGatewayUrl: "https://gateway.example.com/api/send/message/",
+      whatsappUsername: "admin",
+      whatsappPassword: "secret-pass-123",
+      whatsappTargetPhone: "120363000000000000@g.us",
+    });
+
+    expect(saved.ok).toBe(true);
+    expect(await loadDiagnosticLog(storage)).toEqual([]);
+    expect(fake.store.get(STORAGE_KEYS.config)).toMatchObject({
+      telegramBotToken: validToken,
+      telegramChatId: validChatId,
+      whatsappEnabled: true,
+      whatsappGatewayUrl: "https://gateway.example.com/api",
+      whatsappUsername: "admin",
+      whatsappPassword: "secret-pass-123",
+      whatsappTargetPhone: "120363000000000000@g.us",
+    });
+    expect(syncGet).not.toHaveBeenCalled();
+    expect(syncSet).not.toHaveBeenCalled();
+    expect(syncRemove).not.toHaveBeenCalled();
+  });
+
+  it("[EDGE-CONF-05] recovers corrupted WhatsApp storage fields independently with secret-redacted diagnostics while preserving Telegram credentials", async () => {
+    const validToken = "123456789:ValidSecretToken_012345";
+    const validChatId = "-1001234567890";
+
+    const fake = createFakeStorageArea({
+      [STORAGE_KEYS.config]: {
+        telegramEnabled: true,
+        telegramBotToken: validToken,
+        telegramChatId: validChatId,
+        whatsappEnabled: true,
+        whatsappGatewayUrl: "https://admin:secret-pass-123@gateway.example.com",
+        whatsappUsername: "admin",
+        whatsappPassword: "",
+        whatsappTargetPhone: "120363000000000000@g.us",
+      },
+    });
+    const storage = createChromeLocalStorageAdapter(fake.area);
+
+    const recovered = await loadValidatedConfig(storage, { nowMs: () => 1_700_000_001_300 });
+    expect(recovered.whatsappEnabled).toBe(false);
+    expect(recovered.whatsappGatewayUrl).toBe("");
+    expect(recovered.whatsappUsername).toBe("");
+    expect(recovered.whatsappPassword).toBe("");
+    expect(recovered.telegramEnabled).toBe(true);
+    expect(recovered.telegramBotToken).toBe(validToken);
+    expect(recovered.telegramChatId).toBe(validChatId);
+
+    const diagnostics = await loadDiagnosticLog(storage);
+    expect(diagnostics).toHaveLength(1);
+    expect(diagnostics[0]).toMatchObject({
+      level: "warn",
+      category: "config",
+      timestampMs: 1_700_000_001_300,
+    });
+    expect(diagnostics[0]?.message).not.toContain("secret-pass-123");
+    expect(diagnostics[0]?.message).not.toContain("admin:secret-pass-123");
+    expect(diagnostics[0]?.message).not.toContain(validToken);
+
+    const insecureHttpRecovery = parseConfigWithRecovery({
+      telegramEnabled: true,
+      telegramBotToken: validToken,
+      telegramChatId: validChatId,
+      whatsappEnabled: true,
+      whatsappGatewayUrl: "http://remote-insecure.example.com",
+      whatsappUsername: "",
+      whatsappPassword: "orphan-password-123",
+      whatsappTargetPhone: "bad target",
+    });
+    expect(insecureHttpRecovery.config.whatsappEnabled).toBe(false);
+    expect(insecureHttpRecovery.config.whatsappGatewayUrl).toBe("");
+    expect(insecureHttpRecovery.config.whatsappUsername).toBe("");
+    expect(insecureHttpRecovery.config.whatsappPassword).toBe("");
+    expect(insecureHttpRecovery.config.whatsappTargetPhone).toBe("");
+    expect(insecureHttpRecovery.config.telegramBotToken).toBe(validToken);
+    expect(insecureHttpRecovery.config.telegramChatId).toBe(validChatId);
+    expect(insecureHttpRecovery.recoveredFields).toEqual(
+      expect.arrayContaining([
+        "whatsappGatewayUrl",
+        "whatsappPassword",
+        "whatsappTargetPhone",
+        "whatsappEnabled",
+      ]),
+    );
+
+    const base64Creds = Buffer.from("admin:secret-pass-123", "utf8").toString("base64");
+    const redacted = redactWhatsAppSecrets(
+      `HTTP 401 Unauthorized on https://admin:secret-pass-123@gateway.example.com with Authorization: Basic ${base64Creds}, pair admin:secret-pass-123, raw secret-pass-123, and Basic Authentication failed`,
+      { username: "admin", password: "secret-pass-123" },
+    );
+    expect(redacted).not.toContain("secret-pass-123");
+    expect(redacted).not.toContain("admin:secret-pass-123");
+    expect(redacted).not.toContain(base64Creds);
+    expect(redacted).not.toContain("Authorization: Basic");
+    expect(redacted).toContain("401 Unauthorized");
+    expect(redacted).toContain("Basic Authentication failed");
+    expect(redacted).toContain("[REDACTED]");
+  });
+
+  it("[ERR-CONF-03][EDGE-CONF-05] blocks adversarial URL bypasses, wildcard hosts, whitespace-only Basic Auth pairs, and regex-special secret leaks", async () => {
+    // Uppercase schemes/hostnames normalize cleanly
+    expect(normalizeWhatsAppGatewayUrl("HTTPS://Gateway.Example.Com:8443/API/send/message///")).toBe(
+      "https://gateway.example.com:8443/API",
+    );
+    expect(normalizeWhatsAppGatewayUrl("HTTP://LOCALHOST:3000/send/message/")).toBe(
+      "http://localhost:3000",
+    );
+
+    // Adversarial URL rejections: wildcards, scheme-relative, tab-obfuscated credentials, lookalikes, queries/fragments
+    for (const badUrl of [
+      "https://*/*",
+      "https://*.example.com/api",
+      "https:gateway.example.com",
+      "https::@gateway.example.com",
+      "https://:\t@gateway.example.com",
+      "https://user@gateway.example.com",
+      "https://:pass@gateway.example.com",
+      "https://gateway.example.com/api?token=secret",
+      "https://gateway.example.com/api#frag",
+      "https://gateway.example.com/?",
+      "https://gateway.example.com/#",
+      "http://127.0.0.1.evil.com",
+      "http://localhost@evil.com",
+      "ftp://gateway.example.com",
+    ]) {
+      expect(normalizeWhatsAppGatewayUrl(badUrl)).toBeNull();
+      expect(extractWhatsAppGatewayOriginPattern(badUrl)).toBeNull();
+    }
+
+    // Permissions adapter must refuse wildcard/invalid URLs without requesting https://*/*
+    const requestedOrigins: string[][] = [];
+    const adapter = createWhatsAppGatewayPermissionsAdapter({
+      permissions: {
+        async request({ origins }) {
+          requestedOrigins.push(origins);
+          return true;
+        },
+        async contains() {
+          return false;
+        },
+        async getAll() {
+          return { origins: [] };
+        },
+      },
+    });
+    expect(await adapter.requestWhatsAppGatewayOrigin("https://*/*")).toEqual({
+      granted: false,
+      originPattern: null,
+    });
+    expect(await adapter.requestWhatsAppGatewayOrigin("https://*.example.com")).toEqual({
+      granted: false,
+      originPattern: null,
+    });
+    expect(requestedOrigins).toEqual([]);
+
+    // Whitespace-only password paired with username must be rejected and recovered
+    const whitespacePasswordPair = validateConfigUpdate({
+      whatsappUsername: "admin",
+      whatsappPassword: "   ",
+    });
+    expect(whitespacePasswordPair.ok).toBe(false);
+    if (!whitespacePasswordPair.ok) {
+      expect(whitespacePasswordPair.errors.whatsappPassword).toBeTruthy();
+    }
+
+    const whitespaceUsernamePair = validateConfigUpdate({
+      whatsappUsername: "   ",
+      whatsappPassword: "secret-pass-123",
+    });
+    expect(whitespaceUsernamePair.ok).toBe(false);
+    if (!whitespaceUsernamePair.ok) {
+      expect(whitespaceUsernamePair.errors.whatsappUsername).toBeTruthy();
+    }
+
+    const recoveredWhitespacePair = parseConfigWithRecovery({
+      whatsappEnabled: true,
+      whatsappGatewayUrl: "https://gateway.example.com",
+      whatsappUsername: "admin",
+      whatsappPassword: "   ",
+      whatsappTargetPhone: "120363000000000000@g.us",
+    });
+    expect(recoveredWhitespacePair.config.whatsappUsername).toBe("");
+    expect(recoveredWhitespacePair.config.whatsappPassword).toBe("");
+    expect(recoveredWhitespacePair.recoveredFields).toEqual(
+      expect.arrayContaining(["whatsappUsername", "whatsappPassword"]),
+    );
+
+    // Regex-special characters and JSON-quoted Authorization headers redact cleanly
+    const specialSecret = "p@$$w0rd.*[123]+?";
+    const specialBase64 = Buffer.from(`admin:${specialSecret}`, "utf8").toString("base64");
+    const redactedSpecial = redactWhatsAppSecrets(
+      `{"Authorization": "Basic ${specialBase64}", "err": "${specialSecret}", "url": "https://admin:${specialSecret}@gateway.example.com"}`,
+      { username: "admin", password: specialSecret },
+    );
+    expect(redactedSpecial).not.toContain(specialSecret);
+    expect(redactedSpecial).not.toContain(specialBase64);
+    expect(redactedSpecial).toContain('"Authorization": "[REDACTED]"');
+  });
+
+  it("shares encodeUtf8Base64, hasValidWhatsAppSettings, collectWhatsAppSecretTokens, and RedactionSecrets across config and contracts", async () => {
+    const utf8Pair = "ops user:rahasia🔐123";
+    expect(encodeUtf8Base64(utf8Pair)).toBe(Buffer.from(utf8Pair, "utf8").toString("base64"));
+
+    expect(
+      hasValidWhatsAppSettings({
+        ...DEFAULT_EXTENSION_CONFIG,
+        whatsappGatewayUrl: "https://gateway.example.com",
+        whatsappTargetPhone: "120363000000000000@g.us",
+        whatsappUsername: "admin",
+        whatsappPassword: "secret-password",
+      }),
+    ).toBe(true);
+    expect(
+      hasValidWhatsAppSettings({
+        ...DEFAULT_EXTENSION_CONFIG,
+        whatsappGatewayUrl: "https://gateway.example.com",
+        whatsappTargetPhone: "120363000000000000@g.us",
+        whatsappUsername: "admin",
+        whatsappPassword: "   ",
+      }),
+    ).toBe(false);
+    expect(
+      hasValidWhatsAppSettings({
+        ...DEFAULT_EXTENSION_CONFIG,
+        whatsappGatewayUrl: "http://gateway.example.com",
+        whatsappTargetPhone: "120363000000000000@g.us",
+      }),
+    ).toBe(false);
+
+    const extractedTokens = collectWhatsAppSecretTokens({
+      username: "ops user",
+      password: "my secret",
+    });
+    expect(extractedTokens.has("ops user:my secret")).toBe(true);
+    expect(extractedTokens.has("ops%20user:my%20secret")).toBe(true);
+    expect(extractedTokens.has(encodeUtf8Base64("ops user:my secret"))).toBe(true);
+    expect(extractedTokens.has("my secret")).toBe(true);
+
+    const { area } = createFakeStorageArea();
+    const storage = createChromeLocalStorageAdapter(area);
+    const botToken = "123456789:ABCDEFGHijklmnopQRSTUV";
+    const entries = await appendDiagnosticLog(
+      storage,
+      {
+        id: "diag-redaction-1",
+        timestampMs: 1_700_000_000_000,
+        level: "error",
+        category: "config",
+        message: `Failed bot=${botToken} with creds ops user:my secret`,
+      },
+      {
+        botToken,
+        whatsappSecrets: { username: "ops user", password: "my secret" },
+      },
+    );
+    expect(entries).toHaveLength(1);
+    expect(entries[0]?.message).not.toContain(botToken);
+    expect(entries[0]?.message).not.toContain("my secret");
+    expect(entries[0]?.message).toContain("[REDACTED]");
   });
 });

@@ -5,6 +5,7 @@ import {
   GET_HEALTH_STATUS_MESSAGE_TYPE,
   TEST_DESKTOP_AUDIO_MESSAGE_TYPE,
   TEST_TELEGRAM_MESSAGE_TYPE,
+  TEST_WHATSAPP_MESSAGE_TYPE,
 } from "../src/background/service-worker.js";
 import { loadValidatedConfig } from "../src/core/config.js";
 import { createChromeLocalStorageAdapter } from "../src/adapters/chrome-storage.js";
@@ -364,6 +365,12 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
         lastSuccessAtMs: BASE_NOW_MS - 5_000,
         lastErrorMessage: null,
       },
+      whatsapp: {
+        status: "idle",
+        lastAttemptAtMs: null,
+        lastSuccessAtMs: null,
+        lastErrorMessage: null,
+      },
       tierSchedules: {
         instant: {
           enabled: true,
@@ -472,6 +479,7 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
     expect(sameDayScheduleEl.getAttribute("data-schedule-mode")).toBe("outside-window");
     expect(env.fakeDom.byId("status-last-check").textContent).not.toBe("Never");
     expect(env.fakeDom.byId("status-telegram").textContent?.toLowerCase()).toContain("healthy");
+    expect(env.fakeDom.byId("status-whatsapp").textContent).toBe("Idle");
 
     // 3. Verify "Buka Daftar Pesanan" button targets the exact Orders URL and opens tab on click
     const openOrdersBtn = env.fakeDom.byId("open-orders-btn");
@@ -507,13 +515,16 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
         (m) =>
           typeof m === "object" &&
           m !== null &&
-          Reflect.get(m, "type") === TEST_TELEGRAM_MESSAGE_TYPE,
+          (Reflect.get(m, "type") === TEST_TELEGRAM_MESSAGE_TYPE ||
+            Reflect.get(m, "type") === TEST_WHATSAPP_MESSAGE_TYPE),
       ),
     ).toHaveLength(0);
 
-    // 5. Verify separate "Test Telegram" sends test DM via Service Worker and renders inline pass feedback
+    // 5. Verify separate "Test Telegram" and "Test WhatsApp" buttons exist and "Test Telegram" sends only test DM
     const testTelegramBtn = env.fakeDom.byId("test-telegram-btn");
     expect(testTelegramBtn.textContent).toContain("Test Telegram");
+    const testWhatsappBtn = env.fakeDom.byId("test-whatsapp-btn");
+    expect(testWhatsappBtn.textContent).toContain("Test WhatsApp");
     testTelegramBtn.click();
     await vi.waitFor(() => {
       expect(env.sentRuntimeMessages).toContainEqual({
@@ -521,6 +532,14 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
       });
       expect(env.fakeDom.byId("test-telegram-feedback").getAttribute("data-status")).toBe("pass");
     });
+    expect(
+      env.sentRuntimeMessages.filter(
+        (m) =>
+          typeof m === "object" &&
+          m !== null &&
+          Reflect.get(m, "type") === TEST_WHATSAPP_MESSAGE_TYPE,
+      ),
+    ).toHaveLength(0);
 
     // 6. Verify Options link opens Options page
     const optionsLink = env.fakeDom.byId("options-link");
@@ -659,6 +678,8 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
     expect(env.fakeDom.byId("status-same-day-schedule").getAttribute("data-schedule-mode")).toBe(
       "degraded",
     );
+    expect(env.fakeDom.byId("status-telegram").textContent).toBe("Unavailable");
+    expect(env.fakeDom.byId("status-whatsapp").textContent).toBe("Unavailable");
 
     // Quick toggles remain preserved and interactive
     const masterToggle = env.fakeDom.byId("toggle-monitoring");
@@ -1151,5 +1172,420 @@ describe("Frameworkless Popup Health Dashboard & Quick Test Controls", () => {
     expect(env.fakeDom.byId("status-instant-schedule").getAttribute("data-schedule-mode")).toBe(
       "disabled",
     );
+  });
+
+  it("[UI-04] renders all WhatsApp Health Status states with redacted secrets, exposes no WhatsApp credential inputs or toggles, and runs Test WhatsApp independently outside scheduled hours", async () => {
+    const WA_USER = "admin";
+    const WA_PASS = "secret-pass-123";
+    const WA_BASE64 = "YWRtaW46c2VjcmV0LXBhc3MtMTIz";
+    let whatsappHealthState: NonNullable<HealthStatus["whatsapp"]> = {
+      status: "unconfigured",
+      lastAttemptAtMs: null,
+      lastSuccessAtMs: null,
+      lastErrorMessage: null,
+    };
+
+    const env = createPopupEnv({
+      initialConfig: {
+        monitoringEnabled: true,
+        instantOrderEnabled: true,
+        instantScheduleEnabled: true,
+        instantScheduleStartTime: "08:00",
+        instantScheduleEndTime: "17:00",
+        sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
+        sameDayStartTime: "13:30",
+        sameDayEndTime: "14:00",
+        whatsappEnabled: true,
+        whatsappGatewayUrl: "https://gateway.example.com",
+        whatsappUsername: WA_USER,
+        whatsappPassword: WA_PASS,
+        whatsappTargetPhone: "120363000000000000@g.us",
+      },
+      sendMessageImpl: async (message) => {
+        const type =
+          typeof message === "object" && message !== null
+            ? Reflect.get(message, "type")
+            : undefined;
+        if (type === GET_HEALTH_STATUS_MESSAGE_TYPE) {
+          return {
+            ok: true,
+            healthStatus: {
+              monitoringEnabled: true,
+              ordersTabOpen: true,
+              sessionState: "authenticated",
+              lastCheckAtMs: BASE_NOW_MS,
+              lastRefreshDeferredByIdleGuard: false,
+              telegram: {
+                status: "idle",
+                lastAttemptAtMs: null,
+                lastSuccessAtMs: null,
+                lastErrorMessage: null,
+              },
+              whatsapp: whatsappHealthState,
+              tierSchedules: {
+                instant: {
+                  enabled: true,
+                  active: false,
+                  mode: "outside-window",
+                  startTime: "08:00",
+                  endTime: "17:00",
+                  nextBoundaryMs: BASE_NOW_MS + 18_000_000,
+                },
+                sameDay: {
+                  enabled: true,
+                  active: false,
+                  mode: "outside-window",
+                  startTime: "13:30",
+                  endTime: "14:00",
+                  nextBoundaryMs: BASE_NOW_MS + 36_000_000,
+                },
+              },
+            },
+          };
+        }
+        if (type === TEST_WHATSAPP_MESSAGE_TYPE) {
+          whatsappHealthState = {
+            status: "healthy",
+            lastAttemptAtMs: BASE_NOW_MS + 1_000,
+            lastSuccessAtMs: BASE_NOW_MS + 1_000,
+            lastErrorMessage: null,
+          };
+          return {
+            ok: true,
+            result: {
+              outcome: "sent",
+              attempt: 1,
+              messageId: "wa-msg-1",
+              redactedUrl: "https://gateway.example.com/send/message",
+            },
+          };
+        }
+        return { ok: false };
+      },
+    });
+
+    const controller = await initPopupController({
+      document: env.fakeDom.doc,
+      root: env.fakeDom.root,
+      storageLocal: env.fakeStorage.area,
+      runtime: env.runtime,
+      tabs: env.tabs,
+      windows: env.windows,
+      nowMs: () => BASE_NOW_MS,
+    });
+
+    // Zero WhatsApp credential inputs or enable toggles in Popup
+    const collectNodes = (node: FakeDomNode): FakeDomNode[] => [
+      node,
+      ...node.children.flatMap((child) => collectNodes(child)),
+    ];
+    const allNodes = collectNodes(env.fakeDom.root);
+    const inputNodes = allNodes.filter((n) => n.tagName === "input");
+    expect(inputNodes.map((n) => n.id)).toEqual([
+      "toggle-monitoring",
+      "toggle-instant-order",
+      "toggle-same-day-order",
+    ]);
+    expect(inputNodes.every((n) => n.type === "checkbox")).toBe(true);
+    expect(env.fakeDom.root.textContent).not.toContain("Gateway URL");
+    expect(env.fakeDom.root.textContent).not.toContain(WA_PASS);
+
+    const whatsappEl = env.fakeDom.byId("status-whatsapp");
+    expect(whatsappEl.textContent).toBe("Unconfigured");
+
+    // Idle state
+    whatsappHealthState = {
+      status: "idle",
+      lastAttemptAtMs: null,
+      lastSuccessAtMs: null,
+      lastErrorMessage: null,
+    };
+    await controller.refreshHealthStatus();
+    expect(whatsappEl.textContent).toBe("Idle");
+
+    // Retrying state with raw secrets must be redacted
+    whatsappHealthState = {
+      status: "retrying",
+      lastAttemptAtMs: BASE_NOW_MS,
+      lastSuccessAtMs: null,
+      lastErrorMessage: `Gateway 503 with ${WA_USER}:${WA_PASS} and Authorization: Basic ${WA_BASE64}`,
+    };
+    await controller.refreshHealthStatus();
+    expect(whatsappEl.textContent).toContain("Retrying: ");
+    expect(whatsappEl.textContent).toContain("[REDACTED]");
+    expect(whatsappEl.textContent).not.toContain(WA_PASS);
+    expect(whatsappEl.textContent).not.toContain(`${WA_USER}:${WA_PASS}`);
+    expect(whatsappEl.textContent).not.toContain(WA_BASE64);
+
+    // Error state with raw secrets must be redacted
+    whatsappHealthState = {
+      status: "error",
+      lastAttemptAtMs: BASE_NOW_MS,
+      lastSuccessAtMs: null,
+      lastErrorMessage: `HTTP 401 password=${WA_PASS} Authorization: Basic ${WA_BASE64}`,
+    };
+    await controller.refreshHealthStatus();
+    expect(whatsappEl.textContent).toContain("Error: ");
+    expect(whatsappEl.textContent).toContain("[REDACTED]");
+    expect(whatsappEl.textContent).not.toContain(WA_PASS);
+    expect(whatsappEl.textContent).not.toContain(WA_BASE64);
+
+    // Healthy state outside active schedule hours + Test WhatsApp action
+    const testWhatsappBtn = env.fakeDom.byId("test-whatsapp-btn");
+    expect(testWhatsappBtn.disabled).toBe(false);
+    testWhatsappBtn.click();
+
+    await vi.waitFor(() => {
+      expect(env.sentRuntimeMessages).toContainEqual({
+        type: TEST_WHATSAPP_MESSAGE_TYPE,
+      });
+      const feedback = env.fakeDom.byId("test-whatsapp-feedback");
+      expect(feedback.getAttribute("data-status")).toBe("pass");
+      expect(whatsappEl.textContent).toMatch(/^Healthy \(\d{2}:\d{2}:\d{2}\)$/);
+    });
+
+    // Must not trigger Telegram or Desktop/Audio tests
+    expect(
+      env.sentRuntimeMessages.filter(
+        (m) =>
+          typeof m === "object" &&
+          m !== null &&
+          (Reflect.get(m, "type") === TEST_TELEGRAM_MESSAGE_TYPE ||
+            Reflect.get(m, "type") === TEST_DESKTOP_AUDIO_MESSAGE_TYPE),
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("[UI-04] shows secret-redacted inline fail feedback when Test WhatsApp fails, refreshes Health Status, and enforces single-flight guard", async () => {
+    const WA_USER = "admin";
+    const WA_PASS = "secret-pass-123";
+    const WA_BASE64 = "YWRtaW46c2VjcmV0LXBhc3MtMTIz";
+    let resolveWhatsappTest: ((value: unknown) => void) | undefined;
+    let whatsappHealthAfterTest: NonNullable<HealthStatus["whatsapp"]> = {
+      status: "idle",
+      lastAttemptAtMs: null,
+      lastSuccessAtMs: null,
+      lastErrorMessage: null,
+    };
+
+    const env = createPopupEnv({
+      initialConfig: {
+        whatsappEnabled: true,
+        whatsappGatewayUrl: "https://gateway.example.com",
+        whatsappUsername: WA_USER,
+        whatsappPassword: WA_PASS,
+        whatsappTargetPhone: "120363000000000000@g.us",
+      },
+      sendMessageImpl: async (message) => {
+        const type =
+          typeof message === "object" && message !== null
+            ? Reflect.get(message, "type")
+            : undefined;
+        if (type === GET_HEALTH_STATUS_MESSAGE_TYPE) {
+          return {
+            ok: true,
+            healthStatus: {
+              monitoringEnabled: true,
+              ordersTabOpen: true,
+              sessionState: "authenticated",
+              lastCheckAtMs: BASE_NOW_MS,
+              lastRefreshDeferredByIdleGuard: false,
+              telegram: {
+                status: "idle",
+                lastAttemptAtMs: null,
+                lastSuccessAtMs: null,
+                lastErrorMessage: null,
+              },
+              whatsapp: whatsappHealthAfterTest,
+            },
+          };
+        }
+        if (type === TEST_WHATSAPP_MESSAGE_TYPE) {
+          return new Promise((resolve) => {
+            resolveWhatsappTest = resolve;
+          });
+        }
+        return { ok: false };
+      },
+    });
+
+    await initPopupController({
+      document: env.fakeDom.doc,
+      root: env.fakeDom.root,
+      storageLocal: env.fakeStorage.area,
+      runtime: env.runtime,
+      tabs: env.tabs,
+      windows: env.windows,
+      nowMs: () => BASE_NOW_MS,
+    });
+
+    const testWhatsappBtn = env.fakeDom.byId("test-whatsapp-btn");
+    testWhatsappBtn.click();
+    testWhatsappBtn.dispatch("click");
+    expect(testWhatsappBtn.disabled).toBe(true);
+
+    const whatsappCalls = env.sentRuntimeMessages.filter(
+      (m) => typeof m === "object" && m !== null && Reflect.get(m, "type") === TEST_WHATSAPP_MESSAGE_TYPE,
+    );
+    expect(whatsappCalls).toHaveLength(1);
+
+    whatsappHealthAfterTest = {
+      status: "error",
+      lastAttemptAtMs: BASE_NOW_MS,
+      lastSuccessAtMs: null,
+      lastErrorMessage: `WhatsApp HTTP 401 Authorization: Basic ${WA_BASE64}`,
+    };
+    resolveWhatsappTest?.({
+      ok: false,
+      result: {
+        outcome: "failed-permanent",
+        diagnosticMessage: `WhatsApp HTTP 401 for ${WA_USER}:${WA_PASS} (Authorization: Basic ${WA_BASE64})`,
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(testWhatsappBtn.disabled).toBe(false);
+      const feedback = env.fakeDom.byId("test-whatsapp-feedback");
+      expect(feedback.getAttribute("data-status")).toBe("fail");
+      expect(feedback.textContent).toContain("401");
+      expect(feedback.textContent).toContain("[REDACTED]");
+      expect(feedback.textContent).not.toContain(WA_PASS);
+      expect(feedback.textContent).not.toContain(`${WA_USER}:${WA_PASS}`);
+      expect(feedback.textContent).not.toContain(WA_BASE64);
+      expect(env.fakeDom.byId("status-whatsapp").textContent).toContain("Error: ");
+      expect(env.fakeDom.byId("status-whatsapp").textContent).not.toContain(WA_BASE64);
+    });
+  });
+
+  it("[EDGE-UI-02] renders Unavailable for WhatsApp Health Status when ssn:get-health-status returns malformed/failed payload without crashing, keeping toggles and Buka Daftar Pesanan functional", async () => {
+    const env = createPopupEnv({
+      initialConfig: {
+        monitoringEnabled: true,
+        instantOrderEnabled: false,
+        sameDayEnabled: true,
+      },
+      sendMessageImpl: async (message) => {
+        const type =
+          typeof message === "object" && message !== null
+            ? Reflect.get(message, "type")
+            : undefined;
+        if (type === GET_HEALTH_STATUS_MESSAGE_TYPE) {
+          return { ok: false, error: "Service worker initializing" };
+        }
+        return { ok: true };
+      },
+    });
+
+    const controller = await initPopupController({
+      document: env.fakeDom.doc,
+      root: env.fakeDom.root,
+      storageLocal: env.fakeStorage.area,
+      runtime: env.runtime,
+      tabs: env.tabs,
+      windows: env.windows,
+      nowMs: () => BASE_NOW_MS,
+    });
+
+    expect(controller.getHealthMode()).toBe("degraded");
+    expect(env.fakeDom.byId("status-whatsapp").textContent).toBe("Unavailable");
+    expect(env.fakeDom.byId("status-telegram").textContent).toBe("Unavailable");
+
+    const orderToggle = env.fakeDom.byId("toggle-instant-order");
+    expect(orderToggle.disabled).toBe(false);
+    orderToggle.toggle(true);
+    const storageAdapter = createChromeLocalStorageAdapter(env.fakeStorage.area);
+    await vi.waitFor(async () => {
+      const saved = await loadValidatedConfig(storageAdapter);
+      expect(saved.instantOrderEnabled).toBe(true);
+    });
+
+    const openOrdersBtn = env.fakeDom.byId("open-orders-btn");
+    openOrdersBtn.click();
+    await vi.waitFor(() => {
+      expect(env.createdTabs).toHaveLength(1);
+    });
+  });
+
+  it("[UI-04] surfaces missing-credentials guidance and redacted runtime error on Test WhatsApp", async () => {
+    const WA_PASS = "secret-pass-123";
+    let callCount = 0;
+
+    const env = createPopupEnv({
+      initialConfig: {
+        whatsappEnabled: false,
+        whatsappGatewayUrl: "",
+        whatsappUsername: "admin",
+        whatsappPassword: WA_PASS,
+        whatsappTargetPhone: "",
+      },
+      sendMessageImpl: async (message) => {
+        const type =
+          typeof message === "object" && message !== null
+            ? Reflect.get(message, "type")
+            : undefined;
+        if (type === GET_HEALTH_STATUS_MESSAGE_TYPE) {
+          return {
+            ok: true,
+            healthStatus: {
+              monitoringEnabled: true,
+              ordersTabOpen: false,
+              sessionState: "unknown",
+              lastCheckAtMs: null,
+              lastRefreshDeferredByIdleGuard: false,
+              telegram: {
+                status: "unconfigured",
+                lastAttemptAtMs: null,
+                lastSuccessAtMs: null,
+                lastErrorMessage: null,
+              },
+            },
+          };
+        }
+        if (type === TEST_WHATSAPP_MESSAGE_TYPE) {
+          callCount += 1;
+          if (callCount === 1) {
+            return {
+              ok: false,
+              result: {
+                outcome: "skipped",
+                reason: "missing-credentials",
+              },
+            };
+          }
+          throw new Error(`Transport failure using password=${WA_PASS}`);
+        }
+        return { ok: false };
+      },
+    });
+
+    await initPopupController({
+      document: env.fakeDom.doc,
+      root: env.fakeDom.root,
+      storageLocal: env.fakeStorage.area,
+      runtime: env.runtime,
+      tabs: env.tabs,
+      windows: env.windows,
+      nowMs: () => BASE_NOW_MS,
+    });
+
+    // Missing `whatsapp` field in payload defaults cleanly to "Unconfigured" via HealthStatusSchema
+    expect(env.fakeDom.byId("status-whatsapp").textContent).toBe("Unconfigured");
+
+    const testWhatsappBtn = env.fakeDom.byId("test-whatsapp-btn");
+    testWhatsappBtn.click();
+    await vi.waitFor(() => {
+      const feedback = env.fakeDom.byId("test-whatsapp-feedback");
+      expect(feedback.getAttribute("data-status")).toBe("fail");
+      expect(feedback.textContent).toContain("missing or invalid");
+    });
+
+    testWhatsappBtn.click();
+    await vi.waitFor(() => {
+      const feedback = env.fakeDom.byId("test-whatsapp-feedback");
+      expect(feedback.getAttribute("data-status")).toBe("fail");
+      expect(feedback.textContent).toContain("[REDACTED]");
+      expect(feedback.textContent).not.toContain(WA_PASS);
+    });
   });
 });

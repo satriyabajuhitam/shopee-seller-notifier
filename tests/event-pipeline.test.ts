@@ -7,9 +7,14 @@ import {
   type EventPipelineAudioChannel,
   type EventPipelineNotificationChannel,
   type EventPipelineTelegramChannel,
+  type EventPipelineWhatsAppChannel,
 } from "../src/background/event-pipeline.js";
 import type { TelegramDispatchResult } from "../src/background/telegram-dispatcher.js";
-import type { TelegramDispatchPlan } from "../src/core/alert-policy.js";
+import type { WhatsAppDispatchResult } from "../src/background/whatsapp-dispatcher.js";
+import type {
+  TelegramDispatchPlan,
+  WhatsAppDispatchPlan,
+} from "../src/core/alert-policy.js";
 import { loadDiagnosticLog } from "../src/core/config.js";
 import {
   DEFAULT_EXTENSION_CONFIG,
@@ -34,6 +39,10 @@ import {
 const BASE_NOW_MS = 1_732_680_000_000;
 const VALID_BOT_TOKEN = "123456789:ABCDEFghijKLMNOpqrstUVwxyz";
 const VALID_CHAT_ID = "987654321";
+const VALID_WA_GATEWAY_URL = "https://wa-gateway.secret.example/api";
+const VALID_WA_USERNAME = "wa-secret-user";
+const VALID_WA_PASSWORD = "wa-secret-password-99";
+const VALID_WA_TARGET_PHONE = "120363000000000000@g.us";
 
 interface StorageWriteRecord {
   key: string;
@@ -113,8 +122,10 @@ function localTimeMs(
 function createFakeChannels(onCall?: (channel: string) => void) {
   const desktopOrderBatches: InstantOrderEvent[][] = [];
   const desktopSameDayOrderBatches: SameDayOrderEvent[][] = [];
+  const desktopSessionExpiredRegions: SellerRegionId[] = [];
   const audioRequests: AudioPlayCueRequest[] = [];
   const telegramPlans: TelegramDispatchPlan[] = [];
+  const whatsappPlans: WhatsAppDispatchPlan[] = [];
 
   const notifications: EventPipelineNotificationChannel = {
     async notifyInstantOrderBatch(events: InstantOrderEvent[]): Promise<string | null> {
@@ -126,6 +137,11 @@ function createFakeChannels(onCall?: (channel: string) => void) {
       onCall?.("desktop");
       desktopSameDayOrderBatches.push(events);
       return `notif-sameday-${desktopSameDayOrderBatches.length}`;
+    },
+    async notifySessionExpired(regionId: SellerRegionId = "seller.shopee.co.id"): Promise<string> {
+      onCall?.("desktop-session-expired");
+      desktopSessionExpiredRegions.push(regionId);
+      return `notif-session-expired-${desktopSessionExpiredRegions.length}`;
     },
   };
 
@@ -154,14 +170,34 @@ function createFakeChannels(onCall?: (channel: string) => void) {
     },
   };
 
+  const whatsapp: EventPipelineWhatsAppChannel = {
+    async dispatchPlans(
+      plans: readonly WhatsAppDispatchPlan[],
+    ): Promise<WhatsAppDispatchResult[]> {
+      if (plans.length > 0) {
+        onCall?.("whatsapp");
+      }
+      whatsappPlans.push(...plans);
+      return plans.map((_plan, index) => ({
+        outcome: "sent",
+        attempt: 1,
+        messageId: `wa-msg-${index + 1}`,
+        redactedUrl: "https://wa-gateway.secret.example/api/send/message",
+      }));
+    },
+  };
+
   return {
     notifications,
     audio,
     telegram,
+    whatsapp,
     desktopOrderBatches,
     desktopSameDayOrderBatches,
+    desktopSessionExpiredRegions,
     audioRequests,
     telegramPlans,
+    whatsappPlans,
   };
 }
 
@@ -1638,5 +1674,506 @@ describe("Event Ingestion Pipeline & Multi-Tab Persistent Dedup Coordination", (
     const health = HealthStatusSchema.parse(fakeStorage.store.get(STORAGE_KEYS.healthStatus));
     expect(health.tierSchedules.sameDay.mode).toBe("always-on");
     expect(health.tierSchedules.sameDay.active).toBe(true);
+  });
+
+  it("fans out qualified Instant and active-window Same Day orders in parallel to WhatsApp Group alongside Desktop, Audio, and Telegram", async () => {
+    const now = localTimeMs(2026, 11, 27, 13, 40);
+    const fakeStorage = createFakeStorage({
+      [STORAGE_KEYS.config]: makeConfig({
+        whatsappEnabled: true,
+        whatsappGatewayUrl: VALID_WA_GATEWAY_URL,
+        whatsappUsername: VALID_WA_USERNAME,
+        whatsappPassword: VALID_WA_PASSWORD,
+        whatsappTargetPhone: VALID_WA_TARGET_PHONE,
+        sameDayEnabled: true,
+        sameDayScheduleEnabled: true,
+        sameDayStartTime: "13:30",
+        sameDayEndTime: "14:00",
+      }),
+      [STORAGE_KEYS.dedupState]: {
+        ordersBaselineSeeded: true,
+        seenOrders: [],
+        seenSameDayOrders: [],
+      },
+    });
+    const channels = createFakeChannels();
+
+    const pipeline = createEventPipeline({
+      storage: fakeStorage.adapter,
+      notifications: channels.notifications,
+      audio: channels.audio,
+      telegram: channels.telegram,
+      whatsapp: channels.whatsapp,
+      nowMs: () => now,
+    });
+
+    const result = await pipeline.ingestInterceptedPayload(
+      makeOrderEnvelope(
+        [
+          { order_sn: "261127WAINS01", shipping_service: "GoSend Instant" },
+          { order_sn: "261127WASD01", shipping_service: "SPX Same Day" },
+        ],
+        { detectedAtMs: now },
+      ),
+    );
+
+    expect(result.outcome).toBe("processed");
+    expect(channels.desktopOrderBatches).toHaveLength(1);
+    expect(channels.desktopSameDayOrderBatches).toHaveLength(1);
+    expect(channels.audioRequests).toHaveLength(2);
+    expect(channels.telegramPlans).toHaveLength(2);
+    expect(channels.whatsappPlans).toHaveLength(2);
+    expect(channels.whatsappPlans[0]).toMatchObject({
+      eventKind: "instant-order",
+      regionId: "seller.shopee.co.id",
+      orderSns: ["261127WAINS01"],
+    });
+    expect(channels.whatsappPlans[0]?.text).toContain("🚨 ORDER INSTANT BARU");
+    expect(channels.whatsappPlans[1]).toMatchObject({
+      eventKind: "same-day-order",
+      regionId: "seller.shopee.co.id",
+      orderSns: ["261127WASD01"],
+    });
+    expect(channels.whatsappPlans[1]?.text).toContain("📦 ORDER SAME DAY");
+  });
+
+  it("[ERR-WA-04] isolates WhatsApp throw and failed-permanent errors from Desktop, Audio, and Telegram via Promise.allSettled with combined secret redaction", async () => {
+    const now = localTimeMs(2026, 11, 27, 13, 40);
+    const basicToken = Buffer.from(`${VALID_WA_USERNAME}:${VALID_WA_PASSWORD}`).toString("base64");
+
+    // 1. WhatsApp channel throws an error containing Telegram + WhatsApp secrets
+    const throwingStorage = createFakeStorage({
+      [STORAGE_KEYS.config]: makeConfig({
+        whatsappEnabled: true,
+        whatsappGatewayUrl: VALID_WA_GATEWAY_URL,
+        whatsappUsername: VALID_WA_USERNAME,
+        whatsappPassword: VALID_WA_PASSWORD,
+        whatsappTargetPhone: VALID_WA_TARGET_PHONE,
+      }),
+      [STORAGE_KEYS.dedupState]: {
+        ordersBaselineSeeded: true,
+        seenOrders: [],
+        seenSameDayOrders: [],
+      },
+    });
+    const throwingChannels = createFakeChannels();
+    const throwingWhatsApp: EventPipelineWhatsAppChannel = {
+      async dispatchPlans(): Promise<WhatsAppDispatchResult[]> {
+        throw new Error(
+          `Gateway crash at ${VALID_WA_GATEWAY_URL}/send/message user=${VALID_WA_USERNAME} Authorization: Basic ${basicToken} cred=${VALID_WA_USERNAME}:${VALID_WA_PASSWORD} tg=${VALID_BOT_TOKEN}`,
+        );
+      },
+    };
+
+    const throwingPipeline = createEventPipeline({
+      storage: throwingStorage.adapter,
+      notifications: throwingChannels.notifications,
+      audio: throwingChannels.audio,
+      telegram: throwingChannels.telegram,
+      whatsapp: throwingWhatsApp,
+      nowMs: () => now,
+    });
+
+    const throwRes = await throwingPipeline.ingestInterceptedPayload(
+      makeOrderEnvelope([{ order_sn: "261127WAERR01", shipping_service: "GoSend Instant" }], {
+        detectedAtMs: now,
+      }),
+    );
+
+    expect(throwRes.outcome).toBe("processed");
+    expect(throwRes.alertedOrders.map((o) => o.orderSn)).toEqual(["261127WAERR01"]);
+    expect(throwingChannels.desktopOrderBatches).toHaveLength(1);
+    expect(throwingChannels.audioRequests).toHaveLength(1);
+    expect(throwingChannels.telegramPlans).toHaveLength(1);
+
+    const throwLogs = await loadDiagnosticLog(throwingStorage.adapter);
+    const waThrowLogs = throwLogs.filter(
+      (entry) => entry.level === "error" && entry.category === "whatsapp",
+    );
+    expect(waThrowLogs.length).toBeGreaterThanOrEqual(1);
+    for (const entry of waThrowLogs) {
+      expect(entry.message).not.toContain(VALID_BOT_TOKEN);
+      expect(entry.message).not.toContain(VALID_WA_USERNAME);
+      expect(entry.message).not.toContain(VALID_WA_PASSWORD);
+      expect(entry.message).not.toContain(`${VALID_WA_USERNAME}:${VALID_WA_PASSWORD}`);
+      expect(entry.message).not.toContain(basicToken);
+      expect(entry.message).not.toContain(VALID_WA_GATEWAY_URL);
+      expect(entry.message).toContain("[REDACTED]");
+    }
+
+    // 2. WhatsApp channel returns failed-permanent on Same Day Order with secrets in diagnosticMessage
+    const permStorage = createFakeStorage({
+      [STORAGE_KEYS.config]: makeConfig({
+        instantOrderEnabled: false,
+        sameDayEnabled: true,
+        sameDayScheduleEnabled: false,
+        whatsappEnabled: true,
+        whatsappGatewayUrl: VALID_WA_GATEWAY_URL,
+        whatsappUsername: VALID_WA_USERNAME,
+        whatsappPassword: VALID_WA_PASSWORD,
+        whatsappTargetPhone: VALID_WA_TARGET_PHONE,
+      }),
+      [STORAGE_KEYS.dedupState]: {
+        ordersBaselineSeeded: true,
+        seenOrders: [],
+        seenSameDayOrders: [],
+      },
+    });
+    const permChannels = createFakeChannels();
+    const permFailWhatsApp: EventPipelineWhatsAppChannel = {
+      async dispatchPlans(): Promise<WhatsAppDispatchResult[]> {
+        return [
+          {
+            outcome: "failed-permanent",
+            attempt: 3,
+            exhausted: true,
+            classification: {
+              kind: "server-error",
+              statusCode: 503,
+              retryable: false,
+              exhausted: true,
+              retryDelayMs: null,
+              retryAfterSeconds: null,
+              diagnosticMessage: "Exhausted",
+            },
+            diagnosticMessage: `Exhausted ${VALID_WA_GATEWAY_URL}/send/message auth=${VALID_WA_USERNAME}:${VALID_WA_PASSWORD} tg=${VALID_BOT_TOKEN}`,
+          },
+        ];
+      },
+    };
+
+    const permPipeline = createEventPipeline({
+      storage: permStorage.adapter,
+      notifications: permChannels.notifications,
+      audio: permChannels.audio,
+      telegram: permChannels.telegram,
+      whatsapp: permFailWhatsApp,
+      nowMs: () => now,
+    });
+
+    const permRes = await permPipeline.ingestInterceptedPayload(
+      makeOrderEnvelope([{ order_sn: "261127WAERR02", shipping_service: "SPX Same Day" }], {
+        detectedAtMs: now,
+      }),
+    );
+
+    expect(permRes.outcome).toBe("processed");
+    expect(permRes.alertedSameDayOrders.map((o) => o.orderSn)).toEqual(["261127WAERR02"]);
+    expect(permChannels.desktopSameDayOrderBatches).toHaveLength(1);
+    expect(permChannels.audioRequests).toHaveLength(1);
+    expect(permChannels.telegramPlans).toHaveLength(1);
+
+    const permLogs = await loadDiagnosticLog(permStorage.adapter);
+    const waPermLogs = permLogs.filter(
+      (entry) => entry.level === "error" && entry.category === "whatsapp",
+    );
+    expect(waPermLogs.length).toBeGreaterThanOrEqual(1);
+    for (const entry of waPermLogs) {
+      expect(entry.message).not.toContain(VALID_BOT_TOKEN);
+      expect(entry.message).not.toContain(VALID_WA_PASSWORD);
+      expect(entry.message).not.toContain(`${VALID_WA_USERNAME}:${VALID_WA_PASSWORD}`);
+      expect(entry.message).not.toContain(VALID_WA_GATEWAY_URL);
+      expect(entry.message).toContain("[REDACTED]");
+    }
+  });
+
+  it("[SESS-01][SESS-03][EDGE-SESS-02][ERR-SESS-02] fans out one-time Session Expired Alert to WhatsApp Group in parallel, suppresses duplicates across restarts until recovery, and isolates WhatsApp failure", async () => {
+    let now = BASE_NOW_MS;
+    const fakeStorage = createFakeStorage({
+      [STORAGE_KEYS.config]: makeConfig({
+        telegramEnabled: true,
+        whatsappEnabled: true,
+        whatsappGatewayUrl: VALID_WA_GATEWAY_URL,
+        whatsappUsername: VALID_WA_USERNAME,
+        whatsappPassword: VALID_WA_PASSWORD,
+        whatsappTargetPhone: VALID_WA_TARGET_PHONE,
+      }),
+      [STORAGE_KEYS.healthStatus]: {
+        monitoringEnabled: true,
+        ordersTabOpen: true,
+        sessionState: "authenticated",
+        lastCheckAtMs: BASE_NOW_MS - 1_000,
+        lastRefreshDeferredByIdleGuard: false,
+        telegram: {
+          status: "idle",
+          lastAttemptAtMs: null,
+          lastSuccessAtMs: null,
+          lastErrorMessage: null,
+        },
+      },
+    });
+    const channels = createFakeChannels();
+    let pauseCalls = 0;
+    let resumeCalls = 0;
+
+    const failingWhatsApp: EventPipelineWhatsAppChannel = {
+      async dispatchPlans(
+        plans: readonly WhatsAppDispatchPlan[],
+      ): Promise<WhatsAppDispatchResult[]> {
+        channels.whatsappPlans.push(...plans);
+        throw new Error(
+          `WhatsApp unreachable at ${VALID_WA_GATEWAY_URL} cred=${VALID_WA_USERNAME}:${VALID_WA_PASSWORD} tg=${VALID_BOT_TOKEN}`,
+        );
+      },
+    };
+
+    const sessionCoordinator = {
+      async pauseForSessionExpired() {
+        pauseCalls += 1;
+      },
+      async resumeAfterSessionRecovered() {
+        resumeCalls += 1;
+      },
+    };
+
+    const pipeline1 = createEventPipeline({
+      storage: fakeStorage.adapter,
+      notifications: channels.notifications,
+      audio: channels.audio,
+      telegram: channels.telegram,
+      whatsapp: failingWhatsApp,
+      sessionCoordinator,
+      nowMs: () => now,
+    });
+
+    // 1. Auth loss (HTTP 401): Desktop + Telegram succeed, coordinator pauses, WhatsApp attempted & isolated error logged.
+    const expiredRes = await pipeline1.ingestInterceptedPayload({
+      url: "https://seller.shopee.co.id/api/v3/order/get_order_list",
+      pageUrl: "https://seller.shopee.co.id/portal/sale/order",
+      status: 401,
+      detectedAtMs: now,
+    });
+    expect(expiredRes.outcome).toBe("session-expired");
+    expect(pauseCalls).toBe(1);
+    expect(channels.desktopSessionExpiredRegions).toEqual(["seller.shopee.co.id"]);
+    expect(channels.telegramPlans).toHaveLength(1);
+    expect(channels.whatsappPlans).toHaveLength(1);
+    expect(channels.whatsappPlans[0]?.text).toContain("⚠️ SESI SHOPEE SELLER BERAKHIR");
+    expect(channels.whatsappPlans[0]?.text).toContain("Indonesia (seller.shopee.co.id)");
+    expect(channels.whatsappPlans[0]?.text).toContain("Pemantauan dan auto-refresh dijeda sementara.");
+    expect(channels.whatsappPlans[0]?.text).toContain("https://seller.shopee.co.id/portal/sale/order");
+
+    const logsAfterExpiry = await loadDiagnosticLog(fakeStorage.adapter);
+    const waExpiryLogs = logsAfterExpiry.filter(
+      (entry) => entry.level === "error" && entry.category === "whatsapp",
+    );
+    expect(waExpiryLogs.length).toBeGreaterThanOrEqual(1);
+    for (const entry of waExpiryLogs) {
+      expect(entry.message).not.toContain(VALID_BOT_TOKEN);
+      expect(entry.message).not.toContain(VALID_WA_PASSWORD);
+      expect(entry.message).not.toContain(VALID_WA_GATEWAY_URL);
+    }
+
+    // 2. Repeated 403 and pipeline restart while expired must emit ZERO duplicate alerts.
+    now += 5_000;
+    await pipeline1.ingestInterceptedPayload({
+      url: "https://seller.shopee.co.id/api/v3/order/get_order_list",
+      pageUrl: "https://seller.shopee.co.id/portal/sale/order",
+      status: 403,
+      detectedAtMs: now,
+    });
+
+    const pipeline2 = createEventPipeline({
+      storage: fakeStorage.adapter,
+      notifications: channels.notifications,
+      audio: channels.audio,
+      telegram: channels.telegram,
+      whatsapp: channels.whatsapp,
+      sessionCoordinator,
+      nowMs: () => now,
+    });
+    await pipeline2.reportSessionExpired("seller.shopee.co.id", "tab-redirect-signin");
+
+    expect(channels.desktopSessionExpiredRegions).toHaveLength(1);
+    expect(channels.telegramPlans).toHaveLength(1);
+    expect(channels.whatsappPlans).toHaveLength(1);
+
+    // 3. Authenticated 200 recovers session; subsequent 401 emits one more alert (WhatsApp-only mode).
+    await fakeStorage.adapter.set(
+      STORAGE_KEYS.config,
+      makeConfig({
+        telegramEnabled: false,
+        whatsappEnabled: true,
+        whatsappGatewayUrl: VALID_WA_GATEWAY_URL,
+        whatsappUsername: VALID_WA_USERNAME,
+        whatsappPassword: VALID_WA_PASSWORD,
+        whatsappTargetPhone: VALID_WA_TARGET_PHONE,
+      }),
+    );
+    now += 5_000;
+    await pipeline2.ingestInterceptedPayload(
+      makeOrderEnvelope([], { detectedAtMs: now }),
+    );
+    expect(resumeCalls).toBe(1);
+    expect(HealthStatusSchema.parse(fakeStorage.store.get(STORAGE_KEYS.healthStatus)).sessionState).toBe(
+      "authenticated",
+    );
+
+    now += 5_000;
+    await pipeline2.reportSessionExpired("seller.shopee.co.id", "tab-redirect-signin");
+    expect(channels.desktopSessionExpiredRegions).toHaveLength(2);
+    expect(channels.telegramPlans).toHaveLength(1);
+    expect(channels.whatsappPlans).toHaveLength(2);
+  });
+
+  it("dispatches WhatsApp-only orders without Telegram, isolates synchronous channel throws, and redacts overlapping/port-bearing/encoded secrets safely with empty strings", async () => {
+    const now = localTimeMs(2026, 11, 27, 13, 40);
+
+    // 1. WhatsApp-only order dispatch (Telegram disabled)
+    const waOnlyStorage = createFakeStorage({
+      [STORAGE_KEYS.config]: makeConfig({
+        telegramEnabled: false,
+        telegramBotToken: "",
+        telegramChatId: "",
+        whatsappEnabled: true,
+        whatsappGatewayUrl: VALID_WA_GATEWAY_URL,
+        whatsappUsername: VALID_WA_USERNAME,
+        whatsappPassword: VALID_WA_PASSWORD,
+        whatsappTargetPhone: VALID_WA_TARGET_PHONE,
+      }),
+      [STORAGE_KEYS.dedupState]: {
+        ordersBaselineSeeded: true,
+        seenOrders: [],
+        seenSameDayOrders: [],
+      },
+    });
+    const waOnlyChannels = createFakeChannels();
+    const waOnlyPipeline = createEventPipeline({
+      storage: waOnlyStorage.adapter,
+      notifications: waOnlyChannels.notifications,
+      audio: waOnlyChannels.audio,
+      telegram: waOnlyChannels.telegram,
+      whatsapp: waOnlyChannels.whatsapp,
+      nowMs: () => now,
+    });
+
+    const waOnlyResult = await waOnlyPipeline.ingestInterceptedPayload(
+      makeOrderEnvelope([{ order_sn: "261127WAONLY1", shipping_service: "GoSend Instant" }], {
+        detectedAtMs: now,
+      }),
+    );
+    expect(waOnlyResult.outcome).toBe("processed");
+    expect(waOnlyChannels.desktopOrderBatches).toHaveLength(1);
+    expect(waOnlyChannels.audioRequests).toHaveLength(1);
+    expect(waOnlyChannels.telegramPlans).toHaveLength(0);
+    expect(waOnlyChannels.whatsappPlans).toHaveLength(1);
+    expect(waOnlyChannels.whatsappPlans[0]?.orderSns).toEqual(["261127WAONLY1"]);
+
+    // 2. Synchronous throw from WhatsApp + overlapping password inside port-bearing gateway URL
+    const overlapUrl = "https://my-secret-gw.example:8443/api";
+    const overlapUser = "ops user";
+    const overlapPass = "my-secret";
+    const overlapStorage = createFakeStorage({
+      [STORAGE_KEYS.config]: makeConfig({
+        telegramEnabled: true,
+        whatsappEnabled: true,
+        whatsappGatewayUrl: overlapUrl,
+        whatsappUsername: overlapUser,
+        whatsappPassword: overlapPass,
+        whatsappTargetPhone: VALID_WA_TARGET_PHONE,
+      }),
+      [STORAGE_KEYS.dedupState]: {
+        ordersBaselineSeeded: true,
+        seenOrders: [],
+        seenSameDayOrders: [],
+      },
+    });
+    const overlapChannels = createFakeChannels();
+    const syncThrowWhatsApp: EventPipelineWhatsAppChannel = {
+      dispatchPlans(): Promise<WhatsAppDispatchResult[]> {
+        throw new Error(
+          `ENOTFOUND my-secret-gw.example origin=https://my-secret-gw.example:8443 encoded=${encodeURIComponent(overlapUrl)} user=${encodeURIComponent(overlapUser)} pass=${overlapPass} tg=${VALID_BOT_TOKEN}`,
+        );
+      },
+    };
+    const syncThrowSessionChannels = {
+      ...overlapChannels.notifications,
+      notifySessionExpired(): Promise<string> {
+        throw new Error(`Desktop sync crash ${overlapPass}`);
+      },
+    };
+
+    const syncPipeline = createEventPipeline({
+      storage: overlapStorage.adapter,
+      notifications: syncThrowSessionChannels,
+      audio: overlapChannels.audio,
+      telegram: overlapChannels.telegram,
+      whatsapp: syncThrowWhatsApp,
+      nowMs: () => now,
+    });
+
+    const syncOrderRes = await syncPipeline.ingestInterceptedPayload(
+      makeOrderEnvelope([{ order_sn: "261127SYNC01", shipping_service: "GoSend Instant" }], {
+        detectedAtMs: now,
+      }),
+    );
+    expect(syncOrderRes.outcome).toBe("processed");
+    expect(overlapChannels.desktopOrderBatches).toHaveLength(1);
+    expect(overlapChannels.audioRequests).toHaveLength(1);
+    expect(overlapChannels.telegramPlans).toHaveLength(1);
+
+    // Synchronous throw on notifySessionExpired must not block Telegram/WhatsApp isolation during Session Expired
+    await syncPipeline.reportSessionExpired("seller.shopee.co.id", "http-auth-or-signin");
+    expect(overlapChannels.telegramPlans).toHaveLength(2);
+
+    const overlapLogs = await loadDiagnosticLog(overlapStorage.adapter);
+    const waOverlapLogs = overlapLogs.filter(
+      (entry) => entry.level === "error" && entry.category === "whatsapp",
+    );
+    expect(waOverlapLogs.length).toBeGreaterThanOrEqual(1);
+    for (const entry of waOverlapLogs) {
+      expect(entry.message).not.toContain("my-secret-gw.example");
+      expect(entry.message).not.toContain("8443");
+      expect(entry.message).not.toContain(encodeURIComponent(overlapUrl));
+      expect(entry.message).not.toContain(encodeURIComponent(overlapUser));
+      expect(entry.message).not.toContain(overlapPass);
+      expect(entry.message).not.toContain(VALID_BOT_TOKEN);
+      expect(entry.message).toContain("[REDACTED]");
+    }
+
+    // 3. Empty string secrets ("") never corrupt normal diagnostic messages
+    const emptySecretsStorage = createFakeStorage({
+      [STORAGE_KEYS.config]: makeConfig({
+        telegramEnabled: false,
+        telegramBotToken: "",
+        telegramChatId: "",
+        whatsappEnabled: true,
+        whatsappGatewayUrl: VALID_WA_GATEWAY_URL,
+        whatsappUsername: "",
+        whatsappPassword: "",
+        whatsappTargetPhone: VALID_WA_TARGET_PHONE,
+      }),
+      [STORAGE_KEYS.dedupState]: {
+        ordersBaselineSeeded: true,
+        seenOrders: [],
+        seenSameDayOrders: [],
+      },
+    });
+    const emptySecretsChannels = createFakeChannels();
+    const plainErrWhatsApp: EventPipelineWhatsAppChannel = {
+      async dispatchPlans(): Promise<WhatsAppDispatchResult[]> {
+        throw new Error("Gateway returned HTTP 500 Internal Server Error");
+      },
+    };
+    const emptyPipeline = createEventPipeline({
+      storage: emptySecretsStorage.adapter,
+      notifications: emptySecretsChannels.notifications,
+      audio: emptySecretsChannels.audio,
+      telegram: emptySecretsChannels.telegram,
+      whatsapp: plainErrWhatsApp,
+      nowMs: () => now,
+    });
+    await emptyPipeline.ingestInterceptedPayload(
+      makeOrderEnvelope([{ order_sn: "261127EMPTY01", shipping_service: "GoSend Instant" }], {
+        detectedAtMs: now,
+      }),
+    );
+    const emptyLogs = await loadDiagnosticLog(emptySecretsStorage.adapter);
+    const plainEntry = emptyLogs.find(
+      (entry) => entry.level === "error" && entry.category === "whatsapp",
+    );
+    expect(plainEntry?.message).toBe(
+      "WhatsApp dispatch failed: Gateway returned HTTP 500 Internal Server Error",
+    );
   });
 });

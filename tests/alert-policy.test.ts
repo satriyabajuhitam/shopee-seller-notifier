@@ -7,6 +7,7 @@ import {
 } from "../src/core/contracts.js";
 import {
   decideAlertDispatch,
+  formatOrderBatchMessage,
   formatTelegramMessage,
   type AlertDispatchContext,
 } from "../src/core/alert-policy.js";
@@ -643,5 +644,390 @@ describe("Alert Policy & Message Formatter", () => {
     ]);
     expect(suppressedWithBadCredsPlan.diagnostics).toEqual([]);
     expect(suppressedWithBadCredsPlan.telegramSkippedReason).toBeNull();
+  });
+
+  it("[POL-06] routes Instant Order and Same Day Order Alert Batches independently to WhatsApp-only or Telegram-and-WhatsApp in parallel", () => {
+    const context: AlertDispatchContext = {
+      windowFocused: true,
+      activeTabKind: "orders",
+      activeTabRegionId: "seller.shopee.co.id",
+      nowMs: BASE_TIME_MS,
+    };
+
+    const instantOrders: InstantOrderEvent[] = [
+      makeOrder("261127IN01", {
+        shippingService: "GoSend Instant",
+        pickupSla: "Atur pickup dalam 58m 36d",
+        itemSummary: "Kopi Arabika 250g (x2)",
+      }),
+      makeOrder("261127IN02", {
+        shippingService: "GrabExpress Instant",
+        pickupSla: "Atur pickup dalam 45m",
+        itemSummary: "Espresso Blend 500g (x1) Jl. Sudirman No. 10 +628123456789",
+        detectedAtMs: BASE_TIME_MS + 1_000,
+      }),
+    ];
+
+    const sameDayOrders: SameDayOrderEvent[] = [
+      makeSameDayOrder("261127SD01", {
+        shippingService: "SPX Same Day",
+        pickupSla: "Atur pickup sebelum 15:00",
+        itemSummary: "Matcha Latte 1L (x1)",
+        detectedAtMs: BASE_TIME_MS + 2_000,
+      }),
+      makeSameDayOrder("261127SD02", {
+        shippingService: "GrabExpress Same Day",
+        pickupSla: "Atur pickup sebelum 16:00",
+        itemSummary: "Hojicha 250g (x2) Jl. Thamrin No. 88 +628111222333",
+        detectedAtMs: BASE_TIME_MS + 3_000,
+      }),
+    ];
+
+    const whatsappOnlyConfig = makeEnabledConfig({
+      telegramEnabled: false,
+      telegramBotToken: "",
+      telegramChatId: "",
+      whatsappEnabled: true,
+      whatsappGatewayUrl: "https://gateway.example.com",
+      whatsappUsername: "admin",
+      whatsappPassword: "secret-pass-123",
+      whatsappTargetPhone: "120363000000000000@g.us",
+    });
+
+    const waOnlyPlan = decideAlertDispatch(
+      [...instantOrders, ...sameDayOrders],
+      context,
+      whatsappOnlyConfig,
+    );
+
+    expect(waOnlyPlan.suppressed).toEqual([]);
+    expect(waOnlyPlan.diagnostics).toEqual([]);
+    expect(waOnlyPlan.telegram).toEqual([]);
+    expect(waOnlyPlan.telegramSkippedReason).toBe("disabled");
+    expect(waOnlyPlan.whatsappSkippedReason).toBeNull();
+    expect(waOnlyPlan.desktop).toHaveLength(2);
+    expect(waOnlyPlan.audio).toHaveLength(2);
+    expect(waOnlyPlan.whatsapp).toHaveLength(2);
+
+    const waInstant = waOnlyPlan.whatsapp[0];
+    const waSameDay = waOnlyPlan.whatsapp[1];
+    expect(waInstant?.eventKind).toBe("instant-order");
+    expect(waInstant?.regionId).toBe("seller.shopee.co.id");
+    expect(waInstant?.orderSns).toEqual(["261127IN01", "261127IN02"]);
+    expect(waInstant?.deepLinkUrl).toBe(
+      "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process&sort_by=ship_by_date_asc",
+    );
+    expect(waInstant?.text).toBe(
+      formatTelegramMessage({ kind: "instant-order", orders: instantOrders }),
+    );
+    expect(waInstant?.text).toContain("🚨 ORDER INSTANT BARU (2 order)");
+    expect(waInstant?.text).not.toContain("+628123456789");
+    expect(waInstant?.text).not.toContain("Jl. Sudirman No. 10");
+
+    expect(waSameDay?.eventKind).toBe("same-day-order");
+    expect(waSameDay?.regionId).toBe("seller.shopee.co.id");
+    expect(waSameDay?.orderSns).toEqual(["261127SD01", "261127SD02"]);
+    expect(waSameDay?.text).toBe(
+      formatTelegramMessage({ kind: "same-day-order", orders: sameDayOrders }),
+    );
+    expect(waSameDay?.text).toContain("📦 ORDER SAME DAY (2 order)");
+    expect(waSameDay?.text).not.toContain("+628111222333");
+    expect(waSameDay?.text).not.toContain("Jl. Thamrin No. 88");
+
+    const bothConfig = makeEnabledConfig({
+      telegramEnabled: true,
+      whatsappEnabled: true,
+      whatsappGatewayUrl: "http://localhost:3000",
+      whatsappUsername: "",
+      whatsappPassword: "",
+      whatsappTargetPhone: "628123456789",
+    });
+
+    const parallelPlan = decideAlertDispatch(
+      [...instantOrders, ...sameDayOrders],
+      context,
+      bothConfig,
+    );
+
+    expect(parallelPlan.telegramSkippedReason).toBeNull();
+    expect(parallelPlan.whatsappSkippedReason).toBeNull();
+    expect(parallelPlan.telegram).toHaveLength(2);
+    expect(parallelPlan.whatsapp).toHaveLength(2);
+    expect(parallelPlan.whatsapp[0]?.text).toBe(parallelPlan.telegram[0]?.text);
+    expect(parallelPlan.whatsapp[1]?.text).toBe(parallelPlan.telegram[1]?.text);
+    expect(parallelPlan.whatsapp[0]?.text).toBe(
+      formatOrderBatchMessage({ kind: "instant-order", orders: instantOrders }),
+    );
+    expect(parallelPlan.whatsapp[1]?.text).toBe(
+      formatOrderBatchMessage({ kind: "same-day-order", orders: sameDayOrders }),
+    );
+  });
+
+  it("[EDGE-POL-02] suppresses WhatsApp order routing when monitoring, WhatsApp channel, or specific order tier is disabled", () => {
+    const context: AlertDispatchContext = {
+      windowFocused: false,
+      activeTabKind: "none",
+      nowMs: BASE_TIME_MS,
+    };
+    const instantOrder = makeOrder("261127WAEDGE01");
+    const sameDayOrder = makeSameDayOrder("261127WAEDGE02");
+
+    const baseWhatsAppConfig = {
+      telegramEnabled: false,
+      telegramBotToken: "",
+      telegramChatId: "",
+      whatsappEnabled: true,
+      whatsappGatewayUrl: "https://gateway.example.com",
+      whatsappUsername: "admin",
+      whatsappPassword: "secret-pass-123",
+      whatsappTargetPhone: "120363000000000000@g.us",
+    };
+
+    const sameDayOffPlan = decideAlertDispatch(
+      [instantOrder, sameDayOrder],
+      context,
+      makeEnabledConfig({
+        ...baseWhatsAppConfig,
+        monitoringEnabled: true,
+        instantOrderEnabled: true,
+        sameDayEnabled: false,
+      }),
+    );
+
+    expect(sameDayOffPlan.whatsappSkippedReason).toBeNull();
+    expect(sameDayOffPlan.whatsapp.map((w) => w.eventKind)).toEqual([
+      "instant-order",
+    ]);
+    expect(sameDayOffPlan.whatsapp[0]?.orderSns).toEqual(["261127WAEDGE01"]);
+    expect(sameDayOffPlan.whatsapp[0]?.text).toBe(
+      formatOrderBatchMessage([instantOrder]),
+    );
+    expect(sameDayOffPlan.suppressed).toEqual([
+      { event: sameDayOrder, reason: "event-type-disabled" },
+    ]);
+
+    const instantOffPlan = decideAlertDispatch(
+      [instantOrder, sameDayOrder],
+      context,
+      makeEnabledConfig({
+        ...baseWhatsAppConfig,
+        monitoringEnabled: true,
+        instantOrderEnabled: false,
+        sameDayEnabled: true,
+      }),
+    );
+
+    expect(instantOffPlan.whatsappSkippedReason).toBeNull();
+    expect(instantOffPlan.whatsapp.map((w) => w.eventKind)).toEqual([
+      "same-day-order",
+    ]);
+    expect(instantOffPlan.whatsapp[0]?.orderSns).toEqual(["261127WAEDGE02"]);
+    expect(instantOffPlan.whatsapp[0]?.text).toBe(
+      formatOrderBatchMessage([sameDayOrder]),
+    );
+    expect(instantOffPlan.suppressed).toEqual([
+      { event: instantOrder, reason: "event-type-disabled" },
+    ]);
+
+    const masterOffPlan = decideAlertDispatch(
+      [instantOrder, sameDayOrder],
+      context,
+      makeEnabledConfig({
+        ...baseWhatsAppConfig,
+        monitoringEnabled: false,
+        instantOrderEnabled: true,
+        sameDayEnabled: true,
+      }),
+    );
+
+    expect(masterOffPlan.whatsapp).toEqual([]);
+    expect(masterOffPlan.whatsappSkippedReason).toBeNull();
+    expect(masterOffPlan.diagnostics).toEqual([]);
+    expect(masterOffPlan.suppressed).toEqual([
+      { event: instantOrder, reason: "monitoring-disabled" },
+      { event: sameDayOrder, reason: "monitoring-disabled" },
+    ]);
+
+    const channelOffPlan = decideAlertDispatch(
+      [instantOrder, sameDayOrder],
+      context,
+      makeEnabledConfig({
+        ...baseWhatsAppConfig,
+        whatsappEnabled: false,
+      }),
+    );
+
+    expect(channelOffPlan.whatsapp).toEqual([]);
+    expect(channelOffPlan.whatsappSkippedReason).toBe("disabled");
+    expect(channelOffPlan.diagnostics).toEqual([]);
+  });
+
+  it("[ERR-POL-02] skips WhatsApp cleanly with a secret-redacted diagnostic warning when enabled with invalid or incomplete gateway settings while preserving other channels", () => {
+    const context: AlertDispatchContext = {
+      windowFocused: false,
+      activeTabKind: "none",
+      nowMs: BASE_TIME_MS,
+    };
+    const instantOrder = makeOrder("261127WAERR01");
+    const sameDayOrder = makeSameDayOrder("261127WAERR02");
+
+    const invalidUrlCases = [
+      "",
+      "http://gateway.example.com",
+      "http://localhost.evil.com",
+      "https://admin:secret-pass-123@gateway.example.com",
+      "not a url",
+    ];
+
+    for (const badUrl of invalidUrlCases) {
+      const plan = decideAlertDispatch(
+        [instantOrder, sameDayOrder],
+        context,
+        makeEnabledConfig({
+          whatsappEnabled: true,
+          whatsappGatewayUrl: badUrl,
+          whatsappUsername: "admin",
+          whatsappPassword: "secret-pass-123",
+          whatsappTargetPhone: "120363000000000000@g.us",
+        }),
+      );
+
+      expect(plan.desktop).toHaveLength(2);
+      expect(plan.audio.map((a) => a.asset)).toEqual([
+        "instant-order",
+        "same-day-order",
+      ]);
+      expect(plan.telegram).toHaveLength(2);
+      expect(plan.telegramSkippedReason).toBeNull();
+      expect(plan.whatsapp).toEqual([]);
+      expect(plan.whatsappSkippedReason).toBe("missing-credentials");
+      expect(plan.diagnostics).toHaveLength(1);
+      expect(plan.diagnostics[0]?.level).toBe("warn");
+      expect(plan.diagnostics[0]?.category).toBe("whatsapp");
+      expect(plan.diagnostics[0]?.timestampMs).toBe(BASE_TIME_MS);
+      expect(plan.diagnostics[0]?.message).not.toContain("secret-pass-123");
+      expect(plan.diagnostics[0]?.message).not.toContain("admin:secret-pass-123");
+      expect(plan.diagnostics[0]?.message).not.toContain(
+        "YWRtaW46c2VjcmV0LXBhc3MtMTIz",
+      );
+    }
+
+    const invalidTargetCases = [
+      "",
+      "120363 0000@g.us",
+      "abc@invalid",
+      "123",
+      " 628123456789 ",
+    ];
+
+    for (const badTarget of invalidTargetCases) {
+      const plan = decideAlertDispatch(
+        [instantOrder],
+        context,
+        makeEnabledConfig({
+          whatsappEnabled: true,
+          whatsappGatewayUrl: "https://gateway.example.com",
+          whatsappUsername: "",
+          whatsappPassword: "",
+          whatsappTargetPhone: badTarget,
+        }),
+      );
+
+      expect(plan.desktop).toHaveLength(1);
+      expect(plan.audio).toHaveLength(1);
+      expect(plan.telegram).toHaveLength(1);
+      expect(plan.whatsapp).toEqual([]);
+      expect(plan.whatsappSkippedReason).toBe("missing-credentials");
+      expect(plan.diagnostics).toHaveLength(1);
+      expect(plan.diagnostics[0]?.category).toBe("whatsapp");
+    }
+
+    const halfFilledAuthCases: Array<{ username: string; password: string }> = [
+      { username: "admin", password: "" },
+      { username: "", password: "secret-pass-123" },
+      { username: "   ", password: "   " },
+      { username: "admin", password: "   " },
+    ];
+
+    for (const auth of halfFilledAuthCases) {
+      const plan = decideAlertDispatch(
+        [instantOrder],
+        context,
+        makeEnabledConfig({
+          whatsappEnabled: true,
+          whatsappGatewayUrl: "https://gateway.example.com",
+          whatsappUsername: auth.username,
+          whatsappPassword: auth.password,
+          whatsappTargetPhone: "120363000000000000@g.us",
+        }),
+      );
+
+      expect(plan.desktop).toHaveLength(1);
+      expect(plan.audio).toHaveLength(1);
+      expect(plan.telegram).toHaveLength(1);
+      expect(plan.whatsapp).toEqual([]);
+      expect(plan.whatsappSkippedReason).toBe("missing-credentials");
+      expect(plan.diagnostics).toHaveLength(1);
+      expect(plan.diagnostics[0]?.category).toBe("whatsapp");
+      expect(plan.diagnostics[0]?.message).not.toContain("secret-pass-123");
+    }
+
+    const bothChannelsBadPlan = decideAlertDispatch(
+      [instantOrder],
+      context,
+      makeEnabledConfig({
+        telegramEnabled: true,
+        telegramBotToken: "",
+        telegramChatId: "",
+        whatsappEnabled: true,
+        whatsappGatewayUrl: "",
+        whatsappTargetPhone: "",
+      }),
+    );
+
+    expect(bothChannelsBadPlan.desktop).toHaveLength(1);
+    expect(bothChannelsBadPlan.audio).toHaveLength(1);
+    expect(bothChannelsBadPlan.telegram).toEqual([]);
+    expect(bothChannelsBadPlan.whatsapp).toEqual([]);
+    expect(bothChannelsBadPlan.telegramSkippedReason).toBe("missing-credentials");
+    expect(bothChannelsBadPlan.whatsappSkippedReason).toBe("missing-credentials");
+    expect(bothChannelsBadPlan.diagnostics.map((d) => d.category)).toEqual([
+      "telegram",
+      "whatsapp",
+    ]);
+
+    const suppressedBadWhatsAppPlan = decideAlertDispatch(
+      [instantOrder],
+      context,
+      makeEnabledConfig({
+        instantOrderEnabled: false,
+        whatsappEnabled: true,
+        whatsappGatewayUrl: "",
+        whatsappTargetPhone: "",
+      }),
+    );
+
+    expect(suppressedBadWhatsAppPlan.suppressed).toEqual([
+      { event: instantOrder, reason: "event-type-disabled" },
+    ]);
+    expect(suppressedBadWhatsAppPlan.whatsapp).toEqual([]);
+    expect(suppressedBadWhatsAppPlan.whatsappSkippedReason).toBeNull();
+    expect(suppressedBadWhatsAppPlan.diagnostics).toEqual([]);
+
+    const validLegacyTargetPlan = decideAlertDispatch(
+      [instantOrder],
+      context,
+      makeEnabledConfig({
+        whatsappEnabled: true,
+        whatsappGatewayUrl: "http://127.0.0.1:8080/send/message",
+        whatsappUsername: "",
+        whatsappPassword: "",
+        whatsappTargetPhone: "628123456789-1600000000@g.us",
+      }),
+    );
+
+    expect(validLegacyTargetPlan.whatsapp).toHaveLength(1);
+    expect(validLegacyTargetPlan.whatsappSkippedReason).toBeNull();
+    expect(validLegacyTargetPlan.diagnostics).toEqual([]);
   });
 });

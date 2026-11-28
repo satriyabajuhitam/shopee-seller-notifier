@@ -259,7 +259,7 @@ export function createTelegramDispatcher(
         category: "telegram",
         message: redactTelegramSecrets(message, botToken),
       },
-      botToken,
+      { botToken },
     );
   }
 

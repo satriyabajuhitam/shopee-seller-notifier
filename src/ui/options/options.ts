@@ -2,9 +2,12 @@ import { z } from "zod";
 import { type AudioCue } from "../../adapters/chrome-offscreen.js";
 import {
   createSellerRegionPermissionsAdapter,
+  createWhatsAppGatewayPermissionsAdapter,
   type ChromePermissionsApi,
   type ChromeScriptingApi,
   type SellerRegionPermissionsAdapter,
+  type WhatsAppGatewayPermissionResult,
+  type WhatsAppGatewayPermissionsAdapter,
 } from "../../adapters/chrome-permissions.js";
 import {
   createChromeLocalStorageAdapter,
@@ -24,16 +27,21 @@ import {
   DiagnosticLogEntrySchema,
   ExtensionConfigShape,
   OPTIONAL_SELLER_REGION_IDS,
+  redactWhatsAppSecrets,
   scrubPiiText,
   SELLER_REGIONS,
   STORAGE_KEYS,
   TELEGRAM_BOT_TOKEN_REGEX,
   TELEGRAM_CHAT_ID_REGEX,
   TestTelegramResponseSchema,
+  TestWhatsAppResponseSchema,
   type DiagnosticLogEntry,
   type ExtensionConfig,
+  type RedactionSecrets,
   type SellerRegionId,
   type TestTelegramResponse,
+  type TestWhatsAppResponse,
+  type WhatsAppSecretRedactionInput,
 } from "../../core/contracts.js";
 import { type WeekdayNumber } from "../../core/monitoring-schedule.js";
 import { redactTelegramSecrets } from "../../core/telegram-client.js";
@@ -42,6 +50,7 @@ import { createDefaultDomDocument } from "../shared/dom-helpers.js";
 const RUNTIME_COMMANDS = {
   previewAudio: "ssn:preview-audio",
   testTelegram: "ssn:test-telegram",
+  testWhatsapp: "ssn:test-whatsapp",
   reconcilePermissions: "ssn:reconcile-permissions",
 } as const;
 
@@ -192,11 +201,20 @@ function createSafeDefaultScriptingApi(): ChromeScriptingApi {
   };
 }
 
-export function sanitizeDiagnosticText(input: string, botToken?: string): string {
-  return scrubPiiText(redactTelegramSecrets(input, botToken), {
-    replacement: "[REDACTED]",
-    includeBuyerAndEmail: true,
-  });
+export function sanitizeDiagnosticText(
+  input: string,
+  secrets?: RedactionSecrets,
+): string {
+  return scrubPiiText(
+    redactWhatsAppSecrets(
+      redactTelegramSecrets(input, secrets?.botToken),
+      secrets?.whatsappSecrets,
+    ),
+    {
+      replacement: "[REDACTED]",
+      includeBuyerAndEmail: true,
+    },
+  );
 }
 
 function parseIntegerInputValue(rawValue: string): number {
@@ -205,6 +223,39 @@ function parseIntegerInputValue(rawValue: string): number {
     return Number.NaN;
   }
   return Number(trimmed);
+}
+
+function normalizeUsernameInput(rawValue: string): string {
+  const trimmed = rawValue.trim();
+  return trimmed.length > 0 ? trimmed : rawValue;
+}
+
+function formatCaughtError(
+  error: unknown,
+  secrets?: RedactionSecrets,
+): string {
+  const detail = error instanceof Error ? error.message : String(error);
+  return sanitizeDiagnosticText(detail, secrets);
+}
+
+function formatWhatsAppPermissionDeniedMessage(
+  originPattern: string | null,
+  actionDescription: string,
+): string {
+  return originPattern
+    ? `Permission denied for ${originPattern}. Grant Chrome host permission for your WhatsApp Gateway origin before ${actionDescription}.`
+    : "Invalid WhatsApp Gateway URL; host permission could not be requested.";
+}
+
+function invokeWhatsAppPermissionRequest(
+  adapter: WhatsAppGatewayPermissionsAdapter,
+  gatewayUrl: string,
+): Promise<WhatsAppGatewayPermissionResult> {
+  try {
+    return adapter.requestWhatsAppGatewayOrigin(gatewayUrl);
+  } catch (error: unknown) {
+    return Promise.reject(error);
+  }
 }
 
 function formatDiagnosticTimestamp(timestampMs: number): string {
@@ -249,7 +300,7 @@ function setFieldError(
 
 function extractTelegramFailureMessage(
   parsed: TestTelegramResponse,
-  botToken: string,
+  secrets?: RedactionSecrets,
 ): string {
   if (parsed.result?.reason === "missing-credentials") {
     return "Telegram Bot Token or Chat ID is missing or invalid.";
@@ -259,7 +310,22 @@ function extractTelegramFailureMessage(
     parsed.result?.classification?.diagnosticMessage ??
     parsed.error ??
     "Telegram test delivery failed.";
-  return sanitizeDiagnosticText(rawMessage, botToken);
+  return sanitizeDiagnosticText(rawMessage, secrets);
+}
+
+function extractWhatsAppFailureMessage(
+  parsed: TestWhatsAppResponse,
+  secrets?: RedactionSecrets,
+): string {
+  if (parsed.result?.reason === "missing-credentials") {
+    return "WhatsApp Gateway URL or target Group JID / phone number is missing or invalid.";
+  }
+  const rawMessage =
+    parsed.result?.diagnosticMessage ??
+    parsed.result?.classification?.diagnosticMessage ??
+    parsed.error ??
+    "WhatsApp test delivery failed.";
+  return sanitizeDiagnosticText(rawMessage, secrets);
 }
 
 function buildSwitchRow(
@@ -352,7 +418,7 @@ function buildNumberField(
 
 async function loadBoundedRedactedDiagnosticLog(
   storage: LocalStorageAdapter,
-  botToken: string,
+  secrets?: RedactionSecrets,
 ): Promise<DiagnosticLogEntry[]> {
   const raw = await storage.get(STORAGE_KEYS.diagnosticLog);
   if (!Array.isArray(raw)) {
@@ -368,7 +434,7 @@ async function loadBoundedRedactedDiagnosticLog(
       needsRewrite = true;
       continue;
     }
-    const sanitizedMessage = sanitizeDiagnosticText(parsed.data.message, botToken);
+    const sanitizedMessage = sanitizeDiagnosticText(parsed.data.message, secrets);
     if (sanitizedMessage !== parsed.data.message) {
       needsRewrite = true;
     }
@@ -716,7 +782,7 @@ function buildHeaderSection(doc: OptionsDocument): OptionsDomElement {
   const subtitle = doc.createElement("p");
   subtitle.className = "options-subtitle";
   subtitle.textContent =
-    "Configure Telegram delivery, refresh cadence, tier monitoring schedules, audio previews, regional permissions, and redacted diagnostics.";
+    "Configure Telegram and WhatsApp Group delivery, refresh cadence, tier monitoring schedules, audio previews, regional permissions, and redacted diagnostics.";
   doc.append(titleWrap, title, subtitle);
   doc.append(header, titleWrap);
   return header;
@@ -827,6 +893,181 @@ function buildTelegramCard(doc: OptionsDocument) {
     chatIdError,
     testTelegramBtn,
     testTelegramFeedback,
+  };
+}
+
+function buildTextField(
+  doc: OptionsDocument,
+  options: {
+    id: string;
+    label: string;
+    type?: string;
+    placeholder: string;
+    hint: string;
+    autocompleteOff?: boolean;
+  },
+) {
+  const group = doc.createElement("div");
+  group.className = "field-group";
+
+  const label = doc.createElement("label");
+  label.className = "field-label";
+  label.htmlFor = options.id;
+  label.setAttribute("for", options.id);
+  label.textContent = options.label;
+
+  const input = doc.createElement("input");
+  input.id = options.id;
+  input.type = options.type ?? "text";
+  input.className = "text-input";
+  input.placeholder = options.placeholder;
+  if (options.autocompleteOff) {
+    input.setAttribute("autocomplete", "off");
+  }
+  input.setAttribute("aria-invalid", "false");
+
+  const hint = doc.createElement("span");
+  hint.className = "field-hint";
+  hint.textContent = options.hint;
+
+  const errorEl = doc.createElement("p");
+  errorEl.id = `${options.id}-error`;
+  errorEl.className = "field-error";
+  errorEl.hidden = true;
+  errorEl.setAttribute("role", "alert");
+
+  doc.append(group, label, input, hint, errorEl);
+  return { group, input, errorEl };
+}
+
+function buildWhatsAppCard(doc: OptionsDocument) {
+  const card = doc.createElement("section");
+  card.className = "card";
+  const heading = doc.createElement("h2");
+  heading.className = "section-heading";
+  heading.textContent = "WhatsApp Group";
+
+  const desc = doc.createElement("p");
+  desc.className = "section-description";
+  desc.textContent =
+    "Send Instant Order and Same Day Order alerts to a WhatsApp Group or phone number via go-whatsapp-web-multidevice. Enabling requests Chrome host permission for the Gateway origin.";
+
+  const whatsappEnabledRow = buildSwitchRow(doc, {
+    id: "whatsapp-enabled",
+    label: "Enable WhatsApp Group alerts",
+    hint: "Send Instant Order and Same Day Order alerts to your configured WhatsApp Group or phone.",
+  });
+
+  const gatewayUrlField = buildTextField(doc, {
+    id: "whatsapp-gateway-url",
+    label: "Gateway URL",
+    type: "url",
+    placeholder: "https://gateway.example.com",
+    hint: "HTTPS base URL (or http://localhost / http://127.0.0.1 for local dev) without embedded credentials.",
+    autocompleteOff: true,
+  });
+
+  const authGrid = doc.createElement("div");
+  authGrid.className = "field-grid";
+
+  const usernameField = buildTextField(doc, {
+    id: "whatsapp-username",
+    label: "Username",
+    placeholder: "Optional Basic Auth username",
+    hint: "Leave both Username and Password empty if Basic Auth is disabled.",
+    autocompleteOff: true,
+  });
+
+  const passwordGroup = doc.createElement("div");
+  passwordGroup.className = "field-group";
+  const passwordLabel = doc.createElement("label");
+  passwordLabel.className = "field-label";
+  passwordLabel.htmlFor = "whatsapp-password";
+  passwordLabel.setAttribute("for", "whatsapp-password");
+  passwordLabel.textContent = "Password";
+
+  const passwordInputRow = doc.createElement("div");
+  passwordInputRow.className = "input-row";
+
+  const passwordInput = doc.createElement("input");
+  passwordInput.id = "whatsapp-password";
+  passwordInput.type = "password";
+  passwordInput.className = "text-input";
+  passwordInput.placeholder = "Optional Basic Auth password";
+  passwordInput.setAttribute("autocomplete", "off");
+  passwordInput.setAttribute("aria-invalid", "false");
+
+  const togglePasswordVisibilityBtn = doc.createElement("button");
+  togglePasswordVisibilityBtn.id = "toggle-whatsapp-password-visibility";
+  togglePasswordVisibilityBtn.type = "button";
+  togglePasswordVisibilityBtn.className = "btn btn-sm";
+  togglePasswordVisibilityBtn.textContent = "Show";
+  togglePasswordVisibilityBtn.setAttribute("aria-pressed", "false");
+  togglePasswordVisibilityBtn.setAttribute("aria-label", "Show WhatsApp Password");
+
+  doc.append(passwordInputRow, passwordInput, togglePasswordVisibilityBtn);
+
+  const passwordHint = doc.createElement("span");
+  passwordHint.className = "field-hint";
+  passwordHint.textContent = "Required whenever Username is provided.";
+
+  const passwordError = doc.createElement("p");
+  passwordError.id = "whatsapp-password-error";
+  passwordError.className = "field-error";
+  passwordError.hidden = true;
+  passwordError.setAttribute("role", "alert");
+
+  doc.append(passwordGroup, passwordLabel, passwordInputRow, passwordHint, passwordError);
+  doc.append(authGrid, usernameField.group, passwordGroup);
+
+  const targetPhoneField = buildTextField(doc, {
+    id: "whatsapp-target-phone",
+    label: "Target Group / Phone ID (phone)",
+    placeholder: "120363000000000000@g.us or 628123456789",
+    hint: "Group JID (...@g.us), personal JID (...@s.whatsapp.net), or 8–15 digit phone number.",
+    autocompleteOff: true,
+  });
+
+  const actions = doc.createElement("div");
+  actions.className = "actions-row";
+  const testWhatsAppBtn = doc.createElement("button");
+  testWhatsAppBtn.id = "test-whatsapp-btn";
+  testWhatsAppBtn.type = "button";
+  testWhatsAppBtn.className = "btn";
+  testWhatsAppBtn.textContent = "Test WhatsApp";
+
+  const testWhatsAppFeedback = doc.createElement("p");
+  testWhatsAppFeedback.id = "test-whatsapp-feedback";
+  testWhatsAppFeedback.className = "inline-feedback";
+  testWhatsAppFeedback.hidden = true;
+  testWhatsAppFeedback.setAttribute("role", "status");
+
+  doc.append(actions, testWhatsAppBtn, testWhatsAppFeedback);
+  doc.append(
+    card,
+    heading,
+    desc,
+    whatsappEnabledRow.row,
+    gatewayUrlField.group,
+    authGrid,
+    targetPhoneField.group,
+    actions,
+  );
+
+  return {
+    card,
+    whatsappEnabledInput: whatsappEnabledRow.input,
+    gatewayUrlInput: gatewayUrlField.input,
+    gatewayUrlError: gatewayUrlField.errorEl,
+    usernameInput: usernameField.input,
+    usernameError: usernameField.errorEl,
+    passwordInput,
+    togglePasswordVisibilityBtn,
+    passwordError,
+    targetPhoneInput: targetPhoneField.input,
+    targetPhoneError: targetPhoneField.errorEl,
+    testWhatsAppBtn,
+    testWhatsAppFeedback,
   };
 }
 
@@ -1099,7 +1340,7 @@ function buildDiagnosticCard(doc: OptionsDocument) {
   heading.textContent = "Diagnostic Event & Error Log";
   const desc = doc.createElement("p");
   desc.className = "section-description";
-  desc.textContent = `Retains up to ${DIAGNOSTIC_LOG_MAX_ENTRIES} recent entries with Bot Tokens and buyer PII redacted.`;
+  desc.textContent = `Retains up to ${DIAGNOSTIC_LOG_MAX_ENTRIES} recent entries with Bot Tokens, WhatsApp Gateway secrets, and buyer PII redacted.`;
   doc.append(titleWrap, heading, desc);
 
   const actions = doc.createElement("div");
@@ -1137,7 +1378,7 @@ function renderDiagnosticEntryList(
   diagnosticLogList: OptionsDomElement,
   diagnosticCountEl: OptionsDomElement,
   entries: DiagnosticLogEntry[],
-  botToken: string,
+  secrets?: RedactionSecrets,
 ): void {
   diagnosticCountEl.textContent = `${entries.length} / ${DIAGNOSTIC_LOG_MAX_ENTRIES} entries`;
 
@@ -1175,7 +1416,7 @@ function renderDiagnosticEntryList(
 
     const msgEl = doc.createElement("div");
     msgEl.className = "diagnostic-message";
-    msgEl.textContent = sanitizeDiagnosticText(entry.message, botToken);
+    msgEl.textContent = sanitizeDiagnosticText(entry.message, secrets);
 
     doc.append(row, meta, msgEl);
     nodes.push(row);
@@ -1184,19 +1425,20 @@ function renderDiagnosticEntryList(
   doc.replaceChildren(diagnosticLogList, ...nodes);
 }
 
-function bindTokenVisibilityToggle(
+function bindSecretVisibilityToggle(
   toggleBtn: OptionsButtonElement,
-  tokenInput: OptionsInputElement,
+  secretInput: OptionsInputElement,
+  secretLabel: string,
 ): void {
   toggleBtn.addEventListener("click", () => {
-    const currentlyMasked = tokenInput.type !== "text";
-    tokenInput.type = currentlyMasked ? "text" : "password";
-    tokenInput.setAttribute("type", tokenInput.type);
+    const currentlyMasked = secretInput.type !== "text";
+    secretInput.type = currentlyMasked ? "text" : "password";
+    secretInput.setAttribute("type", secretInput.type);
     toggleBtn.textContent = currentlyMasked ? "Hide" : "Show";
     toggleBtn.setAttribute("aria-pressed", currentlyMasked ? "true" : "false");
     toggleBtn.setAttribute(
       "aria-label",
-      currentlyMasked ? "Hide Telegram Bot Token" : "Show Telegram Bot Token",
+      currentlyMasked ? `Hide ${secretLabel}` : `Show ${secretLabel}`,
     );
   });
 }
@@ -1211,7 +1453,7 @@ function bindAudioPreviewHandler(options: {
   repeatsErrorEl: OptionsDomElement;
   inFlightAudioPreviews: Set<AudioCue>;
   runtime: OptionsRuntimeApi;
-  getBotToken: () => string;
+  getRedactionSecrets: () => RedactionSecrets;
 }): void {
   options.button.addEventListener("click", () => {
     if (options.inFlightAudioPreviews.has(options.cue)) {
@@ -1281,15 +1523,14 @@ function bindAudioPreviewHandler(options: {
           setInlineFeedback(
             options.feedbackEl,
             "fail",
-            sanitizeDiagnosticText(detail, options.getBotToken()),
+            sanitizeDiagnosticText(detail, options.getRedactionSecrets()),
           );
         }
       } catch (error: unknown) {
-        const detail = error instanceof Error ? error.message : String(error);
         setInlineFeedback(
           options.feedbackEl,
           "fail",
-          sanitizeDiagnosticText(detail, options.getBotToken()),
+          formatCaughtError(error, options.getRedactionSecrets()),
         );
       } finally {
         options.inFlightAudioPreviews.delete(options.cue);
@@ -1313,6 +1554,7 @@ function bindTestTelegramHandler(options: {
   getCurrentConfig: () => ExtensionConfig;
   setCurrentConfig: (next: ExtensionConfig) => void;
   applyValidationErrors: (errors: ConfigValidationErrors) => void;
+  getRedactionSecrets: () => RedactionSecrets;
   refreshDiagnosticLog: () => Promise<void>;
 }): void {
   let isTestingTelegram = false;
@@ -1398,7 +1640,10 @@ function bindTestTelegramHandler(options: {
           setInlineFeedback(
             options.testTelegramFeedback,
             "fail",
-            extractTelegramFailureMessage(parsed.data, tokenValue),
+            extractTelegramFailureMessage(parsed.data, {
+              ...options.getRedactionSecrets(),
+              botToken: tokenValue,
+            }),
           );
         } else {
           setInlineFeedback(
@@ -1409,15 +1654,205 @@ function bindTestTelegramHandler(options: {
         }
         await options.refreshDiagnosticLog();
       } catch (error: unknown) {
-        const detail = error instanceof Error ? error.message : String(error);
         setInlineFeedback(
           options.testTelegramFeedback,
           "fail",
-          sanitizeDiagnosticText(detail, tokenValue),
+          formatCaughtError(error, {
+            ...options.getRedactionSecrets(),
+            botToken: tokenValue,
+          }),
         );
       } finally {
         isTestingTelegram = false;
         options.testTelegramBtn.disabled = false;
+      }
+    })();
+  });
+}
+
+function bindTestWhatsAppHandler(options: {
+  testWhatsAppBtn: OptionsButtonElement;
+  testWhatsAppFeedback: OptionsDomElement;
+  whatsappEnabledInput: OptionsInputElement;
+  gatewayUrlInput: OptionsInputElement;
+  gatewayUrlError: OptionsDomElement;
+  usernameInput: OptionsInputElement;
+  usernameError: OptionsDomElement;
+  passwordInput: OptionsInputElement;
+  passwordError: OptionsDomElement;
+  targetPhoneInput: OptionsInputElement;
+  targetPhoneError: OptionsDomElement;
+  storage: LocalStorageAdapter;
+  whatsappPermissionsAdapter: WhatsAppGatewayPermissionsAdapter;
+  runtime: OptionsRuntimeApi;
+  nowMs: () => number;
+  dirtyFields: Set<keyof ExtensionConfig>;
+  isBusy: () => boolean;
+  setBusy: (busy: boolean) => void;
+  getCurrentConfig: () => ExtensionConfig;
+  setCurrentConfig: (next: ExtensionConfig) => void;
+  applyValidationErrors: (errors: ConfigValidationErrors) => void;
+  getRedactionSecrets: () => RedactionSecrets;
+  refreshDiagnosticLog: () => Promise<void>;
+}): void {
+  options.testWhatsAppBtn.addEventListener("click", () => {
+    if (options.isBusy()) {
+      return;
+    }
+
+    const gatewayUrlValue = options.gatewayUrlInput.value.trim();
+    const usernameValue = normalizeUsernameInput(options.usernameInput.value);
+    const passwordValue = options.passwordInput.value;
+    const targetPhoneValue = options.targetPhoneInput.value.trim();
+
+    const currentConfig = options.getCurrentConfig();
+    const validation = validateConfigUpdate(
+      {
+        whatsappEnabled: true,
+        whatsappGatewayUrl: gatewayUrlValue,
+        whatsappUsername: usernameValue,
+        whatsappPassword: passwordValue,
+        whatsappTargetPhone: targetPhoneValue,
+      },
+      currentConfig,
+    );
+
+    const whatsappFields: Array<
+      readonly [
+        "whatsappGatewayUrl" | "whatsappUsername" | "whatsappPassword" | "whatsappTargetPhone",
+        OptionsInputElement,
+        OptionsDomElement,
+      ]
+    > = [
+      ["whatsappGatewayUrl", options.gatewayUrlInput, options.gatewayUrlError],
+      ["whatsappUsername", options.usernameInput, options.usernameError],
+      ["whatsappPassword", options.passwordInput, options.passwordError],
+      ["whatsappTargetPhone", options.targetPhoneInput, options.targetPhoneError],
+    ];
+
+    const fieldErrors = validation.ok ? {} : validation.errors;
+    let hasWhatsAppError = false;
+    for (const [key, input, errorEl] of whatsappFields) {
+      const msg = fieldErrors[key];
+      setFieldError(input, errorEl, msg);
+      if (msg) {
+        hasWhatsAppError = true;
+      }
+    }
+
+    if (!validation.ok || hasWhatsAppError) {
+      setInlineFeedback(
+        options.testWhatsAppFeedback,
+        "fail",
+        "Enter a valid WhatsApp Gateway URL, optional paired Basic Auth, and target Group JID or phone number before testing.",
+      );
+      return;
+    }
+
+    options.setBusy(true);
+    setInlineFeedback(options.testWhatsAppFeedback, null, "");
+
+    const normalizedGatewayUrl = validation.config.whatsappGatewayUrl;
+    const whatsappSecrets: WhatsAppSecretRedactionInput = {
+      username: validation.config.whatsappUsername,
+      password: validation.config.whatsappPassword,
+    };
+
+    // Invoke permission request synchronously inside the click gesture before any await.
+    const permissionPromise = invokeWhatsAppPermissionRequest(
+      options.whatsappPermissionsAdapter,
+      normalizedGatewayUrl,
+    );
+
+    void (async () => {
+      try {
+        const permResult = await permissionPromise;
+        if (!permResult.granted) {
+          setInlineFeedback(
+            options.testWhatsAppFeedback,
+            "fail",
+            formatWhatsAppPermissionDeniedMessage(permResult.originPattern, "testing"),
+          );
+          return;
+        }
+
+        const latestConfig = options.getCurrentConfig();
+        const desiredEnabled = options.whatsappEnabledInput.checked;
+        const credentialsChanged =
+          desiredEnabled !== latestConfig.whatsappEnabled ||
+          normalizedGatewayUrl !== latestConfig.whatsappGatewayUrl ||
+          validation.config.whatsappUsername !== latestConfig.whatsappUsername ||
+          validation.config.whatsappPassword !== latestConfig.whatsappPassword ||
+          validation.config.whatsappTargetPhone !== latestConfig.whatsappTargetPhone;
+
+        if (credentialsChanged) {
+          const savedCredentials = await updateValidatedConfig(
+            options.storage,
+            {
+              whatsappEnabled: desiredEnabled,
+              whatsappGatewayUrl: normalizedGatewayUrl,
+              whatsappUsername: validation.config.whatsappUsername,
+              whatsappPassword: validation.config.whatsappPassword,
+              whatsappTargetPhone: validation.config.whatsappTargetPhone,
+            },
+            { nowMs: options.nowMs },
+          );
+          if (!savedCredentials.ok) {
+            options.applyValidationErrors(savedCredentials.errors);
+            setInlineFeedback(
+              options.testWhatsAppFeedback,
+              "fail",
+              "Enter valid WhatsApp Group settings before sending a test message.",
+            );
+            return;
+          }
+          options.setCurrentConfig(savedCredentials.config);
+          options.gatewayUrlInput.value = savedCredentials.config.whatsappGatewayUrl;
+          options.dirtyFields.delete("whatsappEnabled");
+          options.dirtyFields.delete("whatsappGatewayUrl");
+          options.dirtyFields.delete("whatsappUsername");
+          options.dirtyFields.delete("whatsappPassword");
+          options.dirtyFields.delete("whatsappTargetPhone");
+        }
+
+        const response = await options.runtime.sendMessage({
+          type: RUNTIME_COMMANDS.testWhatsapp,
+        });
+        const parsed = TestWhatsAppResponseSchema.safeParse(response);
+        if (parsed.success && parsed.data.ok) {
+          setInlineFeedback(
+            options.testWhatsAppFeedback,
+            "pass",
+            "Test WhatsApp message sent.",
+          );
+        } else if (parsed.success) {
+          setInlineFeedback(
+            options.testWhatsAppFeedback,
+            "fail",
+            extractWhatsAppFailureMessage(parsed.data, {
+              ...options.getRedactionSecrets(),
+              whatsappSecrets,
+            }),
+          );
+        } else {
+          setInlineFeedback(
+            options.testWhatsAppFeedback,
+            "fail",
+            "Unexpected response while testing WhatsApp delivery.",
+          );
+        }
+        await options.refreshDiagnosticLog();
+      } catch (error: unknown) {
+        setInlineFeedback(
+          options.testWhatsAppFeedback,
+          "fail",
+          formatCaughtError(error, {
+            ...options.getRedactionSecrets(),
+            whatsappSecrets,
+          }),
+        );
+      } finally {
+        options.setBusy(false);
       }
     })();
   });
@@ -1431,6 +1866,7 @@ function bindRegionCheckboxHandlers(options: {
   runtime: OptionsRuntimeApi;
   getCurrentConfig: () => ExtensionConfig;
   setCurrentConfig: (next: ExtensionConfig) => void;
+  getRedactionSecrets: () => RedactionSecrets;
 }): void {
   for (const regionId of OPTIONAL_SELLER_REGION_IDS) {
     const checkbox = options.regionCheckboxes.get(regionId);
@@ -1493,13 +1929,16 @@ function bindRegionCheckboxHandlers(options: {
         } catch (error: unknown) {
           const currentConfig = options.getCurrentConfig();
           checkbox.checked = currentConfig.enabledRegions.includes(regionId);
-          const detail = error instanceof Error ? error.message : String(error);
+          const sanitizedDetail = formatCaughtError(
+            error,
+            options.getRedactionSecrets(),
+          );
           setInlineFeedback(
             options.regionFeedback,
             "fail",
             wantsEnable
-              ? `Permission denied or unavailable for ${region.label} (${region.id}): ${sanitizeDiagnosticText(detail, currentConfig.telegramBotToken)}`
-              : `Failed to update ${region.label} (${region.id}): ${sanitizeDiagnosticText(detail, currentConfig.telegramBotToken)}`,
+              ? `Permission denied or unavailable for ${region.label} (${region.id}): ${sanitizedDetail}`
+              : `Failed to update ${region.label} (${region.id}): ${sanitizedDetail}`,
           );
         } finally {
           options.inFlightRegionRequests.delete(regionId);
@@ -1512,11 +1951,13 @@ function bindRegionCheckboxHandlers(options: {
 
 function bindFormSubmitHandler(options: {
   form: OptionsFormElement;
-  saveSettingsBtn: OptionsButtonElement;
   saveFeedback: OptionsDomElement;
   storage: LocalStorageAdapter;
+  whatsappPermissionsAdapter: WhatsAppGatewayPermissionsAdapter;
   nowMs: () => number;
   dirtyFields: Set<keyof ExtensionConfig>;
+  isBusy: () => boolean;
+  setBusy: (busy: boolean) => void;
   buildFormPatch: () => Record<string, unknown>;
   getCurrentConfig: () => ExtensionConfig;
   setCurrentConfig: (next: ExtensionConfig) => void;
@@ -1525,10 +1966,9 @@ function bindFormSubmitHandler(options: {
   syncFormFromConfig: (config: ExtensionConfig) => void;
   refreshDiagnosticLog: () => Promise<void>;
 }): void {
-  let isSaving = false;
   options.form.addEventListener("submit", (event) => {
     event.preventDefault();
-    if (isSaving) {
+    if (options.isBusy()) {
       return;
     }
 
@@ -1544,13 +1984,35 @@ function bindFormSubmitHandler(options: {
       return;
     }
 
-    isSaving = true;
-    options.saveSettingsBtn.disabled = true;
+    options.setBusy(true);
     options.clearAllFieldErrors();
     setInlineFeedback(options.saveFeedback, null, "");
 
+    // Invoke Chrome host permission request synchronously in the submit gesture before any await.
+    const permissionPromise = validation.config.whatsappEnabled
+      ? invokeWhatsAppPermissionRequest(
+          options.whatsappPermissionsAdapter,
+          validation.config.whatsappGatewayUrl,
+        )
+      : null;
+
     void (async () => {
       try {
+        if (permissionPromise !== null) {
+          const permResult = await permissionPromise;
+          if (!permResult.granted) {
+            setInlineFeedback(
+              options.saveFeedback,
+              "fail",
+              formatWhatsAppPermissionDeniedMessage(
+                permResult.originPattern,
+                "enabling WhatsApp Group alerts",
+              ),
+            );
+            return;
+          }
+        }
+
         const result = await updateValidatedConfig(options.storage, patch, {
           nowMs: options.nowMs,
         });
@@ -1570,15 +2032,19 @@ function bindFormSubmitHandler(options: {
         setInlineFeedback(options.saveFeedback, "pass", "Settings saved.");
         await options.refreshDiagnosticLog();
       } catch (error: unknown) {
-        const detail = error instanceof Error ? error.message : String(error);
         setInlineFeedback(
           options.saveFeedback,
           "fail",
-          sanitizeDiagnosticText(detail, options.getCurrentConfig().telegramBotToken),
+          formatCaughtError(error, {
+            botToken: validation.config.telegramBotToken,
+            whatsappSecrets: {
+              username: validation.config.whatsappUsername,
+              password: validation.config.whatsappPassword,
+            },
+          }),
         );
       } finally {
-        isSaving = false;
-        options.saveSettingsBtn.disabled = false;
+        options.setBusy(false);
       }
     })();
   });
@@ -1605,6 +2071,9 @@ export async function initOptionsController(
     scripting: scriptingApi,
     nowMs,
   });
+  const whatsappPermissionsAdapter = createWhatsAppGatewayPermissionsAdapter({
+    permissions: permissionsApi,
+  });
 
   const header = buildHeaderSection(doc);
   const form = doc.createElement("form");
@@ -1613,11 +2082,20 @@ export async function initOptionsController(
   form.noValidate = true;
 
   const telegram = buildTelegramCard(doc);
+  const whatsapp = buildWhatsAppCard(doc);
   const timing = buildTimingCard(doc);
   const schedule = buildScheduleCard(doc);
   const audio = buildAudioCard(doc);
   const save = buildSaveCard(doc);
-  doc.append(form, telegram.card, timing.card, schedule.card, audio.card, save.card);
+  doc.append(
+    form,
+    telegram.card,
+    whatsapp.card,
+    timing.card,
+    schedule.card,
+    audio.card,
+    save.card,
+  );
 
   const regions = buildRegionsCard(doc);
   const diagnostic = buildDiagnosticCard(doc);
@@ -1649,6 +2127,22 @@ export async function initOptionsController(
   > = [
     ["telegramBotToken", { input: telegram.tokenInput, errorEl: telegram.tokenError }],
     ["telegramChatId", { input: telegram.chatIdInput, errorEl: telegram.chatIdError }],
+    [
+      "whatsappGatewayUrl",
+      { input: whatsapp.gatewayUrlInput, errorEl: whatsapp.gatewayUrlError },
+    ],
+    [
+      "whatsappUsername",
+      { input: whatsapp.usernameInput, errorEl: whatsapp.usernameError },
+    ],
+    [
+      "whatsappPassword",
+      { input: whatsapp.passwordInput, errorEl: whatsapp.passwordError },
+    ],
+    [
+      "whatsappTargetPhone",
+      { input: whatsapp.targetPhoneInput, errorEl: whatsapp.targetPhoneError },
+    ],
     [
       "refreshIntervalSeconds",
       { input: timing.refreshField.input, errorEl: timing.refreshField.errorEl },
@@ -1776,6 +2270,46 @@ export async function initOptionsController(
       eventType: "input",
       applyToInput: (config) => {
         telegram.chatIdInput.value = config.telegramChatId;
+      },
+    },
+    {
+      key: "whatsappEnabled",
+      input: whatsapp.whatsappEnabledInput,
+      eventType: "change",
+      applyToInput: (config) => {
+        whatsapp.whatsappEnabledInput.checked = config.whatsappEnabled;
+      },
+    },
+    {
+      key: "whatsappGatewayUrl",
+      input: whatsapp.gatewayUrlInput,
+      eventType: "input",
+      applyToInput: (config) => {
+        whatsapp.gatewayUrlInput.value = config.whatsappGatewayUrl;
+      },
+    },
+    {
+      key: "whatsappUsername",
+      input: whatsapp.usernameInput,
+      eventType: "input",
+      applyToInput: (config) => {
+        whatsapp.usernameInput.value = config.whatsappUsername;
+      },
+    },
+    {
+      key: "whatsappPassword",
+      input: whatsapp.passwordInput,
+      eventType: "input",
+      applyToInput: (config) => {
+        whatsapp.passwordInput.value = config.whatsappPassword;
+      },
+    },
+    {
+      key: "whatsappTargetPhone",
+      input: whatsapp.targetPhoneInput,
+      eventType: "input",
+      applyToInput: (config) => {
+        whatsapp.targetPhoneInput.value = config.whatsappTargetPhone;
       },
     },
     {
@@ -2021,6 +2555,21 @@ export async function initOptionsController(
       telegramEnabled: telegram.telegramEnabledInput.checked,
       telegramBotToken: telegram.tokenInput.value.trim(),
       telegramChatId: telegram.chatIdInput.value.trim(),
+      whatsappEnabled: whatsapp.whatsappEnabledInput.checked,
+      whatsappGatewayUrl: whatsapp.gatewayUrlInput.value.trim(),
+      whatsappUsername: normalizeUsernameInput(whatsapp.usernameInput.value),
+      whatsappPassword: whatsapp.passwordInput.value,
+      whatsappTargetPhone: whatsapp.targetPhoneInput.value.trim(),
+    };
+  }
+
+  function getRedactionSecrets(): RedactionSecrets {
+    return {
+      botToken: currentConfig.telegramBotToken,
+      whatsappSecrets: {
+        username: currentConfig.whatsappUsername,
+        password: currentConfig.whatsappPassword,
+      },
     };
   }
 
@@ -2031,7 +2580,7 @@ export async function initOptionsController(
       diagnostic.diagnosticLogList,
       diagnostic.diagnosticCountEl,
       entries,
-      currentConfig.telegramBotToken,
+      getRedactionSecrets(),
     );
   }
 
@@ -2039,7 +2588,7 @@ export async function initOptionsController(
     const seq = ++diagnosticRefreshSeq;
     const entries = await loadBoundedRedactedDiagnosticLog(
       storage,
-      currentConfig.telegramBotToken,
+      getRedactionSecrets(),
     );
     if (seq !== diagnosticRefreshSeq) {
       return;
@@ -2047,15 +2596,33 @@ export async function initOptionsController(
     renderDiagnosticEntries(entries);
   }
 
-  bindTokenVisibilityToggle(telegram.toggleTokenVisibilityBtn, telegram.tokenInput);
+  let isFormOrWhatsAppBusy = false;
+  function setFormOrWhatsAppBusy(busy: boolean): void {
+    isFormOrWhatsAppBusy = busy;
+    save.saveSettingsBtn.disabled = busy;
+    whatsapp.testWhatsAppBtn.disabled = busy;
+  }
+
+  bindSecretVisibilityToggle(
+    telegram.toggleTokenVisibilityBtn,
+    telegram.tokenInput,
+    "Telegram Bot Token",
+  );
+  bindSecretVisibilityToggle(
+    whatsapp.togglePasswordVisibilityBtn,
+    whatsapp.passwordInput,
+    "WhatsApp Password",
+  );
 
   bindFormSubmitHandler({
     form,
-    saveSettingsBtn: save.saveSettingsBtn,
     saveFeedback: save.saveFeedback,
     storage,
+    whatsappPermissionsAdapter,
     nowMs,
     dirtyFields,
+    isBusy: () => isFormOrWhatsAppBusy,
+    setBusy: setFormOrWhatsAppBusy,
     buildFormPatch,
     getCurrentConfig: () => currentConfig,
     setCurrentConfig: (next) => {
@@ -2077,7 +2644,7 @@ export async function initOptionsController(
     repeatsErrorEl: audio.orderAudio.repeatsField.errorEl,
     inFlightAudioPreviews,
     runtime,
-    getBotToken: () => currentConfig.telegramBotToken,
+    getRedactionSecrets,
   });
 
   bindAudioPreviewHandler({
@@ -2090,7 +2657,7 @@ export async function initOptionsController(
     repeatsErrorEl: audio.sameDayAudio.repeatsField.errorEl,
     inFlightAudioPreviews,
     runtime,
-    getBotToken: () => currentConfig.telegramBotToken,
+    getRedactionSecrets,
   });
 
   bindTestTelegramHandler({
@@ -2109,6 +2676,35 @@ export async function initOptionsController(
       currentConfig = next;
     },
     applyValidationErrors,
+    getRedactionSecrets,
+    refreshDiagnosticLog,
+  });
+
+  bindTestWhatsAppHandler({
+    testWhatsAppBtn: whatsapp.testWhatsAppBtn,
+    testWhatsAppFeedback: whatsapp.testWhatsAppFeedback,
+    whatsappEnabledInput: whatsapp.whatsappEnabledInput,
+    gatewayUrlInput: whatsapp.gatewayUrlInput,
+    gatewayUrlError: whatsapp.gatewayUrlError,
+    usernameInput: whatsapp.usernameInput,
+    usernameError: whatsapp.usernameError,
+    passwordInput: whatsapp.passwordInput,
+    passwordError: whatsapp.passwordError,
+    targetPhoneInput: whatsapp.targetPhoneInput,
+    targetPhoneError: whatsapp.targetPhoneError,
+    storage,
+    whatsappPermissionsAdapter,
+    runtime,
+    nowMs,
+    dirtyFields,
+    isBusy: () => isFormOrWhatsAppBusy,
+    setBusy: setFormOrWhatsAppBusy,
+    getCurrentConfig: () => currentConfig,
+    setCurrentConfig: (next) => {
+      currentConfig = next;
+    },
+    applyValidationErrors,
+    getRedactionSecrets,
     refreshDiagnosticLog,
   });
 
@@ -2122,6 +2718,7 @@ export async function initOptionsController(
     setCurrentConfig: (next) => {
       currentConfig = next;
     },
+    getRedactionSecrets,
   });
 
   // Track user edits so external storage sync does not clobber unsaved fields

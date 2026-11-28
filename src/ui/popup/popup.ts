@@ -12,11 +12,14 @@ import {
 import { loadValidatedConfig, updateValidatedConfig } from "../../core/config.js";
 import {
   classifySellerCenterTabUrl,
+  createDefaultWhatsAppHealth,
   DEFAULT_SELLER_REGION_ID,
   HealthStatusSchema,
   redactBotToken,
+  redactWhatsAppSecrets,
   SELLER_REGIONS,
   TestTelegramResponseSchema,
+  TestWhatsAppResponseSchema,
   type ExtensionConfig,
   type HealthStatus,
   type SellerRegionId,
@@ -29,6 +32,7 @@ const RUNTIME_COMMANDS = {
   getHealthStatus: "ssn:get-health-status",
   testDesktopAudio: "ssn:test-desktop-audio",
   testTelegram: "ssn:test-telegram",
+  testWhatsapp: "ssn:test-whatsapp",
 } as const;
 
 const GetHealthStatusResponseSchema = z.object({
@@ -157,28 +161,40 @@ function formatCheckTimestamp(timestampMs: number | null): string {
   });
 }
 
-function formatTelegramStatusText(
-  status: HealthStatus,
-  botToken: string,
+interface ChannelDeliveryHealthView {
+  status: "unconfigured" | "idle" | "healthy" | "retrying" | "error";
+  lastSuccessAtMs: number | null;
+  lastErrorMessage: string | null;
+}
+
+function redactAllSecrets(raw: string, config: ExtensionConfig): string {
+  return redactWhatsAppSecrets(redactBotToken(raw, config.telegramBotToken), {
+    username: config.whatsappUsername,
+    password: config.whatsappPassword,
+  });
+}
+
+function formatChannelDeliveryStatus(
+  channel: ChannelDeliveryHealthView,
+  redact: (raw: string) => string,
 ): { text: string; tone: StatusTone } {
-  const { telegram } = status;
-  switch (telegram.status) {
+  switch (channel.status) {
     case "healthy": {
       const timeLabel =
-        telegram.lastSuccessAtMs !== null
-          ? ` (${formatCheckTimestamp(telegram.lastSuccessAtMs)})`
+        channel.lastSuccessAtMs !== null
+          ? ` (${formatCheckTimestamp(channel.lastSuccessAtMs)})`
           : "";
       return { text: `Healthy${timeLabel}`, tone: "ok" };
     }
     case "retrying": {
-      const detail = telegram.lastErrorMessage
-        ? `: ${redactBotToken(telegram.lastErrorMessage, botToken)}`
+      const detail = channel.lastErrorMessage
+        ? `: ${redact(channel.lastErrorMessage)}`
         : "";
       return { text: `Retrying${detail}`, tone: "warn" };
     }
     case "error": {
-      const detail = telegram.lastErrorMessage
-        ? `: ${redactBotToken(telegram.lastErrorMessage, botToken)}`
+      const detail = channel.lastErrorMessage
+        ? `: ${redact(channel.lastErrorMessage)}`
         : "";
       return { text: `Error${detail}`, tone: "error" };
     }
@@ -305,19 +321,25 @@ function buildToggleRow(
   return { row, input };
 }
 
-function extractTelegramFailureMessage(
-  parsed: z.infer<typeof TestTelegramResponseSchema>,
-  botToken: string,
+function extractDeliveryTestFailureMessage(
+  parsed:
+    | z.infer<typeof TestTelegramResponseSchema>
+    | z.infer<typeof TestWhatsAppResponseSchema>,
+  options: {
+    missingCredentialsMessage: string;
+    fallbackMessage: string;
+    redact: (raw: string) => string;
+  },
 ): string {
   if (parsed.result?.reason === "missing-credentials") {
-    return "Telegram Bot Token or Chat ID is missing or invalid in Options.";
+    return options.missingCredentialsMessage;
   }
   const rawMessage =
     parsed.result?.diagnosticMessage ??
     parsed.result?.classification?.diagnosticMessage ??
     parsed.error ??
-    "Telegram test delivery failed.";
-  return redactBotToken(rawMessage, botToken);
+    options.fallbackMessage;
+  return options.redact(rawMessage);
 }
 
 export async function initPopupController(
@@ -449,6 +471,7 @@ export async function initPopupController(
   );
   const lastCheckRow = buildHealthRow(doc, "Last Check", "status-last-check");
   const telegramRow = buildHealthRow(doc, "Last Telegram Status", "status-telegram");
+  const whatsappRow = buildHealthRow(doc, "Last WhatsApp Status", "status-whatsapp");
 
   doc.append(
     healthGrid,
@@ -458,6 +481,7 @@ export async function initPopupController(
     sameDayScheduleRow.row,
     lastCheckRow.row,
     telegramRow.row,
+    whatsappRow.row,
   );
   doc.append(healthSection, healthHeading, degradedBanner, healthGrid);
 
@@ -495,7 +519,13 @@ export async function initPopupController(
   testTelegramBtn.className = "btn btn-secondary";
   testTelegramBtn.textContent = "Test Telegram";
 
-  doc.append(testButtonsRow, testDesktopAudioBtn, testTelegramBtn);
+  const testWhatsappBtn = doc.createElement("button");
+  testWhatsappBtn.id = "test-whatsapp-btn";
+  testWhatsappBtn.type = "button";
+  testWhatsappBtn.className = "btn btn-secondary";
+  testWhatsappBtn.textContent = "Test WhatsApp";
+
+  doc.append(testButtonsRow, testDesktopAudioBtn, testTelegramBtn, testWhatsappBtn);
 
   const testDesktopAudioFeedback = doc.createElement("div");
   testDesktopAudioFeedback.id = "test-desktop-audio-feedback";
@@ -509,12 +539,19 @@ export async function initPopupController(
   testTelegramFeedback.setAttribute("role", "status");
   testTelegramFeedback.hidden = true;
 
+  const testWhatsappFeedback = doc.createElement("div");
+  testWhatsappFeedback.id = "test-whatsapp-feedback";
+  testWhatsappFeedback.className = "inline-feedback";
+  testWhatsappFeedback.setAttribute("role", "status");
+  testWhatsappFeedback.hidden = true;
+
   doc.append(
     actionsStack,
     openOrdersBtn,
     testButtonsRow,
     testDesktopAudioFeedback,
     testTelegramFeedback,
+    testWhatsappFeedback,
   );
   doc.append(actionsCard, actionsHeading, actionsStack);
 
@@ -533,6 +570,7 @@ export async function initPopupController(
     lastCheckRow.valueEl.className = "health-value";
     lastCheckRow.valueEl.textContent = "Unavailable";
     setStatusPill(telegramRow.valueEl, "Unavailable", "degraded");
+    setStatusPill(whatsappRow.valueEl, "Unavailable", "degraded");
   }
 
   function renderLiveHealth(status: HealthStatus): void {
@@ -578,14 +616,23 @@ export async function initPopupController(
       ? `${timestampLabel} (Idle Guard)`
       : timestampLabel;
 
-    const telegramFormatted = formatTelegramStatusText(
-      status,
-      currentConfig.telegramBotToken,
+    const telegramFormatted = formatChannelDeliveryStatus(status.telegram, (raw) =>
+      redactBotToken(raw, currentConfig.telegramBotToken),
     );
     setStatusPill(
       telegramRow.valueEl,
       telegramFormatted.text,
       telegramFormatted.tone,
+    );
+
+    const whatsappFormatted = formatChannelDeliveryStatus(
+      status.whatsapp ?? createDefaultWhatsAppHealth(),
+      (raw) => redactAllSecrets(raw, currentConfig),
+    );
+    setStatusPill(
+      whatsappRow.valueEl,
+      whatsappFormatted.text,
+      whatsappFormatted.tone,
     );
   }
 
@@ -790,53 +837,97 @@ export async function initPopupController(
     })();
   });
 
-  let isTestingTelegram = false;
+  function bindDeliveryTestButton(options: {
+    button: PopupButtonElement;
+    feedbackEl: PopupDomElement;
+    messageType: string;
+    schema: typeof TestTelegramResponseSchema | typeof TestWhatsAppResponseSchema;
+    successMessage: string;
+    missingCredentialsMessage: string;
+    fallbackMessage: string;
+    unexpectedResponseMessage: string;
+    redact: (raw: string) => string;
+  }): void {
+    let inFlight = false;
 
-  testTelegramBtn.addEventListener("click", () => {
-    if (isTestingTelegram) {
-      return;
-    }
-    isTestingTelegram = true;
-    testTelegramBtn.disabled = true;
-    setInlineFeedback(testTelegramFeedback, null, "");
-    void (async () => {
-      try {
-        const response = await runtime.sendMessage({
-          type: RUNTIME_COMMANDS.testTelegram,
-        });
-        const parsed = TestTelegramResponseSchema.safeParse(response);
-        if (parsed.success && parsed.data.ok) {
-          setInlineFeedback(
-            testTelegramFeedback,
-            "pass",
-            "Test Telegram message sent.",
-          );
-        } else if (parsed.success) {
-          setInlineFeedback(
-            testTelegramFeedback,
-            "fail",
-            extractTelegramFailureMessage(parsed.data, currentConfig.telegramBotToken),
-          );
-        } else {
-          setInlineFeedback(
-            testTelegramFeedback,
-            "fail",
-            "Unexpected response while testing Telegram delivery.",
-          );
-        }
-        await refreshHealthStatus();
-      } catch (error: unknown) {
-        const detail = error instanceof Error ? error.message : String(error);
-        setInlineFeedback(
-          testTelegramFeedback,
-          "fail",
-          redactBotToken(detail, currentConfig.telegramBotToken),
-        );
-      } finally {
-        isTestingTelegram = false;
-        testTelegramBtn.disabled = false;
+    options.button.addEventListener("click", () => {
+      if (inFlight) {
+        return;
       }
-    })();
+      inFlight = true;
+      options.button.disabled = true;
+      setInlineFeedback(options.feedbackEl, null, "");
+      void (async () => {
+        try {
+          const response = await runtime.sendMessage({
+            type: options.messageType,
+          });
+          const parsed = options.schema.safeParse(response);
+          if (parsed.success && parsed.data.ok) {
+            setInlineFeedback(
+              options.feedbackEl,
+              "pass",
+              options.successMessage,
+            );
+          } else if (parsed.success) {
+            setInlineFeedback(
+              options.feedbackEl,
+              "fail",
+              extractDeliveryTestFailureMessage(parsed.data, {
+                missingCredentialsMessage: options.missingCredentialsMessage,
+                fallbackMessage: options.fallbackMessage,
+                redact: options.redact,
+              }),
+            );
+          } else {
+            setInlineFeedback(
+              options.feedbackEl,
+              "fail",
+              options.unexpectedResponseMessage,
+            );
+          }
+          await refreshHealthStatus();
+        } catch (error: unknown) {
+          const detail = error instanceof Error ? error.message : String(error);
+          setInlineFeedback(
+            options.feedbackEl,
+            "fail",
+            options.redact(detail),
+          );
+        } finally {
+          inFlight = false;
+          options.button.disabled = false;
+        }
+      })();
+    });
+  }
+
+  bindDeliveryTestButton({
+    button: testTelegramBtn,
+    feedbackEl: testTelegramFeedback,
+    messageType: RUNTIME_COMMANDS.testTelegram,
+    schema: TestTelegramResponseSchema,
+    successMessage: "Test Telegram message sent.",
+    missingCredentialsMessage:
+      "Telegram Bot Token or Chat ID is missing or invalid in Options.",
+    fallbackMessage: "Telegram test delivery failed.",
+    unexpectedResponseMessage:
+      "Unexpected response while testing Telegram delivery.",
+    redact: (raw) => redactBotToken(raw, currentConfig.telegramBotToken),
+  });
+
+  bindDeliveryTestButton({
+    button: testWhatsappBtn,
+    feedbackEl: testWhatsappFeedback,
+    messageType: RUNTIME_COMMANDS.testWhatsapp,
+    schema: TestWhatsAppResponseSchema,
+    successMessage: "Test WhatsApp message sent.",
+    missingCredentialsMessage:
+      "WhatsApp Gateway URL or target Group JID/phone is missing or invalid in Options.",
+    fallbackMessage: "WhatsApp test delivery failed.",
+    unexpectedResponseMessage:
+      "Unexpected response while testing WhatsApp delivery.",
+    redact: (raw) => redactAllSecrets(raw, currentConfig),
   });
 
   await refreshHealthStatus();

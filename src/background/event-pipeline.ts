@@ -15,15 +15,21 @@ import {
   type AlertDispatchContext,
   type DesktopNotificationPlan,
   type TelegramDispatchPlan,
+  type WhatsAppDispatchPlan,
 } from "../core/alert-policy.js";
 import { appendDiagnosticLog, loadValidatedConfig } from "../core/config.js";
 import {
+  addLiteralSecretToken,
   classifySellerCenterTabUrl,
+  collectWhatsAppSecretTokens,
   createDefaultHealthStatus,
   DEFAULT_SELLER_REGION_ID,
+  extractWhatsAppGatewayOriginPattern,
   HealthStatusSchema,
   isPlainRecord,
+  normalizeWhatsAppGatewayUrl,
   redactBotToken,
+  redactWhatsAppSecrets,
   SELLER_REGION_IDS,
   SELLER_REGIONS,
   SellerRegionIdSchema,
@@ -68,6 +74,10 @@ import {
   createTelegramDispatcher,
   type TelegramDispatchResult,
 } from "./telegram-dispatcher.js";
+import {
+  createWhatsAppDispatcher,
+  type WhatsAppDispatchResult,
+} from "./whatsapp-dispatcher.js";
 
 export interface EventPipelineNotificationChannel {
   notifyInstantOrderBatch(events: InstantOrderEvent[]): Promise<string | null>;
@@ -91,6 +101,12 @@ export interface EventPipelineTelegramChannel {
   ): Promise<TelegramDispatchResult[]>;
 }
 
+export interface EventPipelineWhatsAppChannel {
+  dispatchPlans(
+    plans: readonly WhatsAppDispatchPlan[],
+  ): Promise<WhatsAppDispatchResult[]>;
+}
+
 export interface EventPipelineIngestOptions {
   regionId?: SellerRegionId;
   tabId?: number;
@@ -101,6 +117,7 @@ export interface EventPipelineDependencies {
   notifications?: EventPipelineNotificationChannel;
   audio?: EventPipelineAudioChannel;
   telegram?: EventPipelineTelegramChannel;
+  whatsapp?: EventPipelineWhatsAppChannel;
   sessionCoordinator?: EventPipelineSessionCoordinator;
   tabs?: Pick<TabsAdapter, "queryTabs" | "getWindow">;
   getAlertContext?: (
@@ -325,7 +342,97 @@ function buildEmptyResult(
   };
 }
 
-function formatSessionExpiredTelegramMessage(regionId: SellerRegionId): string {
+interface PipelineSecretContext {
+  telegramBotToken?: string;
+  whatsappUsername?: string;
+  whatsappPassword?: string;
+  whatsappGatewayUrl?: string;
+}
+
+function extractPipelineSecrets(config: ExtensionConfig): PipelineSecretContext {
+  return {
+    telegramBotToken: config.telegramBotToken,
+    whatsappUsername: config.whatsappUsername,
+    whatsappPassword: config.whatsappPassword,
+    whatsappGatewayUrl: config.whatsappGatewayUrl,
+  };
+}
+
+function addGatewayUrlSecretTokens(tokens: Set<string>, rawUrl: string | undefined): void {
+  const trimmed = rawUrl?.trim() ?? "";
+  if (trimmed.length < 4) {
+    return;
+  }
+
+  addLiteralSecretToken(tokens, trimmed, 4);
+  const encodedRaw = encodeURIComponent(trimmed);
+  if (encodedRaw !== trimmed) {
+    addLiteralSecretToken(tokens, encodedRaw, 4);
+  }
+
+  const normalized = normalizeWhatsAppGatewayUrl(trimmed);
+  if (normalized !== null) {
+    addLiteralSecretToken(tokens, normalized, 4);
+    const encodedNormalized = encodeURIComponent(normalized);
+    if (encodedNormalized !== normalized) {
+      addLiteralSecretToken(tokens, encodedNormalized, 4);
+    }
+    try {
+      const parsed = new URL(normalized);
+      addLiteralSecretToken(tokens, parsed.origin, 4);
+      const hostname = parsed.hostname.toLowerCase();
+      if (hostname !== "localhost" && hostname !== "127.0.0.1") {
+        addLiteralSecretToken(tokens, parsed.hostname, 4);
+      }
+    } catch {
+    }
+  }
+
+  const originPattern = extractWhatsAppGatewayOriginPattern(trimmed);
+  if (originPattern !== null) {
+    addLiteralSecretToken(tokens, originPattern, 4);
+    addLiteralSecretToken(tokens, originPattern.slice(0, -2), 4);
+  }
+}
+
+function redactPipelineSecrets(
+  message: string,
+  secrets?: PipelineSecretContext,
+): string {
+  // Structural patterns first (Authorization headers, embedded userinfo, Telegram /bot tokens).
+  let sanitized = redactBotToken(message);
+  sanitized = redactWhatsAppSecrets(sanitized);
+
+  const tokens = new Set<string>();
+  addLiteralSecretToken(tokens, secrets?.telegramBotToken?.trim(), 4);
+  collectWhatsAppSecretTokens(
+    secrets
+      ? {
+          username: secrets.whatsappUsername,
+          password: secrets.whatsappPassword,
+        }
+      : undefined,
+    tokens,
+  );
+
+  const trimmedUsername = (secrets?.whatsappUsername ?? "").trim();
+  if (trimmedUsername.length >= 4) {
+    addLiteralSecretToken(tokens, trimmedUsername, 4);
+    addLiteralSecretToken(tokens, encodeURIComponent(trimmedUsername), 4);
+  }
+
+  addGatewayUrlSecretTokens(tokens, secrets?.whatsappGatewayUrl);
+
+  // Replace longest tokens first so overlapping secrets (e.g. password inside gateway URL) never leave partial leaks.
+  const orderedTokens = Array.from(tokens).sort((left, right) => right.length - left.length);
+  for (const token of orderedTokens) {
+    sanitized = sanitized.split(token).join("[REDACTED]");
+  }
+
+  return sanitized;
+}
+
+function formatSessionExpiredAlertMessage(regionId: SellerRegionId): string {
   const region = SELLER_REGIONS[regionId];
   return [
     "⚠️ SESI SHOPEE SELLER BERAKHIR",
@@ -343,6 +450,7 @@ export function createEventPipeline(
   const nowMs = () => toSafeNowMs(rawNowMs);
   const audio = deps.audio ?? createOffscreenAudioController({ storage, nowMs });
   const telegram = deps.telegram ?? createTelegramDispatcher({ storage, nowMs });
+  const whatsapp = deps.whatsapp ?? createWhatsAppDispatcher({ storage, nowMs });
   const notifications = deps.notifications;
   const sessionCoordinator = deps.sessionCoordinator;
 
@@ -382,21 +490,38 @@ export function createEventPipeline(
     level: DiagnosticLogLevel,
     category: DiagnosticLogCategory,
     message: string,
-    botToken?: string,
+    secrets?: PipelineSecretContext,
     entryOverride?: DiagnosticLogEntry,
   ): Promise<void> {
     const timestampMs = toSafeNowMs(nowMs);
     diagnosticSequence += 1;
-    const entry: DiagnosticLogEntry = entryOverride ?? {
-      id: `pipe-${timestampMs}-${diagnosticSequence}-${Math.random().toString(36).slice(2, 8)}`,
-      timestampMs,
-      level,
-      category,
-      message: redactBotToken(message, botToken),
-    };
+    const entry: DiagnosticLogEntry = entryOverride
+      ? {
+          ...entryOverride,
+          message: redactPipelineSecrets(entryOverride.message, secrets),
+        }
+      : {
+          id: `pipe-${timestampMs}-${diagnosticSequence}-${Math.random().toString(36).slice(2, 8)}`,
+          timestampMs,
+          level,
+          category,
+          message: redactPipelineSecrets(message, secrets),
+        };
     try {
       await enqueueSharedStorage(async () => {
-        await appendDiagnosticLog(storage, entry, botToken);
+        await appendDiagnosticLog(
+          storage,
+          entry,
+          secrets
+            ? {
+                botToken: secrets.telegramBotToken,
+                whatsappSecrets: {
+                  username: secrets.whatsappUsername,
+                  password: secrets.whatsappPassword,
+                },
+              }
+            : undefined,
+        );
       });
     } catch {
       // Diagnostic persistence failure must never crash ingestion or leak unhandled rejections.
@@ -467,6 +592,7 @@ export function createEventPipeline(
     timestampMs: number,
     reason: string,
   ): Promise<void> {
+    const secrets = extractPipelineSecrets(config);
     let shouldEmitAlert = false;
 
     try {
@@ -500,7 +626,7 @@ export function createEventPipeline(
         "error",
         "session",
         `Failed to persist expired session state (${reason}): ${detail}`,
-        config.telegramBotToken,
+        secrets,
       );
       return;
     }
@@ -513,16 +639,17 @@ export function createEventPipeline(
       "warn",
       "session",
       `Shopee Seller Center session expired (${reason}) for ${regionId}; auto-refresh paused until re-login.`,
-      config.telegramBotToken,
+      secrets,
     );
 
+    const sessionExpiredText = formatSessionExpiredAlertMessage(regionId);
     const channelTasks: Array<Promise<void>> = [];
     if (notifications?.notifySessionExpired) {
       channelTasks.push(
         runIsolatedChannelTask(
           "system",
           "Desktop notification failed for Session Expired Alert",
-          config.telegramBotToken,
+          secrets,
           () => notifications.notifySessionExpired!(regionId),
         ),
       );
@@ -532,7 +659,7 @@ export function createEventPipeline(
       const plan: TelegramDispatchPlan = {
         eventKind: "instant-order",
         regionId,
-        text: formatSessionExpiredTelegramMessage(regionId),
+        text: sessionExpiredText,
         orderSns: [],
         deepLinkUrl: SELLER_REGIONS[regionId].ordersUrl,
       };
@@ -540,8 +667,25 @@ export function createEventPipeline(
         runIsolatedChannelTask(
           "telegram",
           "Telegram dispatch failed for Session Expired Alert",
-          config.telegramBotToken,
+          secrets,
           () => telegram.dispatchPlans([plan]),
+        ),
+      );
+    }
+
+    if (config.whatsappEnabled) {
+      const plan: WhatsAppDispatchPlan = {
+        eventKind: "instant-order",
+        regionId,
+        text: sessionExpiredText,
+        orderSns: [],
+        deepLinkUrl: SELLER_REGIONS[regionId].ordersUrl,
+      };
+      channelTasks.push(
+        runWhatsAppDispatchTask(
+          "WhatsApp dispatch failed for Session Expired Alert",
+          secrets,
+          [plan],
         ),
       );
     }
@@ -554,6 +698,7 @@ export function createEventPipeline(
     regionId: SellerRegionId,
     timestampMs: number,
   ): Promise<void> {
+    const secrets = extractPipelineSecrets(config);
     let recoveredFromExpired = false;
 
     try {
@@ -596,7 +741,7 @@ export function createEventPipeline(
         "error",
         "session",
         `Failed to update authenticated session state: ${detail}`,
-        config.telegramBotToken,
+        secrets,
       );
       return;
     }
@@ -606,7 +751,7 @@ export function createEventPipeline(
         "info",
         "session",
         `Shopee Seller Center session recovered for ${regionId}; auto-refresh resumed.`,
-        config.telegramBotToken,
+        secrets,
       );
     }
   }
@@ -676,25 +821,47 @@ export function createEventPipeline(
     };
   }
 
-  function runIsolatedChannelTask(
+  async function runIsolatedChannelTask(
     category: DiagnosticLogCategory,
     label: string,
-    botToken: string,
+    secrets: PipelineSecretContext,
     task: () => Promise<unknown>,
   ): Promise<void> {
-    return task().then(
-      () => undefined,
-      async (error: unknown) => {
-        const detail = error instanceof Error ? error.message : String(error);
-        await recordDiagnostic("error", category, `${label}: ${detail}`, botToken);
-      },
-    );
+    try {
+      await task();
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error);
+      await recordDiagnostic("error", category, `${label}: ${detail}`, secrets);
+    }
+  }
+
+  function runWhatsAppDispatchTask(
+    label: string,
+    secrets: PipelineSecretContext,
+    plans: readonly WhatsAppDispatchPlan[],
+  ): Promise<void> {
+    return runIsolatedChannelTask("whatsapp", label, secrets, async () => {
+      const results = await whatsapp.dispatchPlans(plans);
+      const permanentFailures = results.filter(
+        (
+          result,
+        ): result is Extract<
+          WhatsAppDispatchResult,
+          { outcome: "failed-permanent" }
+        > => result.outcome === "failed-permanent",
+      );
+      if (permanentFailures.length > 0) {
+        throw new Error(
+          permanentFailures.map((failure) => failure.diagnosticMessage).join("; "),
+        );
+      }
+    });
   }
 
   function buildDesktopTasks(
     desktopPlans: ReturnType<typeof decideAlertDispatch>["desktop"],
     activeOrders: readonly MonitoredEvent[],
-    botToken: string,
+    secrets: PipelineSecretContext,
   ): Array<Promise<void>> {
     if (!notifications) {
       return [];
@@ -712,7 +879,7 @@ export function createEventPipeline(
             runIsolatedChannelTask(
               "system",
               "Desktop notification failed for Instant Order",
-              botToken,
+              secrets,
               () => notifications.notifyInstantOrderBatch(regionOrders),
             ),
           );
@@ -729,7 +896,7 @@ export function createEventPipeline(
           runIsolatedChannelTask(
             "system",
             "Desktop notification failed for Same Day Order",
-            botToken,
+            secrets,
             () => {
               if (notifications.notifySameDayOrderBatch) {
                 return notifications.notifySameDayOrderBatch(regionOrders);
@@ -759,6 +926,7 @@ export function createEventPipeline(
       return { alertedOrders: [], alertedSameDayOrders: [] };
     }
 
+    const secrets = extractPipelineSecrets(config);
     const context = await resolveAlertContext(regionId, config, timestampMs);
     const plan = decideAlertDispatch(eligibleEvents, context, config);
 
@@ -767,7 +935,7 @@ export function createEventPipeline(
         diag.level,
         diag.category,
         diag.message,
-        config.telegramBotToken,
+        secrets,
         diag,
       );
     }
@@ -796,13 +964,13 @@ export function createEventPipeline(
       ...buildDesktopTasks(
         plan.desktop,
         activeOrders,
-        config.telegramBotToken,
+        secrets,
       ),
       ...plan.audio.map((audioPlan) =>
         runIsolatedChannelTask(
           "audio",
           "Audio alert failed",
-          config.telegramBotToken,
+          secrets,
           () =>
             audio.playCue({
               cue: audioPlan.asset,
@@ -818,8 +986,18 @@ export function createEventPipeline(
         runIsolatedChannelTask(
           "telegram",
           "Telegram dispatch failed",
-          config.telegramBotToken,
+          secrets,
           () => telegram.dispatchPlans(plan.telegram),
+        ),
+      );
+    }
+
+    if (plan.whatsapp.length > 0) {
+      channelTasks.push(
+        runWhatsAppDispatchTask(
+          "WhatsApp dispatch failed",
+          secrets,
+          plan.whatsapp,
         ),
       );
     }
@@ -853,6 +1031,8 @@ export function createEventPipeline(
       return buildEmptyResult("storage-error", regionId, detail);
     }
 
+    const secrets = extractPipelineSecrets(config);
+
     if (!config.monitoringEnabled) {
       await resetRegionBaselineUnsafe(regionId);
       return buildEmptyResult("monitoring-disabled", regionId);
@@ -872,7 +1052,7 @@ export function createEventPipeline(
         "error",
         "dedup",
         `Failed to load deduplication state from storage: ${detail}`,
-        config.telegramBotToken,
+        secrets,
       );
       return buildEmptyResult("storage-error", regionId, detail);
     }
@@ -883,7 +1063,7 @@ export function createEventPipeline(
         parsedDedup.diagnosticEntry.level,
         parsedDedup.diagnosticEntry.category,
         parsedDedup.diagnosticEntry.message,
-        config.telegramBotToken,
+        secrets,
         parsedDedup.diagnosticEntry,
       );
     }
@@ -918,7 +1098,7 @@ export function createEventPipeline(
           "error",
           "parser",
           diag.message,
-          config.telegramBotToken,
+          secrets,
         );
       }
     }
@@ -969,7 +1149,7 @@ export function createEventPipeline(
           "error",
           "dedup",
           `Failed to persist deduplication state before alert dispatch: ${detail}`,
-          config.telegramBotToken,
+          secrets,
         );
         return buildEmptyResult("storage-error", regionId, detail);
       }

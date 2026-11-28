@@ -28,6 +28,7 @@ import {
   RECONCILE_PERMISSIONS_MESSAGE_TYPE,
   TEST_DESKTOP_AUDIO_MESSAGE_TYPE,
   TEST_TELEGRAM_MESSAGE_TYPE,
+  TEST_WHATSAPP_MESSAGE_TYPE,
   type ChromeAlarmsEventsApi,
   type ChromeRuntimeLifecycleApi,
   type ChromeStorageChangedArea,
@@ -35,6 +36,7 @@ import {
   type RuntimeMessageSenderInfo,
   type ServiceWorkerDependencies,
 } from "../src/background/service-worker.js";
+import { WHATSAPP_RETRY_ALARM_PREFIX } from "../src/background/whatsapp-dispatcher.js";
 import {
   DOM_FALLBACK_RUNTIME_TYPE,
   INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
@@ -49,6 +51,7 @@ import {
   DEFAULT_EXTENSION_CONFIG,
   HealthStatusSchema,
   STORAGE_KEYS,
+  TestWhatsAppResponseSchema,
   type ExtensionConfig,
 } from "../src/core/contracts.js";
 import { SCHEDULE_BOUNDARY_ALARM_NAME } from "../src/background/tab-refresh-coordinator.js";
@@ -57,10 +60,16 @@ import type { FetchLike } from "../src/core/telegram-client.js";
 const BASE_NOW_MS = 1_732_680_000_000;
 const VALID_BOT_TOKEN = "123456789:ABCDEFghijKLMNOpqrstUVwxyz";
 const VALID_CHAT_ID = "987654321";
+const VALID_WA_GATEWAY_URL = "https://wa-gateway.secret.example/api";
+const VALID_WA_ORIGIN_PATTERN = "https://wa-gateway.secret.example/*";
+const VALID_WA_USERNAME = "wa-secret-user";
+const VALID_WA_PASSWORD = "wa-secret-password-99";
+const VALID_WA_TARGET_PHONE = "120363000000000000@g.us";
 
 interface FetchCallRecord {
   url: string;
   bodyText: string;
+  authorizationHeader?: string | null;
 }
 
 function localTimeMs(
@@ -486,7 +495,12 @@ function createFakeChromeEnvironment(options: {
   const defaultFetch: FetchLike = async (input, init) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     const bodyText = typeof init?.body === "string" ? init.body : "";
-    fetchCalls.push({ url, bodyText });
+    const headers = new Headers(init?.headers);
+    fetchCalls.push({
+      url,
+      bodyText,
+      authorizationHeader: headers.get("Authorization"),
+    });
     return new Response(JSON.stringify({ ok: true, result: { message_id: fetchCalls.length } }), {
       status: 200,
       headers: { "Content-Type": "application/json" },
@@ -2373,5 +2387,603 @@ describe("Session Expired State Machine & MV3 Service Worker Wiring", () => {
 
     expect(env.createdNotifications).toHaveLength(1);
     expect(env.createdNotifications[0]?.title).toContain("ORDER SAME DAY");
+  });
+
+  it("[SESS-01][SESS-03][EDGE-SESS-02] delivers one-time Session Expired Alert to WhatsApp Group (alone and with Telegram) and suppresses duplicates across SW restarts until recovery", async () => {
+    let now = BASE_NOW_MS;
+    const env = createFakeChromeEnvironment({
+      nowMs: () => now,
+      grantedOrigins: [
+        "https://seller.shopee.co.id/*",
+        "https://api.telegram.org/*",
+        VALID_WA_ORIGIN_PATTERN,
+      ],
+      initialStorage: {
+        [STORAGE_KEYS.config]: makeConfig({
+          telegramEnabled: false,
+          whatsappEnabled: true,
+          whatsappGatewayUrl: VALID_WA_GATEWAY_URL,
+          whatsappUsername: VALID_WA_USERNAME,
+          whatsappPassword: VALID_WA_PASSWORD,
+          whatsappTargetPhone: VALID_WA_TARGET_PHONE,
+        }),
+        [STORAGE_KEYS.healthStatus]: {
+          monitoringEnabled: true,
+          ordersTabOpen: true,
+          sessionState: "authenticated",
+          lastCheckAtMs: BASE_NOW_MS - 10_000,
+          lastRefreshDeferredByIdleGuard: false,
+          telegram: {
+            status: "unconfigured",
+            lastAttemptAtMs: null,
+            lastSuccessAtMs: null,
+            lastErrorMessage: null,
+          },
+        },
+      },
+      initialTabs: [
+        {
+          id: 1001,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          windowId: 1,
+          active: false,
+          autoDiscardable: true,
+        },
+      ],
+    });
+
+    const sw1 = initServiceWorker(env.deps);
+    await sw1.ready;
+
+    // 1. Auth loss (401) in WhatsApp-only mode fires Desktop + WhatsApp Group Session Expired Alert.
+    await env.dispatchRuntimeMessage(
+      {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
+        payload: {
+          url: "https://seller.shopee.co.id/api/v3/order/get_order_list",
+          pageUrl: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          status: 401,
+          detectedAtMs: now,
+        },
+      },
+      {
+        tab: {
+          id: 1001,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+        },
+      },
+    );
+
+    expect(env.getBadge().text).toBe("!");
+    expect(env.alarms.has("orders-refresh:1001")).toBe(false);
+    expect(env.createdNotifications).toHaveLength(1);
+    expect(env.fetchCalls).toHaveLength(1);
+    expect(env.fetchCalls[0]?.url).toBe(`${VALID_WA_GATEWAY_URL}/send/message`);
+    expect(env.fetchCalls[0]?.authorizationHeader).toBe(
+      `Basic ${Buffer.from(`${VALID_WA_USERNAME}:${VALID_WA_PASSWORD}`).toString("base64")}`,
+    );
+    const waPayload = z
+      .object({ phone: z.string(), message: z.string() })
+      .parse(JSON.parse(env.fetchCalls[0]!.bodyText));
+    expect(waPayload.phone).toBe(VALID_WA_TARGET_PHONE);
+    expect(waPayload.message).toContain("⚠️ SESI SHOPEE SELLER BERAKHIR");
+    expect(waPayload.message).toContain("Indonesia (seller.shopee.co.id)");
+    expect(waPayload.message).toContain("Pemantauan dan auto-refresh dijeda sementara.");
+    expect(waPayload.message).toContain("https://seller.shopee.co.id/portal/sale/order");
+
+    // 2. Restart SW and emit repeated 403 + /account/signin redirect -> zero duplicate alerts.
+    sw1.dispose();
+    now += 10_000;
+    const sw2 = initServiceWorker(env.deps);
+    handlesToDispose.push(sw2);
+    await sw2.ready;
+
+    await env.dispatchRuntimeMessage(
+      {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
+        payload: {
+          url: "https://seller.shopee.co.id/api/v3/order/get_order_list",
+          pageUrl: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          status: 403,
+          detectedAtMs: now,
+        },
+      },
+      {
+        tab: {
+          id: 1001,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+        },
+      },
+    );
+    env.emitTabUpdated(
+      1001,
+      { url: "https://seller.shopee.co.id/account/signin" },
+      "https://seller.shopee.co.id/account/signin",
+    );
+    await vi.waitFor(() => {
+      expect(env.alarms.has("orders-refresh:1001")).toBe(false);
+    });
+
+    expect(env.createdNotifications).toHaveLength(1);
+    expect(env.fetchCalls).toHaveLength(1);
+
+    // 3. Recover via authenticated HTTP 200 and enable both Telegram + WhatsApp -> next expiry sends both in parallel.
+    await env.setStorageDirect({
+      [STORAGE_KEYS.config]: makeConfig({
+        telegramEnabled: true,
+        whatsappEnabled: true,
+        whatsappGatewayUrl: VALID_WA_GATEWAY_URL,
+        whatsappUsername: VALID_WA_USERNAME,
+        whatsappPassword: VALID_WA_PASSWORD,
+        whatsappTargetPhone: VALID_WA_TARGET_PHONE,
+      }),
+    });
+    now += 10_000;
+    await env.dispatchRuntimeMessage(
+      {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
+        payload: {
+          url: "https://seller.shopee.co.id/api/v3/shop/get_info",
+          pageUrl: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          status: 200,
+          detectedAtMs: now,
+          body: { code: 0, data: { shop_id: 1 } },
+        },
+      },
+      {
+        tab: {
+          id: 1001,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+        },
+      },
+    );
+    expect(HealthStatusSchema.parse(env.store.get(STORAGE_KEYS.healthStatus)).sessionState).toBe(
+      "authenticated",
+    );
+
+    now += 10_000;
+    await env.dispatchRuntimeMessage(
+      {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
+        payload: {
+          url: "https://seller.shopee.co.id/api/v3/order/get_order_list",
+          pageUrl: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          status: 401,
+          detectedAtMs: now,
+        },
+      },
+      {
+        tab: {
+          id: 1001,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+        },
+      },
+    );
+
+    expect(env.createdNotifications).toHaveLength(2);
+    expect(env.fetchCalls).toHaveLength(3);
+    const recentUrls = env.fetchCalls.slice(1).map((call) => call.url);
+    expect(recentUrls.some((url) => url.includes("api.telegram.org"))).toBe(true);
+    expect(recentUrls.some((url) => url === `${VALID_WA_GATEWAY_URL}/send/message`)).toBe(true);
+  });
+
+  it("[ERR-SESS-02] preserves ! badge, Orders auto-refresh pause, Health Status warning, Desktop Alert, and Telegram DM when WhatsApp Gateway lacks permission or is unreachable", async () => {
+    // 1. Missing WhatsApp Gateway host permission during Session Expired Alert
+    const noPermEnv = createFakeChromeEnvironment({
+      grantedOrigins: [
+        "https://seller.shopee.co.id/*",
+        "https://api.telegram.org/*",
+      ],
+      initialStorage: {
+        [STORAGE_KEYS.config]: makeConfig({
+          telegramEnabled: true,
+          whatsappEnabled: true,
+          whatsappGatewayUrl: VALID_WA_GATEWAY_URL,
+          whatsappUsername: VALID_WA_USERNAME,
+          whatsappPassword: VALID_WA_PASSWORD,
+          whatsappTargetPhone: VALID_WA_TARGET_PHONE,
+        }),
+      },
+      initialTabs: [
+        {
+          id: 1002,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          windowId: 1,
+          active: false,
+          autoDiscardable: false,
+        },
+      ],
+    });
+
+    const noPermSw = initServiceWorker(noPermEnv.deps);
+    handlesToDispose.push(noPermSw);
+    await noPermSw.ready;
+
+    await noPermEnv.dispatchRuntimeMessage(
+      {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
+        payload: {
+          url: "https://seller.shopee.co.id/api/v3/order/get_order_list",
+          pageUrl: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          status: 401,
+          detectedAtMs: BASE_NOW_MS,
+        },
+      },
+      {
+        tab: {
+          id: 1002,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+        },
+      },
+    );
+
+    expect(noPermEnv.getBadge().text).toBe("!");
+    expect(noPermEnv.alarms.has("orders-refresh:1002")).toBe(false);
+    expect(noPermEnv.createdNotifications).toHaveLength(1);
+    expect(noPermEnv.createdNotifications[0]?.id).toContain(":session-expired:");
+    expect(noPermEnv.fetchCalls).toHaveLength(1);
+    expect(noPermEnv.fetchCalls[0]?.url).toContain("api.telegram.org");
+
+    const noPermHealth = HealthStatusSchema.parse(noPermEnv.store.get(STORAGE_KEYS.healthStatus));
+    expect(noPermHealth.sessionState).toBe("expired");
+    expect(noPermHealth.whatsapp.status).toBe("error");
+    expect(noPermHealth.telegram.status).toBe("healthy");
+
+    const noPermLogs = await loadDiagnosticLog({
+      get: async (k) => (await noPermEnv.deps.storageLocal!.get(k))[k],
+      set: async (k, v) => noPermEnv.deps.storageLocal!.set({ [k]: v }),
+      remove: async (k) => noPermEnv.deps.storageLocal!.remove(k),
+    });
+    const noPermWaLogs = noPermLogs.filter((entry) => entry.category === "whatsapp");
+    expect(noPermWaLogs.length).toBeGreaterThanOrEqual(1);
+    for (const entry of noPermWaLogs) {
+      expect(entry.message).not.toContain(VALID_BOT_TOKEN);
+      expect(entry.message).not.toContain(VALID_WA_PASSWORD);
+    }
+
+    // 2. Unreachable WhatsApp Gateway (network error) while Telegram succeeds
+    const netErrEnv = createFakeChromeEnvironment({
+      grantedOrigins: [
+        "https://seller.shopee.co.id/*",
+        "https://api.telegram.org/*",
+        VALID_WA_ORIGIN_PATTERN,
+      ],
+      initialStorage: {
+        [STORAGE_KEYS.config]: makeConfig({
+          telegramEnabled: true,
+          whatsappEnabled: true,
+          whatsappGatewayUrl: VALID_WA_GATEWAY_URL,
+          whatsappUsername: VALID_WA_USERNAME,
+          whatsappPassword: VALID_WA_PASSWORD,
+          whatsappTargetPhone: VALID_WA_TARGET_PHONE,
+        }),
+      },
+      initialTabs: [
+        {
+          id: 1003,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          windowId: 1,
+          active: false,
+          autoDiscardable: false,
+        },
+      ],
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith(VALID_WA_GATEWAY_URL)) {
+          throw new TypeError(`Failed to fetch ${VALID_WA_GATEWAY_URL}/send/message`);
+        }
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 42 } }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    });
+
+    const netErrSw = initServiceWorker(netErrEnv.deps);
+    handlesToDispose.push(netErrSw);
+    await netErrSw.ready;
+
+    await netErrEnv.dispatchRuntimeMessage(
+      {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
+        payload: {
+          url: "https://seller.shopee.co.id/api/v3/order/get_order_list",
+          pageUrl: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          status: 403,
+          detectedAtMs: BASE_NOW_MS,
+        },
+      },
+      {
+        tab: {
+          id: 1003,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+        },
+      },
+    );
+
+    expect(netErrEnv.getBadge().text).toBe("!");
+    expect(netErrEnv.alarms.has("orders-refresh:1003")).toBe(false);
+    expect(netErrEnv.createdNotifications).toHaveLength(1);
+    const netErrHealth = HealthStatusSchema.parse(netErrEnv.store.get(STORAGE_KEYS.healthStatus));
+    expect(netErrHealth.sessionState).toBe("expired");
+    expect(netErrHealth.telegram.status).toBe("healthy");
+    expect(netErrHealth.whatsapp.status).toBe("retrying");
+
+    const netErrLogs = await loadDiagnosticLog({
+      get: async (k) => (await netErrEnv.deps.storageLocal!.get(k))[k],
+      set: async (k, v) => netErrEnv.deps.storageLocal!.set({ [k]: v }),
+      remove: async (k) => netErrEnv.deps.storageLocal!.remove(k),
+    });
+    const netErrWaLogs = netErrLogs.filter((entry) => entry.category === "whatsapp");
+    expect(netErrWaLogs.length).toBeGreaterThanOrEqual(1);
+    for (const entry of netErrWaLogs) {
+      expect(entry.message).not.toContain(VALID_BOT_TOKEN);
+      expect(entry.message).not.toContain(VALID_WA_PASSWORD);
+    }
+  });
+
+  it("[WA-01] exposes whatsappDispatcher, routes whatsapp-retry alarms in onAlarm, handles authorized TEST_WHATSAPP_MESSAGE_TYPE, and rejects unauthorized senders", async () => {
+    let waAttempts = 0;
+    const env = createFakeChromeEnvironment({
+      grantedOrigins: [
+        "https://seller.shopee.co.id/*",
+        "https://api.telegram.org/*",
+        VALID_WA_ORIGIN_PATTERN,
+      ],
+      initialStorage: {
+        [STORAGE_KEYS.config]: makeConfig({
+          telegramEnabled: false,
+          whatsappEnabled: true,
+          whatsappGatewayUrl: VALID_WA_GATEWAY_URL,
+          whatsappUsername: VALID_WA_USERNAME,
+          whatsappPassword: VALID_WA_PASSWORD,
+          whatsappTargetPhone: VALID_WA_TARGET_PHONE,
+        }),
+      },
+      initialTabs: [
+        {
+          id: 1004,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          windowId: 1,
+          active: false,
+          autoDiscardable: false,
+        },
+      ],
+      fetchImpl: async (input, init) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const bodyText = typeof init?.body === "string" ? init.body : "";
+        const headers = new Headers(init?.headers);
+        env.fetchCalls.push({
+          url,
+          bodyText,
+          authorizationHeader: headers.get("Authorization"),
+        });
+        if (url.startsWith(VALID_WA_GATEWAY_URL)) {
+          waAttempts += 1;
+          if (waAttempts === 2) {
+            return new Response("Gateway busy", { status: 503 });
+          }
+          return new Response(
+            JSON.stringify({ code: "SUCCESS", results: { message_id: `wa-${waAttempts}` } }),
+            {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    });
+
+    const sw = initServiceWorker(env.deps);
+    handlesToDispose.push(sw);
+    await sw.ready;
+
+    expect(sw.whatsappDispatcher).toBeDefined();
+
+    // 1. Authorized UI command TEST_WHATSAPP_MESSAGE_TYPE succeeds and returns TestWhatsAppResponse payload.
+    const testWaRes = await env.dispatchRuntimeMessage(
+      { type: TEST_WHATSAPP_MESSAGE_TYPE },
+      {
+        id: "test-id",
+        url: "chrome-extension://test-id/src/ui/options/options.html",
+        origin: "chrome-extension://test-id",
+      },
+    );
+    expect(testWaRes.handled).toBe(true);
+    const parsedTestWa = TestWhatsAppResponseSchema.parse(testWaRes.response);
+    expect(parsedTestWa.ok).toBe(true);
+    expect(parsedTestWa.result?.outcome).toBe("sent");
+    expect(waAttempts).toBe(1);
+
+    // 2. Unauthorized senders (external extension ID, content script tab, evil origin) are rejected with zero fetch calls.
+    const badIdRes = await env.dispatchRuntimeMessage(
+      { type: TEST_WHATSAPP_MESSAGE_TYPE },
+      { id: "evil-extension-id", origin: "chrome-extension://test-id" },
+    );
+    expect(badIdRes.response).toMatchObject({ ok: false });
+
+    const fromTabRes = await env.dispatchRuntimeMessage(
+      { type: TEST_WHATSAPP_MESSAGE_TYPE },
+      {
+        id: "test-id",
+        tab: { id: 1004, url: "https://seller.shopee.co.id/portal/sale/order" },
+      },
+    );
+    expect(fromTabRes.response).toMatchObject({ ok: false });
+
+    const evilOriginRes = await env.dispatchRuntimeMessage(
+      { type: TEST_WHATSAPP_MESSAGE_TYPE },
+      { id: "test-id", origin: "https://seller.shopee.co.id" },
+    );
+    expect(evilOriginRes.response).toMatchObject({ ok: false });
+    expect(waAttempts).toBe(1);
+
+    // 3. Trigger Session Expired Alert -> attempt 2 hits HTTP 503 and schedules whatsapp-retry:* alarm.
+    await env.dispatchRuntimeMessage(
+      {
+        source: BRIDGE_PROTOCOL_SOURCE,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        type: INTERCEPTED_PAYLOAD_RUNTIME_TYPE,
+        payload: {
+          url: "https://seller.shopee.co.id/api/v3/order/get_order_list",
+          pageUrl: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+          status: 401,
+          detectedAtMs: BASE_NOW_MS,
+        },
+      },
+      {
+        tab: {
+          id: 1004,
+          url: "https://seller.shopee.co.id/portal/sale/order?type=toship&source=to_process",
+        },
+      },
+    );
+
+    const retryAlarm = Array.from(env.alarms.keys()).find((name) =>
+      name.startsWith(WHATSAPP_RETRY_ALARM_PREFIX),
+    );
+    expect(retryAlarm).toBeDefined();
+    expect(waAttempts).toBe(2);
+
+    // 4. Firing whatsapp-retry:* alarm routes to whatsappDispatcher.handleAlarm and marks WhatsApp healthy.
+    env.emitAlarm(retryAlarm!);
+    await vi.waitFor(() => {
+      const health = HealthStatusSchema.safeParse(env.store.get(STORAGE_KEYS.healthStatus));
+      expect(health.success && health.data.whatsapp.status === "healthy").toBe(true);
+    });
+    expect(waAttempts).toBe(3);
+
+    // 5. Missing config on TEST_WHATSAPP_MESSAGE_TYPE returns TestWhatsAppResponse-compatible failure payload.
+    await env.setStorageDirect({
+      [STORAGE_KEYS.config]: makeConfig({
+        telegramEnabled: false,
+        whatsappEnabled: false,
+        whatsappGatewayUrl: "",
+        whatsappUsername: "",
+        whatsappPassword: "",
+        whatsappTargetPhone: "",
+      }),
+    });
+    const skippedWaRes = await env.dispatchRuntimeMessage(
+      { type: TEST_WHATSAPP_MESSAGE_TYPE },
+      {
+        id: "test-id",
+        url: "chrome-extension://test-id/src/ui/options/options.html",
+        origin: "chrome-extension://test-id",
+      },
+    );
+    const parsedSkippedWa = TestWhatsAppResponseSchema.parse(skippedWaRes.response);
+    expect(parsedSkippedWa.ok).toBe(false);
+    expect(parsedSkippedWa.result?.outcome).toBe("skipped");
+    expect(parsedSkippedWa.result?.reason).toBe("missing-credentials");
+
+    // 6. Malformed/incomplete sender fields (tab missing url, non-extension url, trailing-slash origin) are rejected cleanly.
+    const tabMissingUrlRes = await env.dispatchRuntimeMessage(
+      { type: TEST_WHATSAPP_MESSAGE_TYPE },
+      { id: "test-id", tab: { id: 1004 } },
+    );
+    expect(tabMissingUrlRes.response).toMatchObject({ ok: false });
+
+    const nonExtUrlRes = await env.dispatchRuntimeMessage(
+      { type: TEST_WHATSAPP_MESSAGE_TYPE },
+      { id: "test-id", url: "https://seller.shopee.co.id/portal/sale/order" },
+    );
+    expect(nonExtUrlRes.response).toMatchObject({ ok: false });
+
+    const trailingSlashOriginRes = await env.dispatchRuntimeMessage(
+      { type: TEST_WHATSAPP_MESSAGE_TYPE },
+      { id: "test-id", origin: "chrome-extension://test-id/" },
+    );
+    expect(trailingSlashOriginRes.response).toMatchObject({ ok: false });
+
+    // 7. TEST_WHATSAPP_MESSAGE_TYPE on HTTP 401 and 503 returns TestWhatsAppResponse with secrets redacted and zero retries.
+    const basicToken = Buffer.from(`${VALID_WA_USERNAME}:${VALID_WA_PASSWORD}`).toString("base64");
+    const errEnv = createFakeChromeEnvironment({
+      grantedOrigins: [
+        "https://seller.shopee.co.id/*",
+        VALID_WA_ORIGIN_PATTERN,
+      ],
+      initialStorage: {
+        [STORAGE_KEYS.config]: makeConfig({
+          telegramEnabled: false,
+          whatsappEnabled: false,
+          whatsappGatewayUrl: VALID_WA_GATEWAY_URL,
+          whatsappUsername: VALID_WA_USERNAME,
+          whatsappPassword: VALID_WA_PASSWORD,
+          whatsappTargetPhone: VALID_WA_TARGET_PHONE,
+        }),
+      },
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            error: `Auth failed Authorization: Basic ${basicToken} password=${VALID_WA_PASSWORD}`,
+          }),
+          { status: 401, headers: { "Content-Type": "application/json" } },
+        ),
+    });
+    const errSw = initServiceWorker(errEnv.deps);
+    handlesToDispose.push(errSw);
+    await errSw.ready;
+
+    const failedTestRes = await errSw.handleRuntimeMessage(
+      { type: TEST_WHATSAPP_MESSAGE_TYPE },
+      {
+        id: "test-id",
+        url: "chrome-extension://test-id/src/ui/options/options.html",
+        origin: "chrome-extension://test-id",
+      },
+    );
+    const parsedFailedTest = TestWhatsAppResponseSchema.parse(failedTestRes);
+    expect(parsedFailedTest.ok).toBe(false);
+    expect(parsedFailedTest.result?.outcome).toBe("failed-permanent");
+    expect(parsedFailedTest.error).toContain("401");
+    expect(parsedFailedTest.error).not.toContain(VALID_WA_PASSWORD);
+    expect(parsedFailedTest.error).not.toContain(basicToken);
+    expect(errEnv.alarms.size).toBe(0);
+
+    // 8. Thrown storage failure during TEST_WHATSAPP_MESSAGE_TYPE resolves cleanly to secret-redacted TestWhatsAppResponse.
+    const brokenStorageSw = initServiceWorker({
+      ...errEnv.deps,
+      storageLocal: {
+        async get() {
+          throw new Error(`Storage read error https://admin:${VALID_WA_PASSWORD}@gateway.example/api`);
+        },
+        async set() {},
+        async remove() {},
+      },
+    });
+    handlesToDispose.push(brokenStorageSw);
+    await brokenStorageSw.ready;
+
+    const thrownTestRes = await brokenStorageSw.handleRuntimeMessage(
+      { type: TEST_WHATSAPP_MESSAGE_TYPE },
+      {
+        id: "test-id",
+        url: "chrome-extension://test-id/src/ui/options/options.html",
+        origin: "chrome-extension://test-id",
+      },
+    );
+    const parsedThrownTest = TestWhatsAppResponseSchema.parse(thrownTestRes);
+    expect(parsedThrownTest.ok).toBe(false);
+    expect(parsedThrownTest.error).toContain("Storage read error");
+    expect(parsedThrownTest.error).not.toContain(VALID_WA_PASSWORD);
   });
 });

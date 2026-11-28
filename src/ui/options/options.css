@@ -139,6 +139,11 @@ body {
   gap: 8px;
 }
 
+.input-row .text-input {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
 .text-input {
   width: 100%;
   padding: 8px 10px;

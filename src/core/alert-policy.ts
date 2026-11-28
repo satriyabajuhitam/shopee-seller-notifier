@@ -1,5 +1,7 @@
 import {
+  hasValidWhatsAppSettings,
   redactBotToken,
+  redactWhatsAppSecrets,
   scrubPiiText,
   SELLER_REGIONS,
   TELEGRAM_BOT_TOKEN_REGEX,
@@ -47,6 +49,14 @@ export interface TelegramDispatchPlan {
   deepLinkUrl: string;
 }
 
+export interface WhatsAppDispatchPlan {
+  eventKind: OrderAlertKind;
+  regionId: SellerRegionId;
+  text: string;
+  orderSns: string[];
+  deepLinkUrl: string;
+}
+
 export interface SuppressedEventRecord {
   event: MonitoredEvent;
   reason: "monitoring-disabled" | "event-type-disabled";
@@ -56,34 +66,38 @@ export interface AlertDispatchPlan {
   desktop: DesktopNotificationPlan[];
   audio: AudioAlertPlan[];
   telegram: TelegramDispatchPlan[];
+  whatsapp: WhatsAppDispatchPlan[];
   suppressed: SuppressedEventRecord[];
   diagnostics: DiagnosticLogEntry[];
   telegramSkippedReason: "disabled" | "missing-credentials" | null;
+  whatsappSkippedReason: "disabled" | "missing-credentials" | null;
 }
 
-export type TelegramMessageBatch =
+export type OrderMessageBatch =
   | { kind: "instant-order"; orders: readonly InstantOrderEvent[] }
   | { kind: "same-day-order"; orders: readonly SameDayOrderEvent[] }
   | readonly InstantOrderEvent[]
   | readonly SameDayOrderEvent[];
 
+export type TelegramMessageBatch = OrderMessageBatch;
+
 const ORDER_TIER_TEMPLATES: Record<
   OrderAlertKind,
   {
-    telegramTitle: string;
+    batchTitle: string;
     desktopSingleTitle: string;
     desktopMultiPrefix: string;
     desktopMultiSuffix: string;
   }
 > = {
   "instant-order": {
-    telegramTitle: "🚨 ORDER INSTANT BARU",
+    batchTitle: "🚨 ORDER INSTANT BARU",
     desktopSingleTitle: "🚨 ORDER INSTANT BARU",
     desktopMultiPrefix: "🚨",
     desktopMultiSuffix: "ORDER INSTANT BARU",
   },
   "same-day-order": {
-    telegramTitle: "📦 ORDER SAME DAY",
+    batchTitle: "📦 ORDER SAME DAY",
     desktopSingleTitle: "📦 ORDER SAME DAY",
     desktopMultiPrefix: "📦",
     desktopMultiSuffix: "ORDER SAME DAY",
@@ -117,7 +131,7 @@ function deduplicateOrdersBySn<T extends MonitoredEvent>(
   return Array.from(bySn.values());
 }
 
-function formatOrdersTelegram(
+function formatOrdersBatch(
   kind: OrderAlertKind,
   orders: readonly MonitoredEvent[],
 ): string {
@@ -130,8 +144,8 @@ function formatOrdersTelegram(
   const template = ORDER_TIER_TEMPLATES[kind];
   const header =
     uniqueOrders.length > 1
-      ? `${template.telegramTitle} (${uniqueOrders.length} order)`
-      : template.telegramTitle;
+      ? `${template.batchTitle} (${uniqueOrders.length} order)`
+      : template.batchTitle;
 
   const orderBlocks = uniqueOrders.map((order) => {
     const courier =
@@ -159,13 +173,13 @@ function formatOrdersTelegram(
 }
 
 function isOrderArray(
-  batch: TelegramMessageBatch,
+  batch: OrderMessageBatch,
 ): batch is readonly InstantOrderEvent[] | readonly SameDayOrderEvent[] {
   return Array.isArray(batch);
 }
 
-export function formatTelegramMessage(
-  batch: TelegramMessageBatch,
+export function formatOrderBatchMessage(
+  batch: OrderMessageBatch,
   _regionBaseUrl?: string,
 ): string {
   if (isOrderArray(batch)) {
@@ -175,9 +189,16 @@ export function formatTelegramMessage(
     }
     const kind: OrderAlertKind =
       firstOrder.kind === "same-day-order" ? "same-day-order" : "instant-order";
-    return formatOrdersTelegram(kind, batch);
+    return formatOrdersBatch(kind, batch);
   }
-  return formatOrdersTelegram(batch.kind, batch.orders);
+  return formatOrdersBatch(batch.kind, batch.orders);
+}
+
+export function formatTelegramMessage(
+  batch: TelegramMessageBatch,
+  regionBaseUrl?: string,
+): string {
+  return formatOrderBatchMessage(batch, regionBaseUrl);
 }
 
 function hasValidTelegramCredentials(config: ExtensionConfig): boolean {
@@ -284,8 +305,10 @@ function appendTierDispatchPlans(
   ordersByRegion: Map<SellerRegionId, readonly MonitoredEvent[]>,
   config: ExtensionConfig,
   telegramValid: boolean,
+  whatsappValid: boolean,
   desktop: DesktopNotificationPlan[],
   telegram: TelegramDispatchPlan[],
+  whatsapp: WhatsAppDispatchPlan[],
 ): boolean {
   let hasEligible = false;
   for (const [regionId, rawOrders] of ordersByRegion) {
@@ -303,14 +326,29 @@ function appendTierDispatchPlans(
       }
     }
 
-    if (config.telegramEnabled && telegramValid) {
-      telegram.push({
-        eventKind: kind,
-        regionId,
-        text: formatOrdersTelegram(kind, orders),
-        orderSns: orders.map((order) => order.orderSn),
-        deepLinkUrl: region.ordersUrl,
-      });
+    const shouldSendTelegram = config.telegramEnabled && telegramValid;
+    const shouldSendWhatsApp = config.whatsappEnabled && whatsappValid;
+    if (shouldSendTelegram || shouldSendWhatsApp) {
+      const text = formatOrdersBatch(kind, orders);
+      const orderSns = orders.map((order) => order.orderSn);
+      if (shouldSendTelegram) {
+        telegram.push({
+          eventKind: kind,
+          regionId,
+          text,
+          orderSns,
+          deepLinkUrl: region.ordersUrl,
+        });
+      }
+      if (shouldSendWhatsApp) {
+        whatsapp.push({
+          eventKind: kind,
+          regionId,
+          text,
+          orderSns,
+          deepLinkUrl: region.ordersUrl,
+        });
+      }
     }
   }
   return hasEligible;
@@ -335,27 +373,33 @@ export function decideAlertDispatch(
   const desktop: DesktopNotificationPlan[] = [];
   const audio: AudioAlertPlan[] = [];
   const telegram: TelegramDispatchPlan[] = [];
+  const whatsapp: WhatsAppDispatchPlan[] = [];
   const diagnostics: DiagnosticLogEntry[] = [];
 
   const { instantByRegion, sameDayByRegion, suppressed } =
     partitionEligibleEvents(events, config);
   const telegramValid = hasValidTelegramCredentials(config);
+  const whatsappValid = hasValidWhatsAppSettings(config);
 
   const hasInstantOrders = appendTierDispatchPlans(
     "instant-order",
     instantByRegion,
     config,
     telegramValid,
+    whatsappValid,
     desktop,
     telegram,
+    whatsapp,
   );
   const hasSameDayOrders = appendTierDispatchPlans(
     "same-day-order",
     sameDayByRegion,
     config,
     telegramValid,
+    whatsappValid,
     desktop,
     telegram,
+    whatsapp,
   );
 
   if (hasInstantOrders && config.audioAlertsEnabled) {
@@ -397,12 +441,35 @@ export function decideAlertDispatch(
     });
   }
 
+  let whatsappSkippedReason: "disabled" | "missing-credentials" | null = null;
+  if (!config.whatsappEnabled) {
+    whatsappSkippedReason = "disabled";
+  } else if (hasEligibleOrders && !whatsappValid) {
+    whatsappSkippedReason = "missing-credentials";
+    const timestampMs = resolveDiagnosticTimestampMs(context, events);
+    diagnostics.push({
+      id: `diag-whatsapp-config-${timestampMs}`,
+      timestampMs,
+      level: "warn",
+      category: "whatsapp",
+      message: redactWhatsAppSecrets(
+        "WhatsApp Group alerts are enabled, but Gateway URL, target Group JID/number, or Basic Auth credentials are missing or invalid; skipping WhatsApp dispatch.",
+        {
+          username: config.whatsappUsername,
+          password: config.whatsappPassword,
+        },
+      ),
+    });
+  }
+
   return {
     desktop,
     audio,
     telegram,
+    whatsapp,
     suppressed,
     diagnostics,
     telegramSkippedReason,
+    whatsappSkippedReason,
   };
 }
