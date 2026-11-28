@@ -17,6 +17,7 @@ import {
 } from "../adapters/chrome-offscreen.js";
 import {
   createSellerRegionPermissionsAdapter,
+  createWhatsAppGatewayPermissionsAdapter,
   type ChromePermissionsApi,
   type ChromeScriptingApi,
   type SellerRegionPermissionsAdapter,
@@ -53,11 +54,14 @@ import {
   DEFAULT_SELLER_REGION_ID,
   HealthStatusSchema,
   isPlainRecord,
+  redactBotToken,
+  redactWhatsAppSecrets,
   SELLER_REGION_IDS,
   SELLER_REGIONS,
   SellerRegionIdSchema,
   STORAGE_KEYS,
   type SellerRegionId,
+  type TestWhatsAppResponse,
 } from "../core/contracts.js";
 import {
   extractSellerCenterRegion,
@@ -83,11 +87,17 @@ import {
   TELEGRAM_RETRY_ALARM_PREFIX,
   type TelegramDispatcher,
 } from "./telegram-dispatcher.js";
+import {
+  createWhatsAppDispatcher,
+  WHATSAPP_RETRY_ALARM_PREFIX,
+  type WhatsAppDispatcher,
+} from "./whatsapp-dispatcher.js";
 
 export const GET_HEALTH_STATUS_MESSAGE_TYPE = "ssn:get-health-status" as const;
 export const TEST_DESKTOP_AUDIO_MESSAGE_TYPE = "ssn:test-desktop-audio" as const;
 export const PREVIEW_AUDIO_MESSAGE_TYPE = "ssn:preview-audio" as const;
 export const TEST_TELEGRAM_MESSAGE_TYPE = "ssn:test-telegram" as const;
+export const TEST_WHATSAPP_MESSAGE_TYPE = "ssn:test-whatsapp" as const;
 export const RECONCILE_PERMISSIONS_MESSAGE_TYPE = "ssn:reconcile-permissions" as const;
 
 export interface ChromeEventSource<TListener> {
@@ -177,6 +187,7 @@ export interface ServiceWorkerHandle {
   eventPipeline: EventPipeline;
   tabRefreshCoordinator: TabRefreshCoordinator;
   telegramDispatcher: TelegramDispatcher;
+  whatsappDispatcher: WhatsAppDispatcher;
   notificationRouter: NotificationRouter;
   audioController: OffscreenAudioController;
   permissionsAdapter: SellerRegionPermissionsAdapter;
@@ -234,6 +245,9 @@ const UiRuntimeCommandSchema = z.discriminatedUnion("type", [
   }),
   z.object({
     type: z.literal(TEST_TELEGRAM_MESSAGE_TYPE),
+  }),
+  z.object({
+    type: z.literal(TEST_WHATSAPP_MESSAGE_TYPE),
   }),
   z.object({
     type: z.literal(RECONCILE_PERMISSIONS_MESSAGE_TYPE),
@@ -468,6 +482,18 @@ export function initServiceWorker(
     nowMs,
   });
 
+  const whatsappPermissionsAdapter = createWhatsAppGatewayPermissionsAdapter({
+    permissions: deps.permissions,
+  });
+
+  const whatsappDispatcher = createWhatsAppDispatcher({
+    storage,
+    alarms: alarmsAdapter,
+    permissions: whatsappPermissionsAdapter,
+    fetchImpl: deps.fetchImpl,
+    nowMs,
+  });
+
   const notificationRouter = createNotificationRouter({
     notifications: notificationsAdapter,
     tabNavigator: createTabNavigator(tabsWithEvents, windowsApi),
@@ -497,6 +523,7 @@ export function initServiceWorker(
     notifications: notificationRouter,
     audio: audioController,
     telegram: telegramDispatcher,
+    whatsapp: whatsappDispatcher,
     sessionCoordinator: tabRefreshCoordinator,
     tabs: tabsAdapter,
     nowMs,
@@ -716,15 +743,19 @@ export function initServiceWorker(
 
     const hasDisallowedTab =
       sender.tab !== undefined &&
-      (typeof sender.tab.url !== "string" ||
+      (sender.tab === null ||
+        typeof sender.tab.url !== "string" ||
         !isAllowedExtensionSenderUrl(sender.tab.url, extensionOrigin));
 
     if (
       hasDisallowedTab ||
       (sender.url !== undefined &&
-        !isAllowedExtensionSenderUrl(sender.url, extensionOrigin)) ||
+        (typeof sender.url !== "string" ||
+          !isAllowedExtensionSenderUrl(sender.url, extensionOrigin))) ||
       (sender.origin !== undefined &&
-        (!extensionOrigin || sender.origin.toLowerCase() !== extensionOrigin))
+        (typeof sender.origin !== "string" ||
+          !extensionOrigin ||
+          sender.origin.toLowerCase() !== extensionOrigin))
     ) {
       return { ok: false, error: "Unauthorized UI command sender." };
     }
@@ -819,6 +850,30 @@ export function initServiceWorker(
         };
       }
 
+      case TEST_WHATSAPP_MESSAGE_TYPE: {
+        try {
+          const result = await whatsappDispatcher.sendTestMessage();
+          const response: TestWhatsAppResponse = {
+            ok: result.outcome === "sent",
+            result,
+            ...(result.outcome === "failed-permanent"
+              ? { error: result.diagnosticMessage }
+              : result.outcome === "retry-scheduled"
+                ? { error: result.classification.diagnosticMessage }
+                : result.outcome === "skipped"
+                  ? { error: `WhatsApp test skipped (${result.reason}).` }
+                  : {}),
+          };
+          return response;
+        } catch (error: unknown) {
+          const detail = error instanceof Error ? error.message : String(error);
+          return {
+            ok: false,
+            error: redactWhatsAppSecrets(redactBotToken(detail)),
+          } satisfies TestWhatsAppResponse;
+        }
+      }
+
       case RECONCILE_PERMISSIONS_MESSAGE_TYPE: {
         const permissions = await permissionsAdapter.reconcileSellerRegionPermissions();
         const evaluation = await tabRefreshCoordinator.registerAndSchedule();
@@ -844,9 +899,10 @@ export function initServiceWorker(
         sendResponse(response);
       },
       (error: unknown) => {
+        const detail = error instanceof Error ? error.message : String(error);
         sendResponse({
           ok: false,
-          error: error instanceof Error ? error.message : String(error),
+          error: redactWhatsAppSecrets(redactBotToken(detail)),
         });
       },
     );
@@ -869,14 +925,24 @@ export function initServiceWorker(
 
   const onAlarm = (alarm: { name: string }) => {
     if (alarm.name.startsWith(TELEGRAM_RETRY_ALARM_PREFIX)) {
-      void ready.then(() => telegramDispatcher.handleAlarm(alarm.name));
+      void ready
+        .then(() => telegramDispatcher.handleAlarm(alarm.name))
+        .catch(() => undefined);
+      return;
+    }
+    if (alarm.name.startsWith(WHATSAPP_RETRY_ALARM_PREFIX)) {
+      void ready
+        .then(() => whatsappDispatcher.handleAlarm(alarm.name))
+        .catch(() => undefined);
       return;
     }
     if (
       alarm.name === SCHEDULE_BOUNDARY_ALARM_NAME ||
       alarm.name.startsWith(ORDERS_REFRESH_ALARM_PREFIX)
     ) {
-      void ready.then(() => tabRefreshCoordinator.handleAlarm(alarm.name));
+      void ready
+        .then(() => tabRefreshCoordinator.handleAlarm(alarm.name))
+        .catch(() => undefined);
     }
   };
   alarmsWithEvents.onAlarm?.addListener(onAlarm);
@@ -1002,6 +1068,7 @@ export function initServiceWorker(
     eventPipeline,
     tabRefreshCoordinator,
     telegramDispatcher,
+    whatsappDispatcher,
     notificationRouter,
     audioController,
     permissionsAdapter,
