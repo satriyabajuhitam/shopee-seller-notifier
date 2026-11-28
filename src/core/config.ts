@@ -12,6 +12,7 @@ import {
   STORAGE_KEYS,
   type DiagnosticLogEntry,
   type ExtensionConfig,
+  type RedactionSecrets,
   type WhatsAppSecretRedactionInput,
 } from "./contracts.js";
 
@@ -418,15 +419,14 @@ export async function loadDiagnosticLog(
 export async function appendDiagnosticLog(
   storage: LocalStorageAdapter,
   entry: DiagnosticLogEntry,
-  botTokenToRedact?: string,
-  whatsappSecrets?: WhatsAppSecretRedactionInput,
+  secrets?: RedactionSecrets,
 ): Promise<DiagnosticLogEntry[]> {
   const existing = await loadDiagnosticLog(storage);
   const sanitizedEntry: DiagnosticLogEntry = {
     ...entry,
     message: redactWhatsAppSecrets(
-      redactBotToken(entry.message, botTokenToRedact),
-      whatsappSecrets,
+      redactBotToken(entry.message, secrets?.botToken),
+      secrets?.whatsappSecrets,
     ),
   };
   const updated = [...existing, sanitizedEntry].slice(-DIAGNOSTIC_LOG_MAX_ENTRIES);
@@ -627,8 +627,7 @@ export async function updateValidatedConfig(
         category: "config",
         message: `Rejected invalid configuration update for fields: ${failedFields}`,
       },
-      rawToken,
-      whatsappSecrets,
+      { botToken: rawToken, whatsappSecrets },
     );
     return result;
   }

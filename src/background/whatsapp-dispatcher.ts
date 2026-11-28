@@ -17,9 +17,8 @@ import {
 import { appendDiagnosticLog, loadValidatedConfig } from "../core/config.js";
 import {
   createDefaultHealthStatus,
+  hasValidWhatsAppSettings,
   HealthStatusSchema,
-  isValidWhatsAppTargetPhone,
-  normalizeWhatsAppGatewayUrl,
   redactWhatsAppSecrets,
   SELLER_REGIONS,
   SellerRegionIdSchema,
@@ -121,26 +120,6 @@ function extractSecrets(config: ExtensionConfig): WhatsAppSecretRedactionInput {
     username: config.whatsappUsername,
     password: config.whatsappPassword,
   };
-}
-
-function hasUsableWhatsAppSettings(config: ExtensionConfig): boolean {
-  if (normalizeWhatsAppGatewayUrl(config.whatsappGatewayUrl) === null) {
-    return false;
-  }
-  if (!isValidWhatsAppTargetPhone(config.whatsappTargetPhone)) {
-    return false;
-  }
-
-  const hasUsername = config.whatsappUsername.trim().length > 0;
-  const hasPassword = config.whatsappPassword.trim().length > 0;
-  const hasBlankOnlyAuthField =
-    (config.whatsappUsername.length > 0 && !hasUsername) ||
-    (config.whatsappPassword.length > 0 && !hasPassword);
-  if (hasBlankOnlyAuthField || hasUsername !== hasPassword) {
-    return false;
-  }
-
-  return true;
 }
 
 function isOrderArray(
@@ -309,8 +288,7 @@ export function createWhatsAppDispatcher(
         category: "whatsapp",
         message: redactWhatsAppSecrets(message, secrets),
       },
-      undefined,
-      secrets,
+      { whatsappSecrets: secrets },
     );
   }
 
@@ -595,7 +573,7 @@ export function createWhatsAppDispatcher(
     }
 
     const secrets = extractSecrets(config);
-    if (!hasUsableWhatsAppSettings(config)) {
+    if (!hasValidWhatsAppSettings(config)) {
       const timestampMs = Math.max(0, Math.trunc(nowMs()));
       await enqueueStorageMutation(async () => {
         await updateWhatsAppHealthUnsafe(
@@ -768,7 +746,7 @@ export function createWhatsAppDispatcher(
         const config = await loadValidatedConfig(storage, { nowMs });
         const secrets = extractSecrets(config);
 
-        if (!hasUsableWhatsAppSettings(config)) {
+        if (!hasValidWhatsAppSettings(config)) {
           await cancelAllPendingJobsForIneligibleConfig(new Set([job.alarmName]), {
             healthPatch: {
               status: "unconfigured",

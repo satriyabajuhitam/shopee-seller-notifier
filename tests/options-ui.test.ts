@@ -1492,8 +1492,10 @@ describe("Frameworkless Options Configuration Page & Redacted Diagnostic Log", (
 
     const directSanitized = sanitizeDiagnosticText(
       `WhatsApp Gateway HTTP 401 at https://${waUser}:${waPass}@gateway.example.com/send/message | Authorization: Basic ${b64Pair} | pair=${rawPair} | pass=${waPass}`,
-      VALID_BOT_TOKEN,
-      { username: waUser, password: waPass },
+      {
+        botToken: VALID_BOT_TOKEN,
+        whatsappSecrets: { username: waUser, password: waPass },
+      },
     );
     expect(directSanitized).toContain("WhatsApp Gateway HTTP 401");
     expect(directSanitized).not.toContain(waPass);
@@ -1779,8 +1781,10 @@ describe("Frameworkless Options Configuration Page & Redacted Diagnostic Log", (
 
     const sanitizedSpecial = sanitizeDiagnosticText(
       `WhatsApp Gateway HTTP 502 (Retry scheduled in 5s): POST https://${specialUser}:${specialPass}@gateway.example.com/send/message | pair=${specialPair} | b64=${specialB64} | pass=${specialPass} | bot=${VALID_BOT_TOKEN} | buyer: Budi | Telp: +6281234567890 | budi@example.com`,
-      VALID_BOT_TOKEN,
-      { username: specialUser, password: specialPass },
+      {
+        botToken: VALID_BOT_TOKEN,
+        whatsappSecrets: { username: specialUser, password: specialPass },
+      },
     );
 
     expect(sanitizedSpecial).toContain("WhatsApp Gateway HTTP 502 (Retry scheduled in 5s)");
@@ -1795,8 +1799,7 @@ describe("Frameworkless Options Configuration Page & Redacted Diagnostic Log", (
 
     const sanitizedUtf8 = sanitizeDiagnosticText(
       `WhatsApp Gateway HTTP 401: ${utf8Pair} (${utf8B64})`,
-      undefined,
-      { username: "admin", password: utf8Pass },
+      { whatsappSecrets: { username: "admin", password: utf8Pass } },
     );
     expect(sanitizedUtf8).toContain("WhatsApp Gateway HTTP 401");
     expect(sanitizedUtf8).not.toContain(utf8Pass);

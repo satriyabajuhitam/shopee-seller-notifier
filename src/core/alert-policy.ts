@@ -1,6 +1,5 @@
 import {
-  isValidWhatsAppTargetPhone,
-  normalizeWhatsAppGatewayUrl,
+  hasValidWhatsAppSettings,
   redactBotToken,
   redactWhatsAppSecrets,
   scrubPiiText,
@@ -207,26 +206,6 @@ function hasValidTelegramCredentials(config: ExtensionConfig): boolean {
     TELEGRAM_BOT_TOKEN_REGEX.test(config.telegramBotToken) &&
     TELEGRAM_CHAT_ID_REGEX.test(config.telegramChatId)
   );
-}
-
-function hasValidWhatsAppSettings(config: ExtensionConfig): boolean {
-  if (normalizeWhatsAppGatewayUrl(config.whatsappGatewayUrl) === null) {
-    return false;
-  }
-  if (!isValidWhatsAppTargetPhone(config.whatsappTargetPhone)) {
-    return false;
-  }
-
-  const hasUsername = config.whatsappUsername.trim().length > 0;
-  const hasPassword = config.whatsappPassword.trim().length > 0;
-  const hasBlankOnlyAuthField =
-    (config.whatsappUsername.length > 0 && !hasUsername) ||
-    (config.whatsappPassword.length > 0 && !hasPassword);
-  if (hasBlankOnlyAuthField || hasUsername !== hasPassword) {
-    return false;
-  }
-
-  return true;
 }
 
 function buildOrdersDesktopPlan(

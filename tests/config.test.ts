@@ -12,6 +12,7 @@ import {
 } from "../src/adapters/chrome-permissions.js";
 import { createChromeLocalStorageAdapter } from "../src/adapters/chrome-storage.js";
 import {
+  appendDiagnosticLog,
   loadDiagnosticLog,
   loadValidatedConfig,
   parseConfigWithRecovery,
@@ -20,10 +21,14 @@ import {
 } from "../src/core/config.js";
 import {
   classifySellerCenterTabUrl,
+  collectWhatsAppSecretTokens,
+  DEFAULT_EXTENSION_CONFIG,
   DEFAULT_HEALTH_STATUS,
   DEFAULT_SELLER_REGION_ID,
   DiagnosticLogCategorySchema,
+  encodeUtf8Base64,
   extractWhatsAppGatewayOriginPattern as extractWhatsAppOriginFromContracts,
+  hasValidWhatsAppSettings,
   HealthStatusSchema,
   MonitoredEventSchema,
   normalizeWhatsAppGatewayUrl,
@@ -1334,5 +1339,67 @@ describe("Configuration Contracts, Storage Isolation & Seller Region Permissions
     expect(redactedSpecial).not.toContain(specialSecret);
     expect(redactedSpecial).not.toContain(specialBase64);
     expect(redactedSpecial).toContain('"Authorization": "[REDACTED]"');
+  });
+
+  it("shares encodeUtf8Base64, hasValidWhatsAppSettings, collectWhatsAppSecretTokens, and RedactionSecrets across config and contracts", async () => {
+    const utf8Pair = "ops user:rahasia🔐123";
+    expect(encodeUtf8Base64(utf8Pair)).toBe(Buffer.from(utf8Pair, "utf8").toString("base64"));
+
+    expect(
+      hasValidWhatsAppSettings({
+        ...DEFAULT_EXTENSION_CONFIG,
+        whatsappGatewayUrl: "https://gateway.example.com",
+        whatsappTargetPhone: "120363000000000000@g.us",
+        whatsappUsername: "admin",
+        whatsappPassword: "secret-password",
+      }),
+    ).toBe(true);
+    expect(
+      hasValidWhatsAppSettings({
+        ...DEFAULT_EXTENSION_CONFIG,
+        whatsappGatewayUrl: "https://gateway.example.com",
+        whatsappTargetPhone: "120363000000000000@g.us",
+        whatsappUsername: "admin",
+        whatsappPassword: "   ",
+      }),
+    ).toBe(false);
+    expect(
+      hasValidWhatsAppSettings({
+        ...DEFAULT_EXTENSION_CONFIG,
+        whatsappGatewayUrl: "http://gateway.example.com",
+        whatsappTargetPhone: "120363000000000000@g.us",
+      }),
+    ).toBe(false);
+
+    const extractedTokens = collectWhatsAppSecretTokens({
+      username: "ops user",
+      password: "my secret",
+    });
+    expect(extractedTokens.has("ops user:my secret")).toBe(true);
+    expect(extractedTokens.has("ops%20user:my%20secret")).toBe(true);
+    expect(extractedTokens.has(encodeUtf8Base64("ops user:my secret"))).toBe(true);
+    expect(extractedTokens.has("my secret")).toBe(true);
+
+    const { area } = createFakeStorageArea();
+    const storage = createChromeLocalStorageAdapter(area);
+    const botToken = "123456789:ABCDEFGHijklmnopQRSTUV";
+    const entries = await appendDiagnosticLog(
+      storage,
+      {
+        id: "diag-redaction-1",
+        timestampMs: 1_700_000_000_000,
+        level: "error",
+        category: "config",
+        message: `Failed bot=${botToken} with creds ops user:my secret`,
+      },
+      {
+        botToken,
+        whatsappSecrets: { username: "ops user", password: "my secret" },
+      },
+    );
+    expect(entries).toHaveLength(1);
+    expect(entries[0]?.message).not.toContain(botToken);
+    expect(entries[0]?.message).not.toContain("my secret");
+    expect(entries[0]?.message).toContain("[REDACTED]");
   });
 });

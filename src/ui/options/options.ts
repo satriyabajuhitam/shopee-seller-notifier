@@ -37,6 +37,7 @@ import {
   TestWhatsAppResponseSchema,
   type DiagnosticLogEntry,
   type ExtensionConfig,
+  type RedactionSecrets,
   type SellerRegionId,
   type TestTelegramResponse,
   type TestWhatsAppResponse,
@@ -202,11 +203,13 @@ function createSafeDefaultScriptingApi(): ChromeScriptingApi {
 
 export function sanitizeDiagnosticText(
   input: string,
-  botToken?: string,
-  whatsappSecrets?: WhatsAppSecretRedactionInput,
+  secrets?: RedactionSecrets,
 ): string {
   return scrubPiiText(
-    redactWhatsAppSecrets(redactTelegramSecrets(input, botToken), whatsappSecrets),
+    redactWhatsAppSecrets(
+      redactTelegramSecrets(input, secrets?.botToken),
+      secrets?.whatsappSecrets,
+    ),
     {
       replacement: "[REDACTED]",
       includeBuyerAndEmail: true,
@@ -229,11 +232,10 @@ function normalizeUsernameInput(rawValue: string): string {
 
 function formatCaughtError(
   error: unknown,
-  botToken?: string,
-  whatsappSecrets?: WhatsAppSecretRedactionInput,
+  secrets?: RedactionSecrets,
 ): string {
   const detail = error instanceof Error ? error.message : String(error);
-  return sanitizeDiagnosticText(detail, botToken, whatsappSecrets);
+  return sanitizeDiagnosticText(detail, secrets);
 }
 
 function formatWhatsAppPermissionDeniedMessage(
@@ -298,8 +300,7 @@ function setFieldError(
 
 function extractTelegramFailureMessage(
   parsed: TestTelegramResponse,
-  botToken: string,
-  whatsappSecrets?: WhatsAppSecretRedactionInput,
+  secrets?: RedactionSecrets,
 ): string {
   if (parsed.result?.reason === "missing-credentials") {
     return "Telegram Bot Token or Chat ID is missing or invalid.";
@@ -309,13 +310,12 @@ function extractTelegramFailureMessage(
     parsed.result?.classification?.diagnosticMessage ??
     parsed.error ??
     "Telegram test delivery failed.";
-  return sanitizeDiagnosticText(rawMessage, botToken, whatsappSecrets);
+  return sanitizeDiagnosticText(rawMessage, secrets);
 }
 
 function extractWhatsAppFailureMessage(
   parsed: TestWhatsAppResponse,
-  botToken: string,
-  whatsappSecrets?: WhatsAppSecretRedactionInput,
+  secrets?: RedactionSecrets,
 ): string {
   if (parsed.result?.reason === "missing-credentials") {
     return "WhatsApp Gateway URL or target Group JID / phone number is missing or invalid.";
@@ -325,7 +325,7 @@ function extractWhatsAppFailureMessage(
     parsed.result?.classification?.diagnosticMessage ??
     parsed.error ??
     "WhatsApp test delivery failed.";
-  return sanitizeDiagnosticText(rawMessage, botToken, whatsappSecrets);
+  return sanitizeDiagnosticText(rawMessage, secrets);
 }
 
 function buildSwitchRow(
@@ -418,8 +418,7 @@ function buildNumberField(
 
 async function loadBoundedRedactedDiagnosticLog(
   storage: LocalStorageAdapter,
-  botToken: string,
-  whatsappSecrets?: WhatsAppSecretRedactionInput,
+  secrets?: RedactionSecrets,
 ): Promise<DiagnosticLogEntry[]> {
   const raw = await storage.get(STORAGE_KEYS.diagnosticLog);
   if (!Array.isArray(raw)) {
@@ -435,11 +434,7 @@ async function loadBoundedRedactedDiagnosticLog(
       needsRewrite = true;
       continue;
     }
-    const sanitizedMessage = sanitizeDiagnosticText(
-      parsed.data.message,
-      botToken,
-      whatsappSecrets,
-    );
+    const sanitizedMessage = sanitizeDiagnosticText(parsed.data.message, secrets);
     if (sanitizedMessage !== parsed.data.message) {
       needsRewrite = true;
     }
@@ -1383,8 +1378,7 @@ function renderDiagnosticEntryList(
   diagnosticLogList: OptionsDomElement,
   diagnosticCountEl: OptionsDomElement,
   entries: DiagnosticLogEntry[],
-  botToken: string,
-  whatsappSecrets?: WhatsAppSecretRedactionInput,
+  secrets?: RedactionSecrets,
 ): void {
   diagnosticCountEl.textContent = `${entries.length} / ${DIAGNOSTIC_LOG_MAX_ENTRIES} entries`;
 
@@ -1422,7 +1416,7 @@ function renderDiagnosticEntryList(
 
     const msgEl = doc.createElement("div");
     msgEl.className = "diagnostic-message";
-    msgEl.textContent = sanitizeDiagnosticText(entry.message, botToken, whatsappSecrets);
+    msgEl.textContent = sanitizeDiagnosticText(entry.message, secrets);
 
     doc.append(row, meta, msgEl);
     nodes.push(row);
@@ -1459,8 +1453,7 @@ function bindAudioPreviewHandler(options: {
   repeatsErrorEl: OptionsDomElement;
   inFlightAudioPreviews: Set<AudioCue>;
   runtime: OptionsRuntimeApi;
-  getBotToken: () => string;
-  getWhatsAppSecrets: () => WhatsAppSecretRedactionInput;
+  getRedactionSecrets: () => RedactionSecrets;
 }): void {
   options.button.addEventListener("click", () => {
     if (options.inFlightAudioPreviews.has(options.cue)) {
@@ -1530,22 +1523,14 @@ function bindAudioPreviewHandler(options: {
           setInlineFeedback(
             options.feedbackEl,
             "fail",
-            sanitizeDiagnosticText(
-              detail,
-              options.getBotToken(),
-              options.getWhatsAppSecrets(),
-            ),
+            sanitizeDiagnosticText(detail, options.getRedactionSecrets()),
           );
         }
       } catch (error: unknown) {
         setInlineFeedback(
           options.feedbackEl,
           "fail",
-          formatCaughtError(
-            error,
-            options.getBotToken(),
-            options.getWhatsAppSecrets(),
-          ),
+          formatCaughtError(error, options.getRedactionSecrets()),
         );
       } finally {
         options.inFlightAudioPreviews.delete(options.cue);
@@ -1569,7 +1554,7 @@ function bindTestTelegramHandler(options: {
   getCurrentConfig: () => ExtensionConfig;
   setCurrentConfig: (next: ExtensionConfig) => void;
   applyValidationErrors: (errors: ConfigValidationErrors) => void;
-  getWhatsAppSecrets: () => WhatsAppSecretRedactionInput;
+  getRedactionSecrets: () => RedactionSecrets;
   refreshDiagnosticLog: () => Promise<void>;
 }): void {
   let isTestingTelegram = false;
@@ -1655,11 +1640,10 @@ function bindTestTelegramHandler(options: {
           setInlineFeedback(
             options.testTelegramFeedback,
             "fail",
-            extractTelegramFailureMessage(
-              parsed.data,
-              tokenValue,
-              options.getWhatsAppSecrets(),
-            ),
+            extractTelegramFailureMessage(parsed.data, {
+              ...options.getRedactionSecrets(),
+              botToken: tokenValue,
+            }),
           );
         } else {
           setInlineFeedback(
@@ -1673,7 +1657,10 @@ function bindTestTelegramHandler(options: {
         setInlineFeedback(
           options.testTelegramFeedback,
           "fail",
-          formatCaughtError(error, tokenValue, options.getWhatsAppSecrets()),
+          formatCaughtError(error, {
+            ...options.getRedactionSecrets(),
+            botToken: tokenValue,
+          }),
         );
       } finally {
         isTestingTelegram = false;
@@ -1705,7 +1692,7 @@ function bindTestWhatsAppHandler(options: {
   getCurrentConfig: () => ExtensionConfig;
   setCurrentConfig: (next: ExtensionConfig) => void;
   applyValidationErrors: (errors: ConfigValidationErrors) => void;
-  getWhatsAppSecrets: () => WhatsAppSecretRedactionInput;
+  getRedactionSecrets: () => RedactionSecrets;
   refreshDiagnosticLog: () => Promise<void>;
 }): void {
   options.testWhatsAppBtn.addEventListener("click", () => {
@@ -1842,11 +1829,10 @@ function bindTestWhatsAppHandler(options: {
           setInlineFeedback(
             options.testWhatsAppFeedback,
             "fail",
-            extractWhatsAppFailureMessage(
-              parsed.data,
-              options.getCurrentConfig().telegramBotToken,
+            extractWhatsAppFailureMessage(parsed.data, {
+              ...options.getRedactionSecrets(),
               whatsappSecrets,
-            ),
+            }),
           );
         } else {
           setInlineFeedback(
@@ -1860,11 +1846,10 @@ function bindTestWhatsAppHandler(options: {
         setInlineFeedback(
           options.testWhatsAppFeedback,
           "fail",
-          formatCaughtError(
-            error,
-            options.getCurrentConfig().telegramBotToken,
+          formatCaughtError(error, {
+            ...options.getRedactionSecrets(),
             whatsappSecrets,
-          ),
+          }),
         );
       } finally {
         options.setBusy(false);
@@ -1881,7 +1866,7 @@ function bindRegionCheckboxHandlers(options: {
   runtime: OptionsRuntimeApi;
   getCurrentConfig: () => ExtensionConfig;
   setCurrentConfig: (next: ExtensionConfig) => void;
-  getWhatsAppSecrets: () => WhatsAppSecretRedactionInput;
+  getRedactionSecrets: () => RedactionSecrets;
 }): void {
   for (const regionId of OPTIONAL_SELLER_REGION_IDS) {
     const checkbox = options.regionCheckboxes.get(regionId);
@@ -1946,8 +1931,7 @@ function bindRegionCheckboxHandlers(options: {
           checkbox.checked = currentConfig.enabledRegions.includes(regionId);
           const sanitizedDetail = formatCaughtError(
             error,
-            currentConfig.telegramBotToken,
-            options.getWhatsAppSecrets(),
+            options.getRedactionSecrets(),
           );
           setInlineFeedback(
             options.regionFeedback,
@@ -2051,9 +2035,12 @@ function bindFormSubmitHandler(options: {
         setInlineFeedback(
           options.saveFeedback,
           "fail",
-          formatCaughtError(error, validation.config.telegramBotToken, {
-            username: validation.config.whatsappUsername,
-            password: validation.config.whatsappPassword,
+          formatCaughtError(error, {
+            botToken: validation.config.telegramBotToken,
+            whatsappSecrets: {
+              username: validation.config.whatsappUsername,
+              password: validation.config.whatsappPassword,
+            },
           }),
         );
       } finally {
@@ -2576,10 +2563,13 @@ export async function initOptionsController(
     };
   }
 
-  function getWhatsAppSecrets(): WhatsAppSecretRedactionInput {
+  function getRedactionSecrets(): RedactionSecrets {
     return {
-      username: currentConfig.whatsappUsername,
-      password: currentConfig.whatsappPassword,
+      botToken: currentConfig.telegramBotToken,
+      whatsappSecrets: {
+        username: currentConfig.whatsappUsername,
+        password: currentConfig.whatsappPassword,
+      },
     };
   }
 
@@ -2590,8 +2580,7 @@ export async function initOptionsController(
       diagnostic.diagnosticLogList,
       diagnostic.diagnosticCountEl,
       entries,
-      currentConfig.telegramBotToken,
-      getWhatsAppSecrets(),
+      getRedactionSecrets(),
     );
   }
 
@@ -2599,8 +2588,7 @@ export async function initOptionsController(
     const seq = ++diagnosticRefreshSeq;
     const entries = await loadBoundedRedactedDiagnosticLog(
       storage,
-      currentConfig.telegramBotToken,
-      getWhatsAppSecrets(),
+      getRedactionSecrets(),
     );
     if (seq !== diagnosticRefreshSeq) {
       return;
@@ -2656,8 +2644,7 @@ export async function initOptionsController(
     repeatsErrorEl: audio.orderAudio.repeatsField.errorEl,
     inFlightAudioPreviews,
     runtime,
-    getBotToken: () => currentConfig.telegramBotToken,
-    getWhatsAppSecrets,
+    getRedactionSecrets,
   });
 
   bindAudioPreviewHandler({
@@ -2670,8 +2657,7 @@ export async function initOptionsController(
     repeatsErrorEl: audio.sameDayAudio.repeatsField.errorEl,
     inFlightAudioPreviews,
     runtime,
-    getBotToken: () => currentConfig.telegramBotToken,
-    getWhatsAppSecrets,
+    getRedactionSecrets,
   });
 
   bindTestTelegramHandler({
@@ -2690,7 +2676,7 @@ export async function initOptionsController(
       currentConfig = next;
     },
     applyValidationErrors,
-    getWhatsAppSecrets,
+    getRedactionSecrets,
     refreshDiagnosticLog,
   });
 
@@ -2718,7 +2704,7 @@ export async function initOptionsController(
       currentConfig = next;
     },
     applyValidationErrors,
-    getWhatsAppSecrets,
+    getRedactionSecrets,
     refreshDiagnosticLog,
   });
 
@@ -2732,7 +2718,7 @@ export async function initOptionsController(
     setCurrentConfig: (next) => {
       currentConfig = next;
     },
-    getWhatsAppSecrets,
+    getRedactionSecrets,
   });
 
   // Track user edits so external storage sync does not clobber unsaved fields

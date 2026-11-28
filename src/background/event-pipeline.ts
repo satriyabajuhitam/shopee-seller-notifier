@@ -19,7 +19,9 @@ import {
 } from "../core/alert-policy.js";
 import { appendDiagnosticLog, loadValidatedConfig } from "../core/config.js";
 import {
+  addLiteralSecretToken,
   classifySellerCenterTabUrl,
+  collectWhatsAppSecretTokens,
   createDefaultHealthStatus,
   DEFAULT_SELLER_REGION_ID,
   extractWhatsAppGatewayOriginPattern,
@@ -356,17 +358,6 @@ function extractPipelineSecrets(config: ExtensionConfig): PipelineSecretContext 
   };
 }
 
-function addLiteralSecretToken(
-  tokens: Set<string>,
-  value: string | undefined,
-  minLength: number,
-): void {
-  if (!value || value.length < minLength || value.trim().length === 0) {
-    return;
-  }
-  tokens.add(value);
-}
-
 function addGatewayUrlSecretTokens(tokens: Set<string>, rawUrl: string | undefined): void {
   const trimmed = rawUrl?.trim() ?? "";
   if (trimmed.length < 4) {
@@ -394,7 +385,6 @@ function addGatewayUrlSecretTokens(tokens: Set<string>, rawUrl: string | undefin
         addLiteralSecretToken(tokens, parsed.hostname, 4);
       }
     } catch {
-      // Ignore unparseable URL forms.
     }
   }
 
@@ -403,15 +393,6 @@ function addGatewayUrlSecretTokens(tokens: Set<string>, rawUrl: string | undefin
     addLiteralSecretToken(tokens, originPattern, 4);
     addLiteralSecretToken(tokens, originPattern.slice(0, -2), 4);
   }
-}
-
-function encodeUtf8Base64(value: string): string {
-  const bytes = new TextEncoder().encode(value);
-  let binary = "";
-  for (const byte of bytes) {
-    binary += String.fromCharCode(byte);
-  }
-  return btoa(binary);
 }
 
 function redactPipelineSecrets(
@@ -424,26 +405,17 @@ function redactPipelineSecrets(
 
   const tokens = new Set<string>();
   addLiteralSecretToken(tokens, secrets?.telegramBotToken?.trim(), 4);
+  collectWhatsAppSecretTokens(
+    secrets
+      ? {
+          username: secrets.whatsappUsername,
+          password: secrets.whatsappPassword,
+        }
+      : undefined,
+    tokens,
+  );
 
-  const username = secrets?.whatsappUsername ?? "";
-  const password = secrets?.whatsappPassword ?? "";
-  if (username.length > 0 && password.length > 0) {
-    const rawPair = `${username}:${password}`;
-    addLiteralSecretToken(tokens, rawPair, 1);
-    addLiteralSecretToken(
-      tokens,
-      `${encodeURIComponent(username)}:${encodeURIComponent(password)}`,
-      1,
-    );
-    addLiteralSecretToken(tokens, encodeUtf8Base64(rawPair), 4);
-  }
-
-  if (password.trim().length >= 4) {
-    addLiteralSecretToken(tokens, password, 4);
-    addLiteralSecretToken(tokens, encodeURIComponent(password), 4);
-  }
-
-  const trimmedUsername = username.trim();
+  const trimmedUsername = (secrets?.whatsappUsername ?? "").trim();
   if (trimmedUsername.length >= 4) {
     addLiteralSecretToken(tokens, trimmedUsername, 4);
     addLiteralSecretToken(tokens, encodeURIComponent(trimmedUsername), 4);
@@ -540,11 +512,13 @@ export function createEventPipeline(
         await appendDiagnosticLog(
           storage,
           entry,
-          secrets?.telegramBotToken,
           secrets
             ? {
-                username: secrets.whatsappUsername,
-                password: secrets.whatsappPassword,
+                botToken: secrets.telegramBotToken,
+                whatsappSecrets: {
+                  username: secrets.whatsappUsername,
+                  password: secrets.whatsappPassword,
+                },
               }
             : undefined,
         );

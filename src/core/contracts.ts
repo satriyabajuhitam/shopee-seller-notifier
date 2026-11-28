@@ -399,6 +399,26 @@ export const ExtensionConfigSchema = z
 
 export type ExtensionConfig = z.infer<typeof ExtensionConfigSchema>;
 
+export function hasValidWhatsAppSettings(config: ExtensionConfig): boolean {
+  if (normalizeWhatsAppGatewayUrl(config.whatsappGatewayUrl) === null) {
+    return false;
+  }
+  if (!isValidWhatsAppTargetPhone(config.whatsappTargetPhone)) {
+    return false;
+  }
+
+  const hasUsername = config.whatsappUsername.trim().length > 0;
+  const hasPassword = config.whatsappPassword.trim().length > 0;
+  const hasBlankOnlyAuthField =
+    (config.whatsappUsername.length > 0 && !hasUsername) ||
+    (config.whatsappPassword.length > 0 && !hasPassword);
+  if (hasBlankOnlyAuthField || hasUsername !== hasPassword) {
+    return false;
+  }
+
+  return true;
+}
+
 export const DEFAULT_EXTENSION_CONFIG: ExtensionConfig = {
   monitoringEnabled: true,
   instantOrderEnabled: true,
@@ -727,13 +747,55 @@ export interface WhatsAppSecretRedactionInput {
   password?: string;
 }
 
-function encodeUtf8Base64(value: string): string {
+export interface RedactionSecrets {
+  botToken?: string;
+  whatsappSecrets?: WhatsAppSecretRedactionInput;
+}
+
+export function encodeUtf8Base64(value: string): string {
   const bytes = new TextEncoder().encode(value);
   let binary = "";
   for (const byte of bytes) {
     binary += String.fromCharCode(byte);
   }
   return btoa(binary);
+}
+
+export function addLiteralSecretToken(
+  tokens: Set<string>,
+  value: string | undefined,
+  minLength: number,
+): void {
+  if (!value || value.length < minLength || value.trim().length === 0) {
+    return;
+  }
+  tokens.add(value);
+}
+
+export function collectWhatsAppSecretTokens(
+  secrets?: WhatsAppSecretRedactionInput,
+  tokens: Set<string> = new Set<string>(),
+): Set<string> {
+  const username = secrets?.username ?? "";
+  const password = secrets?.password ?? "";
+
+  if (username.length > 0 && password.length > 0) {
+    const rawPair = `${username}:${password}`;
+    addLiteralSecretToken(tokens, rawPair, 1);
+    addLiteralSecretToken(
+      tokens,
+      `${encodeURIComponent(username)}:${encodeURIComponent(password)}`,
+      1,
+    );
+    addLiteralSecretToken(tokens, encodeUtf8Base64(rawPair), 4);
+  }
+
+  if (password.trim().length >= 4) {
+    addLiteralSecretToken(tokens, password, 4);
+    addLiteralSecretToken(tokens, encodeURIComponent(password), 4);
+  }
+
+  return tokens;
 }
 
 export function redactWhatsAppSecrets(
@@ -748,32 +810,12 @@ export function redactWhatsAppSecrets(
     "$1[REDACTED]",
   );
 
-  // Redact embedded URL credentials (scheme://user:pass@host)
   sanitized = sanitized.replace(/([a-z][a-z0-9+.-]*:\/\/)([^\s/?#]+@)/gi, "$1[REDACTED]@");
 
-  const username = secrets?.username ?? "";
-  const password = secrets?.password ?? "";
-
-  if (username.length > 0 && password.length > 0) {
-    const rawPair = `${username}:${password}`;
-    const encodedPair = `${encodeURIComponent(username)}:${encodeURIComponent(password)}`;
-    const base64Pair = encodeUtf8Base64(rawPair);
-
-    if (base64Pair.length >= 4) {
-      sanitized = sanitized.split(base64Pair).join("[REDACTED]");
-    }
-    sanitized = sanitized.split(rawPair).join("[REDACTED]");
-    if (encodedPair !== rawPair) {
-      sanitized = sanitized.split(encodedPair).join("[REDACTED]");
-    }
-  }
-
-  if (password.trim().length >= 4) {
-    sanitized = sanitized.split(password).join("[REDACTED]");
-    const encodedPassword = encodeURIComponent(password);
-    if (encodedPassword !== password && encodedPassword.length >= 4) {
-      sanitized = sanitized.split(encodedPassword).join("[REDACTED]");
-    }
+  const tokens = collectWhatsAppSecretTokens(secrets);
+  const orderedTokens = Array.from(tokens).sort((left, right) => right.length - left.length);
+  for (const token of orderedTokens) {
+    sanitized = sanitized.split(token).join("[REDACTED]");
   }
 
   return sanitized;

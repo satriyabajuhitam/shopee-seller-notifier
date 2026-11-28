@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  encodeUtf8Base64,
   normalizeWhatsAppGatewayUrl,
   redactWhatsAppSecrets,
   type WhatsAppSecretRedactionInput,
@@ -120,15 +121,6 @@ export type SendWhatsAppMessageResult =
       redactedUrl: string;
       classification: WhatsAppFailureClassification;
     };
-
-function encodeUtf8Base64(value: string): string {
-  const bytes = new TextEncoder().encode(value);
-  let binary = "";
-  for (const byte of bytes) {
-    binary += String.fromCharCode(byte);
-  }
-  return btoa(binary);
-}
 
 export function normalizeWhatsAppGatewayEndpoint(rawUrl: string): string | null {
   const normalizedBaseUrl = normalizeWhatsAppGatewayUrl(rawUrl);
