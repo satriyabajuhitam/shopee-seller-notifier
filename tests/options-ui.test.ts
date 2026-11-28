@@ -8,6 +8,7 @@ import {
   PREVIEW_AUDIO_MESSAGE_TYPE,
   RECONCILE_PERMISSIONS_MESSAGE_TYPE,
   TEST_TELEGRAM_MESSAGE_TYPE,
+  TEST_WHATSAPP_MESSAGE_TYPE,
 } from "../src/background/service-worker.js";
 import { loadValidatedConfig } from "../src/core/config.js";
 import {
@@ -20,6 +21,7 @@ import {
 } from "../src/core/contracts.js";
 import {
   initOptionsController,
+  sanitizeDiagnosticText,
   type OptionsButtonElement,
   type OptionsDocument,
   type OptionsDomElement,
@@ -889,6 +891,14 @@ describe("Frameworkless Options Configuration Page & Redacted Diagnostic Log", (
       "telegram-chat-id",
       "test-telegram-btn",
       "test-telegram-feedback",
+      "whatsapp-enabled",
+      "whatsapp-gateway-url",
+      "whatsapp-username",
+      "whatsapp-password",
+      "toggle-whatsapp-password-visibility",
+      "whatsapp-target-phone",
+      "test-whatsapp-btn",
+      "test-whatsapp-feedback",
       "monitoring-enabled",
       "instant-order-enabled",
       "same-day-enabled",
@@ -1350,6 +1360,559 @@ describe("Frameworkless Options Configuration Page & Redacted Diagnostic Log", (
     expect(switchEl.checked).toBe(false);
     expect(hintEl.getAttribute("data-schedule-active")).toBe("false");
     expect(sameDayWindowFields.getAttribute("data-schedule-active")).toBe("false");
+
+    controller.dispose();
+  });
+
+  it("[UI-02][UI-05] renders WhatsApp Group controls, masks/reveals password, skips permission when disabled, requests origin permission before storage write when enabled, and runs Test WhatsApp", async () => {
+    const { root, document } = createFakeOptionsDocument();
+    const { store, storageLocal } = createFakeStorage({
+      [STORAGE_KEYS.config]: { ...DEFAULT_EXTENSION_CONFIG },
+    });
+
+    const timeline: string[] = [];
+    const trackedStorageLocal: ChromeStorageLocalArea = {
+      get: (keys) => storageLocal.get(keys),
+      async set(items) {
+        timeline.push("storage.set");
+        return storageLocal.set(items);
+      },
+      remove: (keys) => storageLocal.remove(keys),
+    };
+
+    const { permissions, scripting, requestCalls } = createFakePermissions({
+      onRequest: async (origins) => {
+        timeline.push(`permissions.request:${origins.join(",")}`);
+        return true;
+      },
+    });
+
+    const runtimeMessages: unknown[] = [];
+    const runtime: OptionsRuntimeApi = {
+      async sendMessage(message: unknown): Promise<unknown> {
+        runtimeMessages.push(message);
+        if (
+          typeof message === "object" &&
+          message !== null &&
+          "type" in message &&
+          message.type === TEST_WHATSAPP_MESSAGE_TYPE
+        ) {
+          return { ok: true, result: { outcome: "sent", messageId: "wa-msg-1" } };
+        }
+        return { ok: true };
+      },
+    };
+
+    const controller = await initOptionsController({
+      document,
+      root,
+      storageLocal: trackedStorageLocal,
+      permissions,
+      scripting,
+      runtime,
+      nowMs: () => BASE_NOW_MS,
+    });
+
+    const whatsappEnabledToggle = requireElement(root, "whatsapp-enabled");
+    const gatewayUrlInput = requireElement(root, "whatsapp-gateway-url");
+    const usernameInput = requireElement(root, "whatsapp-username");
+    const passwordInput = requireElement(root, "whatsapp-password");
+    const passwordRevealBtn = requireElement(root, "toggle-whatsapp-password-visibility");
+    const targetPhoneInput = requireElement(root, "whatsapp-target-phone");
+    const testWhatsAppBtn = requireElement(root, "test-whatsapp-btn");
+    const testWhatsAppFeedback = requireElement(root, "test-whatsapp-feedback");
+
+    expect(passwordInput.type).toBe("password");
+    passwordRevealBtn.click();
+    expect(passwordInput.type).toBe("text");
+    expect(passwordRevealBtn.getAttribute("aria-pressed")).toBe("true");
+    passwordRevealBtn.click();
+    expect(passwordInput.type).toBe("password");
+    expect(passwordRevealBtn.getAttribute("aria-pressed")).toBe("false");
+
+    // Zero chat-monitoring controls in WhatsApp section
+    expect(root.textContent ?? "").not.toMatch(/incoming chat|chat cooldown|active-tab override/i);
+
+    // Saving with whatsappEnabled: false skips Chrome host permission prompt
+    gatewayUrlInput.setInputValue("https://gateway.example.com");
+    usernameInput.setInputValue("admin");
+    passwordInput.setInputValue("secret-pass-123");
+    targetPhoneInput.setInputValue("120363000000000000@g.us");
+    requireElement(root, "options-form").submit();
+    await flushMicrotasks();
+
+    expect(requestCalls).toEqual([]);
+    expect(timeline).toEqual(["storage.set"]);
+    expect(requireElement(root, "save-feedback").getAttribute("data-status")).toBe("pass");
+
+    // Enabling WhatsApp Group requests host permission synchronously BEFORE storage write
+    timeline.length = 0;
+    whatsappEnabledToggle.toggle(true);
+    gatewayUrlInput.setInputValue("https://gateway.example.com/send/message/");
+    requireElement(root, "options-form").submit();
+    await flushMicrotasks();
+
+    expect(requestCalls).toEqual([["https://gateway.example.com/*"]]);
+    expect(timeline).toEqual([
+      "permissions.request:https://gateway.example.com/*",
+      "storage.set",
+    ]);
+    expect(requireElement(root, "save-feedback").getAttribute("data-status")).toBe("pass");
+
+    const persisted = await loadValidatedConfig(
+      createChromeLocalStorageAdapter(storageLocal),
+    );
+    expect(persisted.whatsappEnabled).toBe(true);
+    expect(persisted.whatsappGatewayUrl).toBe("https://gateway.example.com");
+    expect(persisted.whatsappUsername).toBe("admin");
+    expect(persisted.whatsappPassword).toBe("secret-pass-123");
+    expect(persisted.whatsappTargetPhone).toBe("120363000000000000@g.us");
+    expect(store.get(STORAGE_KEYS.config)).toEqual(persisted);
+
+    // Test WhatsApp triggers permission check + ssn:test-whatsapp with inline pass feedback
+    testWhatsAppBtn.click();
+    await flushMicrotasks();
+
+    expect(requestCalls).toEqual([
+      ["https://gateway.example.com/*"],
+      ["https://gateway.example.com/*"],
+    ]);
+    expect(runtimeMessages).toContainEqual({ type: TEST_WHATSAPP_MESSAGE_TYPE });
+    expect(testWhatsAppFeedback.hidden).toBe(false);
+    expect(testWhatsAppFeedback.getAttribute("data-status")).toBe("pass");
+
+    controller.dispose();
+  });
+
+  it("[UI-03][UI-05] redacts WhatsApp passwords, username:password, base64 credentials, Authorization Basic headers, and embedded URL credentials in diagnostic logs and Test WhatsApp failures", async () => {
+    const waUser = "admin";
+    const waPass = "secret-pass-123";
+    const rawPair = `${waUser}:${waPass}`;
+    const b64Pair = Buffer.from(rawPair, "utf8").toString("base64");
+
+    const directSanitized = sanitizeDiagnosticText(
+      `WhatsApp Gateway HTTP 401 at https://${waUser}:${waPass}@gateway.example.com/send/message | Authorization: Basic ${b64Pair} | pair=${rawPair} | pass=${waPass}`,
+      VALID_BOT_TOKEN,
+      { username: waUser, password: waPass },
+    );
+    expect(directSanitized).toContain("WhatsApp Gateway HTTP 401");
+    expect(directSanitized).not.toContain(waPass);
+    expect(directSanitized).not.toContain(rawPair);
+    expect(directSanitized).not.toContain(b64Pair);
+    expect(directSanitized).toContain("[REDACTED]");
+
+    const { root, document } = createFakeOptionsDocument();
+    const entries: DiagnosticLogEntry[] = Array.from({ length: 25 }, (_, index) => {
+      const seq = index + 1;
+      let message = `WhatsApp check #${seq}`;
+      if (seq === 22) {
+        message = `WhatsApp Gateway authorization failed (HTTP 401): header Authorization: Basic ${b64Pair}`;
+      } else if (seq === 23) {
+        message = `Telegram 401 https://api.telegram.org/bot${VALID_BOT_TOKEN}/sendMessage for buyer: Siti | Telp: +6281234567890`;
+      } else if (seq === 24) {
+        message = `Failed POST https://${waUser}:${waPass}@gateway.example.com/send/message with ${rawPair}`;
+      } else if (seq === 25) {
+        message = `WhatsApp Gateway rejected password ${waPass} (Basic ${b64Pair})`;
+      }
+      return {
+        id: `wa-diag-${seq}`,
+        timestampMs: BASE_NOW_MS + seq * 1_000,
+        level: seq >= 22 ? "error" : "info",
+        category: seq === 23 ? "telegram" : "whatsapp",
+        message,
+      };
+    });
+
+    const { storageLocal } = createFakeStorage({
+      [STORAGE_KEYS.config]: {
+        ...DEFAULT_EXTENSION_CONFIG,
+        telegramEnabled: true,
+        telegramBotToken: VALID_BOT_TOKEN,
+        telegramChatId: VALID_CHAT_ID,
+        whatsappEnabled: true,
+        whatsappGatewayUrl: "https://gateway.example.com",
+        whatsappUsername: waUser,
+        whatsappPassword: waPass,
+        whatsappTargetPhone: "120363000000000000@g.us",
+      },
+      [STORAGE_KEYS.diagnosticLog]: entries,
+    });
+    const { permissions, scripting } = createFakePermissions({
+      grantedOrigins: ["https://gateway.example.com/*"],
+    });
+    const runtime: OptionsRuntimeApi = {
+      sendMessage: vi.fn(async () => ({
+        ok: false,
+        result: {
+          outcome: "failed-permanent",
+          diagnosticMessage: `WhatsApp Gateway authorization failed (HTTP 401): Authorization: Basic ${b64Pair} with ${waPass}`,
+        },
+      })),
+    };
+
+    const controller = await initOptionsController({
+      document,
+      root,
+      storageLocal,
+      permissions,
+      scripting,
+      runtime,
+      nowMs: () => BASE_NOW_MS,
+    });
+
+    const logList = requireElement(root, "diagnostic-log-list");
+    const renderedEntries = logList.findAllByClass("diagnostic-entry");
+    expect(renderedEntries).toHaveLength(DIAGNOSTIC_LOG_MAX_ENTRIES);
+    expect(renderedEntries[0]?.getAttribute("data-entry-id")).toBe("wa-diag-25");
+    expect(renderedEntries[renderedEntries.length - 1]?.getAttribute("data-entry-id")).toBe(
+      "wa-diag-6",
+    );
+
+    const logText = logList.textContent ?? "";
+    expect(logText).toContain("WhatsApp Gateway authorization failed (HTTP 401)");
+    expect(logText).not.toContain(waPass);
+    expect(logText).not.toContain(rawPair);
+    expect(logText).not.toContain(b64Pair);
+    expect(logText).not.toContain(VALID_BOT_TOKEN);
+    expect(logText).not.toContain("+6281234567890");
+    expect(logText).toContain("[REDACTED]");
+
+    // Failed Test WhatsApp surfaces secret-redacted inline failure feedback
+    requireElement(root, "test-whatsapp-btn").click();
+    await flushMicrotasks();
+
+    const testFeedback = requireElement(root, "test-whatsapp-feedback");
+    expect(testFeedback.getAttribute("data-status")).toBe("fail");
+    expect(testFeedback.textContent ?? "").toContain("WhatsApp Gateway authorization failed (HTTP 401)");
+    expect(testFeedback.textContent ?? "").not.toContain(waPass);
+    expect(testFeedback.textContent ?? "").not.toContain(b64Pair);
+    expect(testFeedback.textContent ?? "").toContain("[REDACTED]");
+
+    controller.dispose();
+  });
+
+  it("[ERR-UI-02] blocks non-HTTPS remote URLs, half-filled Basic Auth, malformed target phone, and empty Test WhatsApp fields with zero permission or runtime requests", async () => {
+    const { root, document } = createFakeOptionsDocument();
+    const initialConfig: ExtensionConfig = { ...DEFAULT_EXTENSION_CONFIG };
+    const { store, setCalls, storageLocal } = createFakeStorage({
+      [STORAGE_KEYS.config]: initialConfig,
+    });
+    const { permissions, scripting, requestCalls } = createFakePermissions();
+    const sendMessageSpy = vi.fn(async () => ({ ok: true }));
+
+    const controller = await initOptionsController({
+      document,
+      root,
+      storageLocal,
+      permissions,
+      scripting,
+      runtime: { sendMessage: sendMessageSpy },
+      nowMs: () => BASE_NOW_MS,
+    });
+
+    // 1. Clicking Test WhatsApp with empty Gateway URL and Target phone blocks cleanly
+    requireElement(root, "test-whatsapp-btn").click();
+    await flushMicrotasks();
+
+    expect(requireElement(root, "whatsapp-gateway-url").getAttribute("aria-invalid")).toBe("true");
+    expect(requireElement(root, "whatsapp-gateway-url-error").hidden).toBe(false);
+    expect(requireElement(root, "whatsapp-target-phone").getAttribute("aria-invalid")).toBe("true");
+    expect(requireElement(root, "whatsapp-target-phone-error").hidden).toBe(false);
+    expect(requireElement(root, "test-whatsapp-feedback").getAttribute("data-status")).toBe("fail");
+    expect(requestCalls).toHaveLength(0);
+    expect(sendMessageSpy).not.toHaveBeenCalled();
+
+    // 2. Non-HTTPS remote URLs, half-filled Basic Auth, and malformed phone block Save
+    for (const invalidUrl of ["http://gateway.example.com", "http://localhost.evil.com"]) {
+      requireElement(root, "whatsapp-enabled").toggle(true);
+      requireElement(root, "whatsapp-gateway-url").setInputValue(invalidUrl);
+      requireElement(root, "whatsapp-username").setInputValue("admin");
+      requireElement(root, "whatsapp-password").setInputValue("");
+      requireElement(root, "whatsapp-target-phone").setInputValue("invalid group");
+
+      requireElement(root, "options-form").submit();
+      await flushMicrotasks();
+
+      expect(requireElement(root, "whatsapp-gateway-url").getAttribute("aria-invalid")).toBe("true");
+      expect(requireElement(root, "whatsapp-gateway-url-error").hidden).toBe(false);
+      expect(requireElement(root, "whatsapp-password").getAttribute("aria-invalid")).toBe("true");
+      expect(requireElement(root, "whatsapp-password-error").hidden).toBe(false);
+      expect(requireElement(root, "whatsapp-target-phone").getAttribute("aria-invalid")).toBe("true");
+      expect(requireElement(root, "whatsapp-target-phone-error").hidden).toBe(false);
+      expect(requireElement(root, "save-feedback").getAttribute("data-status")).toBe("fail");
+    }
+
+    // 3. Invalid inputs also block Test WhatsApp without requesting permission or sending message
+    requireElement(root, "test-whatsapp-btn").click();
+    await flushMicrotasks();
+
+    expect(requestCalls).toHaveLength(0);
+    expect(sendMessageSpy).not.toHaveBeenCalled();
+    expect(setCalls).toHaveLength(0);
+    expect(store.get(STORAGE_KEYS.config)).toEqual(initialConfig);
+
+    controller.dispose();
+  });
+
+  it("[EDGE-UI-02] gates concurrent Save / Test WhatsApp calls while permission or test dispatch is in flight and aborts without persisting on denial", async () => {
+    const createDeferred = <T,>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+
+    const { root, document } = createFakeOptionsDocument();
+    const initialConfig: ExtensionConfig = { ...DEFAULT_EXTENSION_CONFIG };
+    const { store, setCalls, storageLocal } = createFakeStorage({
+      [STORAGE_KEYS.config]: initialConfig,
+    });
+
+    const firstPermission = createDeferred<boolean>();
+    const secondPermission = createDeferred<boolean>();
+    let permissionCallCount = 0;
+    const { permissions, scripting, requestCalls } = createFakePermissions({
+      onRequest: () => {
+        permissionCallCount += 1;
+        if (permissionCallCount === 1) {
+          return firstPermission.promise;
+        }
+        if (permissionCallCount === 2) {
+          return secondPermission.promise;
+        }
+        return true;
+      },
+    });
+
+    const testDispatch = createDeferred<unknown>();
+    const sendMessageSpy = vi.fn(() => testDispatch.promise);
+
+    const controller = await initOptionsController({
+      document,
+      root,
+      storageLocal,
+      permissions,
+      scripting,
+      runtime: { sendMessage: sendMessageSpy },
+      nowMs: () => BASE_NOW_MS,
+    });
+
+    requireElement(root, "whatsapp-enabled").toggle(true);
+    requireElement(root, "whatsapp-gateway-url").setInputValue("https://gateway.example.com");
+    requireElement(root, "whatsapp-target-phone").setInputValue("120363000000000000@g.us");
+
+    // Trigger Save while permission prompt stays in flight
+    requireElement(root, "options-form").submit();
+    // Concurrent Save and Test WhatsApp clicks while prompt is in flight must be gated
+    requireElement(root, "options-form").submit();
+    requireElement(root, "test-whatsapp-btn").click();
+
+    expect(requestCalls).toEqual([["https://gateway.example.com/*"]]);
+    expect(sendMessageSpy).not.toHaveBeenCalled();
+
+    // Deny the host permission prompt -> does not persist enabled state and shows inline guidance
+    firstPermission.resolve(false);
+    await flushMicrotasks();
+
+    expect(setCalls).toHaveLength(0);
+    expect(store.get(STORAGE_KEYS.config)).toEqual(initialConfig);
+    expect(controller.getCurrentConfig().whatsappEnabled).toBe(false);
+    const saveFeedback = requireElement(root, "save-feedback");
+    expect(saveFeedback.hidden).toBe(false);
+    expect(saveFeedback.getAttribute("data-status")).toBe("fail");
+    expect(saveFeedback.textContent ?? "").toMatch(/permission|denied/i);
+
+    // Denying host permission on Test WhatsApp aborts before storage write and before ssn:test-whatsapp
+    requireElement(root, "test-whatsapp-btn").click();
+    requireElement(root, "test-whatsapp-btn").click();
+    requireElement(root, "options-form").submit();
+    expect(requestCalls).toEqual([
+      ["https://gateway.example.com/*"],
+      ["https://gateway.example.com/*"],
+    ]);
+
+    secondPermission.resolve(false);
+    await flushMicrotasks();
+
+    expect(setCalls).toHaveLength(0);
+    expect(sendMessageSpy).not.toHaveBeenCalled();
+    const deniedTestFeedback = requireElement(root, "test-whatsapp-feedback");
+    expect(deniedTestFeedback.hidden).toBe(false);
+    expect(deniedTestFeedback.getAttribute("data-status")).toBe("fail");
+    expect(deniedTestFeedback.textContent ?? "").toMatch(/permission|denied/i);
+
+    // Next, Test WhatsApp with granted permission gates concurrent Test WhatsApp and Save clicks while dispatch is in flight
+    requireElement(root, "test-whatsapp-btn").click();
+    await flushMicrotasks();
+    // Now permission resolved true and ssn:test-whatsapp is in flight
+    requireElement(root, "test-whatsapp-btn").click();
+    requireElement(root, "options-form").submit();
+
+    expect(requestCalls).toEqual([
+      ["https://gateway.example.com/*"],
+      ["https://gateway.example.com/*"],
+      ["https://gateway.example.com/*"],
+    ]);
+    expect(sendMessageSpy).toHaveBeenCalledTimes(1);
+    expect(sendMessageSpy).toHaveBeenCalledWith({ type: TEST_WHATSAPP_MESSAGE_TYPE });
+
+    testDispatch.resolve({ ok: true, result: { outcome: "sent" } });
+    await flushMicrotasks();
+
+    expect(requireElement(root, "test-whatsapp-feedback").getAttribute("data-status")).toBe("pass");
+    expect(requireElement(root, "save-settings-btn").disabled).toBe(false);
+    expect(requireElement(root, "test-whatsapp-btn").disabled).toBe(false);
+
+    controller.dispose();
+  });
+
+  it("[UI-03][UI-05] stress-tests sanitizeDiagnosticText across special-character passwords, varied Authorization headers, embedded URL credentials, Telegram tokens, and buyer PII without over-redacting summaries", () => {
+    const specialPass = "p@$$w0rd!#%^&*()+=/[]?";
+    const specialUser = "ops+wa";
+    const specialPair = `${specialUser}:${specialPass}`;
+    const specialB64 = Buffer.from(specialPair, "utf8").toString("base64");
+
+    const utf8Pass = "rahasia🔐123";
+    const utf8Pair = `admin:${utf8Pass}`;
+    const utf8B64 = Buffer.from(utf8Pair, "utf8").toString("base64");
+
+    const sanitizedSpecial = sanitizeDiagnosticText(
+      `WhatsApp Gateway HTTP 502 (Retry scheduled in 5s): POST https://${specialUser}:${specialPass}@gateway.example.com/send/message | pair=${specialPair} | b64=${specialB64} | pass=${specialPass} | bot=${VALID_BOT_TOKEN} | buyer: Budi | Telp: +6281234567890 | budi@example.com`,
+      VALID_BOT_TOKEN,
+      { username: specialUser, password: specialPass },
+    );
+
+    expect(sanitizedSpecial).toContain("WhatsApp Gateway HTTP 502 (Retry scheduled in 5s)");
+    expect(sanitizedSpecial).not.toContain(specialPass);
+    expect(sanitizedSpecial).not.toContain(specialPair);
+    expect(sanitizedSpecial).not.toContain(specialB64);
+    expect(sanitizedSpecial).not.toContain(VALID_BOT_TOKEN);
+    expect(sanitizedSpecial).not.toContain("Budi");
+    expect(sanitizedSpecial).not.toContain("+6281234567890");
+    expect(sanitizedSpecial).not.toContain("budi@example.com");
+    expect(sanitizedSpecial).toContain("[REDACTED]");
+
+    const sanitizedUtf8 = sanitizeDiagnosticText(
+      `WhatsApp Gateway HTTP 401: ${utf8Pair} (${utf8B64})`,
+      undefined,
+      { username: "admin", password: utf8Pass },
+    );
+    expect(sanitizedUtf8).toContain("WhatsApp Gateway HTTP 401");
+    expect(sanitizedUtf8).not.toContain(utf8Pass);
+    expect(sanitizedUtf8).not.toContain(utf8B64);
+
+    // Varied Authorization header casing/whitespace and embedded URL creds redacted even without whatsappSecrets
+    const headerVariants = sanitizeDiagnosticText(
+      `authorization:   basic   dXNlcjpwYXNz | AUTHORIZATION:\tBASIC\tYWRtaW46c2VjcmV0 | "Authorization": "Basic Zm9vOmJhcg==" | url=https://user:p@ss!@gateway.example.com/send/message | local=http://admin:secret@localhost:3000/send/message`,
+    );
+    expect(headerVariants).not.toContain("dXNlcjpwYXNz");
+    expect(headerVariants).not.toContain("YWRtaW46c2VjcmV0");
+    expect(headerVariants).not.toContain("Zm9vOmJhcg==");
+    expect(headerVariants).not.toContain("p@ss!");
+    expect(headerVariants).not.toContain("admin:secret");
+    expect(headerVariants).toContain("https://[REDACTED]@gateway.example.com/send/message");
+    expect(headerVariants).toContain("http://[REDACTED]@localhost:3000/send/message");
+  });
+
+  it("[ERR-UI-02][EDGE-UI-02] blocks password-only Auth, blank-space Auth, and embedded URL credentials; allows localhost HTTP; recovers from synchronous permission throws and preserves disabled Test WhatsApp", async () => {
+    const { root, document } = createFakeOptionsDocument();
+    const initialConfig: ExtensionConfig = { ...DEFAULT_EXTENSION_CONFIG };
+    const { store, setCalls, storageLocal } = createFakeStorage({
+      [STORAGE_KEYS.config]: initialConfig,
+    });
+
+    let shouldThrowSyncPermission = false;
+    const { permissions, scripting, requestCalls } = createFakePermissions({
+      onRequest: async () => true,
+    });
+    const throwingPermissions: ChromePermissionsApi = {
+      ...permissions,
+      request(req) {
+        if (shouldThrowSyncPermission) {
+          throw new Error("Sync permission error containing unsaved-pass-999");
+        }
+        return permissions.request(req);
+      },
+    };
+    const sendMessageSpy = vi.fn(async () => ({
+      ok: true,
+      result: { outcome: "sent", messageId: "wa-local-1" },
+    }));
+
+    const controller = await initOptionsController({
+      document,
+      root,
+      storageLocal,
+      permissions: throwingPermissions,
+      scripting,
+      runtime: { sendMessage: sendMessageSpy },
+      nowMs: () => BASE_NOW_MS,
+    });
+
+    // 1. Password without username and embedded URL credentials block Save & Test WhatsApp
+    requireElement(root, "whatsapp-enabled").toggle(true);
+    requireElement(root, "whatsapp-gateway-url").setInputValue(
+      "https://admin:secret@gateway.example.com",
+    );
+    requireElement(root, "whatsapp-username").setInputValue("");
+    requireElement(root, "whatsapp-password").setInputValue("secret-pass-123");
+    requireElement(root, "whatsapp-target-phone").setInputValue("628123456789");
+    requireElement(root, "options-form").submit();
+    await flushMicrotasks();
+
+    expect(requireElement(root, "whatsapp-gateway-url").getAttribute("aria-invalid")).toBe("true");
+    expect(requireElement(root, "whatsapp-username").getAttribute("aria-invalid")).toBe("true");
+    expect(requestCalls).toHaveLength(0);
+    expect(setCalls).toHaveLength(0);
+
+    // Blank spaces in username/password also block Test WhatsApp
+    requireElement(root, "whatsapp-gateway-url").setInputValue("https://gateway.example.com");
+    requireElement(root, "whatsapp-username").setInputValue("   ");
+    requireElement(root, "whatsapp-password").setInputValue("   ");
+    requireElement(root, "test-whatsapp-btn").click();
+    await flushMicrotasks();
+
+    expect(requireElement(root, "whatsapp-username").getAttribute("aria-invalid")).toBe("true");
+    expect(requireElement(root, "whatsapp-password").getAttribute("aria-invalid")).toBe("true");
+    expect(requestCalls).toHaveLength(0);
+    expect(sendMessageSpy).not.toHaveBeenCalled();
+
+    // 2. Synchronous permission exception during Save unlocks buttons, redacts unsaved password, and does not persist
+    shouldThrowSyncPermission = true;
+    requireElement(root, "whatsapp-username").setInputValue("admin");
+    requireElement(root, "whatsapp-password").setInputValue("unsaved-pass-999");
+    requireElement(root, "options-form").submit();
+    await flushMicrotasks();
+
+    expect(requireElement(root, "save-settings-btn").disabled).toBe(false);
+    expect(requireElement(root, "test-whatsapp-btn").disabled).toBe(false);
+    const saveFeedback = requireElement(root, "save-feedback");
+    expect(saveFeedback.getAttribute("data-status")).toBe("fail");
+    expect(saveFeedback.textContent ?? "").not.toContain("unsaved-pass-999");
+    expect(saveFeedback.textContent ?? "").toContain("[REDACTED]");
+    expect(setCalls).toHaveLength(0);
+    expect(store.get(STORAGE_KEYS.config)).toEqual(initialConfig);
+
+    // 3. Test WhatsApp with localhost HTTP while whatsappEnabled is false keeps whatsappEnabled false
+    shouldThrowSyncPermission = false;
+    requireElement(root, "whatsapp-enabled").toggle(false);
+    requireElement(root, "whatsapp-gateway-url").setInputValue(
+      "http://localhost:3000/send/message",
+    );
+    requireElement(root, "whatsapp-username").setInputValue("");
+    requireElement(root, "whatsapp-password").setInputValue("");
+    requireElement(root, "test-whatsapp-btn").click();
+    await flushMicrotasks();
+
+    expect(requestCalls).toEqual([["http://localhost/*"]]);
+    expect(sendMessageSpy).toHaveBeenCalledWith({ type: TEST_WHATSAPP_MESSAGE_TYPE });
+    expect(requireElement(root, "test-whatsapp-feedback").getAttribute("data-status")).toBe("pass");
+    const savedAfterTest = await loadValidatedConfig(
+      createChromeLocalStorageAdapter(storageLocal),
+    );
+    expect(savedAfterTest.whatsappEnabled).toBe(false);
+    expect(savedAfterTest.whatsappGatewayUrl).toBe("http://localhost:3000");
 
     controller.dispose();
   });
