@@ -321,6 +321,10 @@ body {
   gap: 8px;
 }
 
+.test-buttons-row > :last-child:nth-child(odd) {
+  grid-column: 1 / -1;
+}
+
 .btn-secondary {
   background: var(--bg-card);
   color: var(--text-primary);
