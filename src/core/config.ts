@@ -8,9 +8,11 @@ import {
   ExtensionConfigShape,
   isPlainRecord,
   redactBotToken,
+  redactWhatsAppSecrets,
   STORAGE_KEYS,
   type DiagnosticLogEntry,
   type ExtensionConfig,
+  type WhatsAppSecretRedactionInput,
 } from "./contracts.js";
 
 export interface LoadConfigOptions {
@@ -251,6 +253,41 @@ export function parseConfigWithRecovery(
       defaults.telegramChatId,
       recoveredFields,
     ),
+    whatsappEnabled: recoverField(
+      raw,
+      "whatsappEnabled",
+      ExtensionConfigShape.whatsappEnabled,
+      defaults.whatsappEnabled,
+      recoveredFields,
+    ),
+    whatsappGatewayUrl: recoverField(
+      raw,
+      "whatsappGatewayUrl",
+      ExtensionConfigShape.whatsappGatewayUrl,
+      defaults.whatsappGatewayUrl,
+      recoveredFields,
+    ),
+    whatsappUsername: recoverField(
+      raw,
+      "whatsappUsername",
+      ExtensionConfigShape.whatsappUsername,
+      defaults.whatsappUsername,
+      recoveredFields,
+    ),
+    whatsappPassword: recoverField(
+      raw,
+      "whatsappPassword",
+      ExtensionConfigShape.whatsappPassword,
+      defaults.whatsappPassword,
+      recoveredFields,
+    ),
+    whatsappTargetPhone: recoverField(
+      raw,
+      "whatsappTargetPhone",
+      ExtensionConfigShape.whatsappTargetPhone,
+      defaults.whatsappTargetPhone,
+      recoveredFields,
+    ),
   };
 
   if (candidate.instantScheduleStartTime === candidate.instantScheduleEndTime) {
@@ -285,8 +322,55 @@ export function parseConfigWithRecovery(
     }
   }
 
+  if (candidate.whatsappUsername !== "" && candidate.whatsappUsername.trim() === "") {
+    candidate.whatsappUsername = defaults.whatsappUsername;
+    if (!recoveredFields.includes("whatsappUsername")) {
+      recoveredFields.push("whatsappUsername");
+    }
+  }
+
+  if (candidate.whatsappPassword !== "" && candidate.whatsappPassword.trim() === "") {
+    candidate.whatsappPassword = defaults.whatsappPassword;
+    if (!recoveredFields.includes("whatsappPassword")) {
+      recoveredFields.push("whatsappPassword");
+    }
+  }
+
+  if (
+    (candidate.whatsappUsername !== "" && candidate.whatsappPassword === "") ||
+    (candidate.whatsappUsername === "" && candidate.whatsappPassword !== "")
+  ) {
+    if (candidate.whatsappUsername !== "") {
+      candidate.whatsappUsername = defaults.whatsappUsername;
+      if (!recoveredFields.includes("whatsappUsername")) {
+        recoveredFields.push("whatsappUsername");
+      }
+    }
+    if (candidate.whatsappPassword !== "") {
+      candidate.whatsappPassword = defaults.whatsappPassword;
+      if (!recoveredFields.includes("whatsappPassword")) {
+        recoveredFields.push("whatsappPassword");
+      }
+    }
+  }
+
+  if (
+    candidate.whatsappEnabled &&
+    (candidate.whatsappGatewayUrl === "" || candidate.whatsappTargetPhone === "")
+  ) {
+    candidate.whatsappEnabled = false;
+    if (!recoveredFields.includes("whatsappEnabled")) {
+      recoveredFields.push("whatsappEnabled");
+    }
+  }
+
   const finalCheck = ExtensionConfigSchema.safeParse(candidate);
   const validatedConfig = finalCheck.success ? finalCheck.data : cloneDefaultConfig();
+
+  const rawWhatsAppSecrets: WhatsAppSecretRedactionInput = {
+    username: typeof raw.whatsappUsername === "string" ? raw.whatsappUsername : undefined,
+    password: typeof raw.whatsappPassword === "string" ? raw.whatsappPassword : undefined,
+  };
 
   const diagnosticEntry: DiagnosticLogEntry | null =
     recoveredFields.length > 0
@@ -295,8 +379,11 @@ export function parseConfigWithRecovery(
           timestampMs,
           level: "warn",
           category: "config",
-          message: redactBotToken(
-            `Recovered invalid configuration fields with safe defaults: ${recoveredFields.join(", ")}`,
+          message: redactWhatsAppSecrets(
+            redactBotToken(
+              `Recovered invalid configuration fields with safe defaults: ${recoveredFields.join(", ")}`,
+            ),
+            rawWhatsAppSecrets,
           ),
         }
       : null;
@@ -321,7 +408,7 @@ export async function loadDiagnosticLog(
     if (parsed.success) {
       entries.push({
         ...parsed.data,
-        message: redactBotToken(parsed.data.message),
+        message: redactWhatsAppSecrets(redactBotToken(parsed.data.message)),
       });
     }
   }
@@ -332,11 +419,15 @@ export async function appendDiagnosticLog(
   storage: LocalStorageAdapter,
   entry: DiagnosticLogEntry,
   botTokenToRedact?: string,
+  whatsappSecrets?: WhatsAppSecretRedactionInput,
 ): Promise<DiagnosticLogEntry[]> {
   const existing = await loadDiagnosticLog(storage);
   const sanitizedEntry: DiagnosticLogEntry = {
     ...entry,
-    message: redactBotToken(entry.message, botTokenToRedact),
+    message: redactWhatsAppSecrets(
+      redactBotToken(entry.message, botTokenToRedact),
+      whatsappSecrets,
+    ),
   };
   const updated = [...existing, sanitizedEntry].slice(-DIAGNOSTIC_LOG_MAX_ENTRIES);
   await storage.set(STORAGE_KEYS.diagnosticLog, updated);
@@ -435,6 +526,52 @@ export function validateConfigUpdate(
     errors.telegramChatId = "Telegram Chat ID is required when Telegram is configured or enabled";
   }
 
+  const whatsappEnabled = candidate.whatsappEnabled === true;
+  const whatsappGatewayUrl =
+    typeof candidate.whatsappGatewayUrl === "string" ? candidate.whatsappGatewayUrl : "";
+  const whatsappUsername =
+    typeof candidate.whatsappUsername === "string" ? candidate.whatsappUsername : "";
+  const whatsappPassword =
+    typeof candidate.whatsappPassword === "string" ? candidate.whatsappPassword : "";
+  const whatsappTargetPhone =
+    typeof candidate.whatsappTargetPhone === "string" ? candidate.whatsappTargetPhone : "";
+
+  if (
+    whatsappUsername !== "" &&
+    whatsappUsername.trim() === "" &&
+    !errors.whatsappUsername
+  ) {
+    errors.whatsappUsername = "WhatsApp Username must not be blank spaces";
+  }
+  if (
+    whatsappPassword !== "" &&
+    whatsappPassword.trim() === "" &&
+    !errors.whatsappPassword
+  ) {
+    errors.whatsappPassword = "WhatsApp Password must not be blank spaces";
+  }
+  if (
+    whatsappUsername.trim() !== "" &&
+    whatsappPassword.trim() === "" &&
+    !errors.whatsappPassword
+  ) {
+    errors.whatsappPassword = "WhatsApp Password is required when Username is provided";
+  }
+  if (
+    whatsappUsername.trim() === "" &&
+    whatsappPassword.trim() !== "" &&
+    !errors.whatsappUsername
+  ) {
+    errors.whatsappUsername = "WhatsApp Username is required when Password is provided";
+  }
+  if (whatsappEnabled && whatsappGatewayUrl === "" && !errors.whatsappGatewayUrl) {
+    errors.whatsappGatewayUrl = "WhatsApp Gateway URL is required when WhatsApp alerts are enabled";
+  }
+  if (whatsappEnabled && whatsappTargetPhone === "" && !errors.whatsappTargetPhone) {
+    errors.whatsappTargetPhone =
+      "WhatsApp target Group JID or phone number is required when WhatsApp alerts are enabled";
+  }
+
   if (Object.keys(errors).length > 0) {
     return { ok: false, errors };
   }
@@ -469,7 +606,17 @@ export async function updateValidatedConfig(
     const rawToken =
       isPlainRecord(patch) && typeof patch.telegramBotToken === "string"
         ? patch.telegramBotToken
-        : undefined;
+        : currentConfig.telegramBotToken;
+    const whatsappSecrets: WhatsAppSecretRedactionInput = {
+      username:
+        isPlainRecord(patch) && typeof patch.whatsappUsername === "string"
+          ? patch.whatsappUsername
+          : currentConfig.whatsappUsername,
+      password:
+        isPlainRecord(patch) && typeof patch.whatsappPassword === "string"
+          ? patch.whatsappPassword
+          : currentConfig.whatsappPassword,
+    };
     const failedFields = Object.keys(result.errors).join(", ");
     await appendDiagnosticLog(
       storage,
@@ -481,6 +628,7 @@ export async function updateValidatedConfig(
         message: `Rejected invalid configuration update for fields: ${failedFields}`,
       },
       rawToken,
+      whatsappSecrets,
     );
     return result;
   }

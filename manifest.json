@@ -22,7 +22,10 @@
     "https://seller.shopee.vn/*",
     "https://seller.shopee.ph/*",
     "https://seller.shopee.tw/*",
-    "https://seller.shopee.com.br/*"
+    "https://seller.shopee.com.br/*",
+    "https://*/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
   ],
   "background": {
     "service_worker": "background/service-worker.js",

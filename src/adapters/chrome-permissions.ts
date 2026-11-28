@@ -2,11 +2,14 @@ import type { LocalStorageAdapter } from "./chrome-storage.js";
 import { loadValidatedConfig, updateValidatedConfig } from "../core/config.js";
 import {
   DEFAULT_SELLER_REGION_ID,
+  extractWhatsAppGatewayOriginPattern,
   OPTIONAL_SELLER_REGION_IDS,
   SELLER_REGIONS,
   type ExtensionConfig,
   type SellerRegionId,
 } from "../core/contracts.js";
+
+export { extractWhatsAppGatewayOriginPattern };
 
 export interface ChromePermissionsApi {
   request(permissions: { origins: string[] }): Promise<boolean>;
@@ -250,6 +253,46 @@ export function createSellerRegionPermissionsAdapter(deps: {
         }
       }
       return result;
+    },
+  };
+}
+
+export interface WhatsAppGatewayPermissionResult {
+  granted: boolean;
+  originPattern: string | null;
+}
+
+export interface WhatsAppGatewayPermissionsAdapter {
+  extractWhatsAppGatewayOriginPattern(gatewayUrl: string): string | null;
+  requestWhatsAppGatewayOrigin(gatewayUrl: string): Promise<WhatsAppGatewayPermissionResult>;
+  hasWhatsAppGatewayOrigin(gatewayUrl: string): Promise<boolean>;
+}
+
+export function createWhatsAppGatewayPermissionsAdapter(deps: {
+  permissions?: ChromePermissionsApi;
+} = {}): WhatsAppGatewayPermissionsAdapter {
+  const permissionsApi = deps.permissions ?? createDefaultChromePermissionsApi();
+
+  return {
+    extractWhatsAppGatewayOriginPattern,
+
+    async requestWhatsAppGatewayOrigin(
+      gatewayUrl: string,
+    ): Promise<WhatsAppGatewayPermissionResult> {
+      const originPattern = extractWhatsAppGatewayOriginPattern(gatewayUrl);
+      if (originPattern === null) {
+        return { granted: false, originPattern: null };
+      }
+      const granted = await permissionsApi.request({ origins: [originPattern] });
+      return { granted, originPattern };
+    },
+
+    async hasWhatsAppGatewayOrigin(gatewayUrl: string): Promise<boolean> {
+      const originPattern = extractWhatsAppGatewayOriginPattern(gatewayUrl);
+      if (originPattern === null) {
+        return false;
+      }
+      return permissionsApi.contains({ origins: [originPattern] });
     },
   };
 }
