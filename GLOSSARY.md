@@ -1,6 +1,6 @@
 # Shopee Seller Notifier
 
-Monitors Shopee Seller Center activity and alerts sellers to urgent time-sensitive fulfillment orders across desktop, audio, and Telegram alert channels.
+Monitors Shopee Seller Center activity and alerts sellers to urgent time-sensitive fulfillment orders across desktop, audio, Telegram, and WhatsApp alert channels.
 
 ## Language
 
@@ -49,15 +49,19 @@ A one-time health alert emitted when the seller's Shopee Seller Center session b
 _Avoid_: Auth error, login popup, 401 error
 
 **Health Status**:
-The real-time operational summary shown to the seller, covering monitored tab availability, Shopee login session state, last check timestamp, and Telegram delivery status.
+The real-time operational summary shown to the seller, covering monitored tab availability, Shopee login session state, last check timestamp, Telegram delivery status, and WhatsApp delivery status.
 _Avoid_: Telemetry, metrics, heartbeat
 
 ### Alerting & Anti-Spam
 
 **Alert Channel**:
-A delivery destination used to notify the seller of a **Monitored Event**, specifically Desktop Notification, Audio Alert, or Telegram DM.
+A delivery destination used to notify the seller of a **Monitored Event**, specifically Desktop Notification, Audio Alert, Telegram DM, or WhatsApp Group.
 _Avoid_: Sink, output, transport
 
 **Alert Batch**:
-Multiple new qualified orders detected within a single update cycle and combined into one consolidated Telegram DM to reduce noise and avoid delivery throttling.
+Multiple new qualified orders detected within a single update cycle and combined into one consolidated remote alert message (Telegram DM or WhatsApp Group) to reduce noise and avoid delivery throttling.
 _Avoid_: Bulk message, digest, queue dump
+
+**WhatsApp Gateway**:
+A seller-managed HTTP messaging gateway endpoint that delivers **WhatsApp Group** alerts on the seller's behalf using local credentials, without routing order data through any extension-hosted backend.
+_Avoid_: Relay server, webhook, WA proxy, Cloud API
